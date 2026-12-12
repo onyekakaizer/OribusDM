@@ -3,7 +3,7 @@
 **A multi-connection download manager for the PlayStation 4** — built as a native PS4
 homebrew application with the OpenOrbis toolchain.
 
-Paste a link from your phone, watch twelve connections saturate your line, pause and
+Paste a link from your phone, watch sixteen connections saturate your line, pause and
 resume multi-gigabyte `.pkg` downloads without losing a byte, and drop the finished
 package straight into `/data/pkg/` where GoldHEN's package installer already looks.
 
@@ -29,7 +29,7 @@ Package  : OribusDM.pkg
   `Accept-Ranges: bytes` and `Content-Disposition`. Servers that reject `HEAD` (or
   omit `Accept-Ranges`) are verified with a real `Range: bytes=0-0` request, so
   segmented downloading is only used when the server genuinely supports it.
-* **Twelve parallel connections** — the file is split into up to twelve byte ranges
+* **Sixteen parallel connections** — the file is split into up to sixteen byte ranges
   and written concurrently into a pre-allocated file with positional, 256 KiB-batched
   `pwrite()` calls, so there is no seeking and no lock contention.
 * **Clean fallback** — files under 1 MiB, servers without range support, and
@@ -227,7 +227,7 @@ run.
 1. The dashboard header shows `http://<your-ip>:8080`.
 2. On a phone or PC on the same network, open that address, paste one or more
    direct links and tap **Download on PS4**.
-3. Downloads start immediately, twelve connections each (fewer if the host
+3. Downloads start immediately, sixteen connections each (fewer if the host
    throttles them — see *Throughput tuning*).
 4. Finished `.pkg` files land in `/data/pkg/` — open GoldHEN's package installer
    and they are already listed.
@@ -277,7 +277,7 @@ OpenOrbis does not ship a PS4 build of libcurl, and cross-compiling curl plus a 
 backend would add an OpenSSL/mbedTLS dependency and megabytes of code. The PS4
 firmware already contains a complete HTTP client with TLS, keep-alive and the Sony
 trust store (`libSceHttp` + `libSceSsl` + `libSceNet`). OribusDM uses it directly:
-requests are issued the same way `curl_easy_setopt(CURLOPT_RANGE)` would be, twelve
+requests are issued the same way `curl_easy_setopt(CURLOPT_RANGE)` would be, sixteen
 `Range: bytes=start-end` requests in parallel, each streamed into `pwrite()` at its
 own offset. Redirects (301/302/303/307/308, including relative and protocol-relative
 `Location` headers) are followed manually so the final URL and filename are known.
@@ -290,9 +290,9 @@ url=https://example.com/game.pkg
 file=game.pkg
 size=42949672960
 ranged=1
-conns=12
-chunk0=3579139413
-chunk1=3579139413
+conns=16
+chunk0=2684354560
+chunk1=2684354560
 ...
 ```
 
@@ -300,7 +300,7 @@ The file is written next to the partial download as `game.pkg.state`. On resume 
 total size and connection count must match exactly, otherwise the offsets are
 discarded and the file restarts from zero — a corrupt state file can never produce a
 corrupt download. Deleting the `.state` file is a safe way to force a restart. A
-sidecar from v1.0.11 or earlier (`conns=8`) is honoured on its own 8-way
+sidecar from v1.0.11 (`conns=8`) or v1.0.12 (`conns=12`) is honoured on its own
 boundaries, so upgrading does not discard in-flight progress.
 
 ### Error handling
@@ -391,29 +391,32 @@ call, which is exactly where the 401 trace stopped. Teardown calls are logged
 *before* they are issued (`calling deleteRequest(...)`), so a fault can never hide
 which call was in flight.
 
-### Throughput tuning (v1.0.12)
+### Throughput tuning (v1.0.13)
 
-v1.0.10 and v1.0.11 are the known-good **15.9 MB/s** baseline. v1.0.12 changes
-only transfer plumbing, never the correctness contract:
+v1.0.10/v1.0.11 are the known-good **15.9 MB/s** baseline; v1.0.12 measured
+**19–20 MB/s** on retail hardware. v1.0.13 raises concurrency again and fixes the
+storage accounting that could kill a large download near the end:
 
-| Knob | v1.0.11 | v1.0.12 |
-| --- | --- | --- |
-| Parallel ranged streams | 8 | **12** |
-| Per-worker read buffer (`sceHttpReadData`) | 128 KiB stack-free heap | **256 KiB** heap |
-| Disk write granularity | one `pwrite()` per socket read | **256 KiB batches** |
-| `sceSslInit` / `sceHttpInit` pool | 2 MiB / 4 MiB | *unchanged* |
-| `sceHttpSetResponseHeaderMaxSize` | 16 KiB | *unchanged* |
+| Knob | ≤ v1.0.11 | v1.0.12 | v1.0.13 |
+| --- | --- | --- | --- |
+| Parallel ranged streams | 8 | 12 | **16** |
+| Per-worker read buffer (`sceHttpReadData`) | 128 KiB heap | 256 KiB heap | *unchanged* |
+| Disk write granularity | one `pwrite()` per socket read | 256 KiB batches | *unchanged* |
+| Free-space source | stubbed `statvfs()` | stubbed `statvfs()` | **`statfs()`** |
+| Output pre-allocation | every open, fatal on failure | *same* | **fresh files only, non-fatal** |
+| `sceSslInit` / `sceHttpInit` pool | 2 MiB / 4 MiB | *unchanged* | *unchanged* |
+| `sceHttpSetResponseHeaderMaxSize` | 16 KiB | *unchanged* | *unchanged* |
 
 Why this is safe:
 
 * **Pool headroom is unchanged and still compile-time checked.** The 16 KiB header
   limit is the only per-connection allocation taken from the 4 MiB HTTP pool, and
-  `static_assert(16384 * 12 <= 4 MiB / 4)` holds with a wide margin
-  (192 KiB used, 1 MiB allowed). The bigger read buffer lives in OribusDM's own
+  `static_assert(16384 * 16 <= 4 MiB / 4)` holds with a wide margin
+  (256 KiB used, 1 MiB allowed). The bigger read buffer lives in OribusDM's own
   heap, not in the pool.
 * **`sceHttpSetRecvBlockSize()` is deliberately *not* raised.** It would allocate
-  the block out of the HTTP pool, and 12 × 256 KiB = 3 MiB of a 4 MiB pool is
-  exactly the starvation v1.0.9 fixed. The library keeps its default block.
+  the block out of the HTTP pool, and 16 × 256 KiB = a full 4 MiB pool is exactly
+  the starvation v1.0.9 fixed. The library keeps its default block.
 * **Both buffers are heap objects.** Download workers run on 1 MiB pthread stacks;
   a 256 KiB stack array would be reckless. `std::vector<uint8_t>` owns both the
   read buffer and the per-worker write batch.
@@ -429,17 +432,47 @@ Why this is safe:
 
 **Host throttling.** If a ranged stream is answered with `HTTP 429` or `503`, the
 engine treats it as *"too many connections"*, not as a dead link: the job is
-re-planned at roughly half the concurrency (12 → 6 → 3 → 1) and retried. Chunk
-boundaries depend on the stream count, so the partial file is truncated rather
-than mis-resumed; once a single stream is reached it cannot demote further, which
-bounds the loop. A 429 on a single stream is a genuine rate limit and fails
-normally.
+re-planned at roughly half the concurrency (**16 → 8 → 4 → 1**, and 12 → 6 → 3 → 1
+for a job restored from a v1.0.12 map) and retried. Chunk boundaries depend on the
+stream count, so the partial file is truncated rather than mis-resumed; once a
+single stream is reached it cannot demote further, which bounds the loop. A 429 on
+a single stream is a genuine rate limit and fails normally.
 
-**Upgrade compatibility.** A `.state` sidecar written by v1.0.11 records 8 chunk
-offsets. On restore the engine adopts that saved stream count before planning
-(and the planner is verified against the 8-way layout in the host tests), so an
-in-flight download resumes on its original boundaries instead of being re-mapped
-onto 12 chunks.
+**Upgrade compatibility.** A `.state` sidecar from v1.0.11 records 8 chunk offsets
+and one from v1.0.12 records 12. On restore the engine adopts that saved stream
+count before planning, so an in-flight download resumes on its original
+boundaries instead of being re-mapped onto 16 chunks. The host tests verify that
+the 8-, 12- and 16-way layouts all tile exactly.
+
+### Storage: free space and pre-allocation (v1.0.13)
+
+Three separate defects made a full volume behave badly:
+
+1. **`statvfs()` is a stub on the console.** It returns success with every counter
+   zero, so the dashboard, the saved-files card and `GET /api/files` (`free`) all
+   reported `0 B free` on `/data/pkg/` and `/mnt/usb0/`. `free_space()` now calls
+   FreeBSD's `statfs()` under the console build and keeps `statvfs()` for
+   macOS/Linux hosts. The structure lives in `<sys/statfs.h>` here, not
+   `<sys/mount.h>`, and **`__ORBIS__` is not defined by this toolchain** (only
+   `__FreeBSD__`), so the split is keyed on the project's `ORIBUS_HOST_BUILD`
+   macro — using `__ORBIS__` would have silently left the stub in place.
+2. **The free-space guard could never fire.** With `free_space()` returning 0 the
+   old check (`available > 0 && ...`) was skipped, so a download started, ran for
+   tens of minutes and then died with `ENOSPC`. After the probe resolves
+   `Content-Length` — and only when no `.state` sidecar is resuming an
+   already-allocated file — the engine now rejects the job up front:
+   `Not enough free space (need 45.2 GB, only 12.1 GB free)`. The "need" figure
+   includes the **64 MiB** safety margin. An unreadable free count (0) or an
+   unknown size still never blocks: a false rejection is worse than a late
+   `ENOSPC`, and the console has already proven it can report 0 for a mounted
+   volume.
+3. **Pre-allocation was applied to resumes and treated as fatal.** `ftruncate()`
+   is now called **once, on a brand-new output only**, so PFS/exFAT reserve the
+   full extent instead of extending the inode and zeroing sparse gaps while 16
+   workers `pwrite()` into it. A resumed file is never truncated — it may already
+   hold completed chunk data past the first missing byte. A filesystem that
+   refuses pre-allocation is logged and the download continues, growing on
+   demand (`preallocate_fd()` returns a bool; the caller never fails on it).
 
 ### Large redirect headers (GitHub Releases)
 
@@ -459,8 +492,8 @@ allocator: v1.0.7 asked for 64 KiB on top of a 128 KiB pool and every
 | `sceHttpInit` pool | **4 MiB** |
 | `sceHttpSetResponseHeaderMaxSize` | **16 KiB** (fallback 8 KiB) |
 
-16 KiB covers GitHub's redirect headers with room to spare while twelve live
-response-header buffers use only 192 KiB of the 4 MiB pool. The call's return
+16 KiB covers GitHub's redirect headers with room to spare while sixteen live
+response-header buffers use only 256 KiB of the 4 MiB pool. The call's return
 value is checked (`rc == 0` expected); on failure it retries once at 8 KiB and then
 leaves the library default. A `static_assert` fails the build if a future change
 lets the header buffers grow into the pool again.
@@ -619,7 +652,7 @@ terminating the process.
   not cover every CDN used for homebrew packages, so the app accepts the chain and
   relies on the user's source. Do not use it for anything security-sensitive.
 * Single-file downloads per job; a job queue is supported but only one job downloads
-  at a time (twelve connections already saturate most connections).
+  at a time (sixteen connections already saturate most connections).
 
 ---
 

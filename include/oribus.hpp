@@ -15,7 +15,7 @@ namespace oribus {
 // Application metadata
 // ---------------------------------------------------------------------------
 constexpr const char *kAppName    = "OribusDM";
-constexpr const char *kAppVersion = "1.0.12";
+constexpr const char *kAppVersion = "1.0.13";
 constexpr const char *kTitleId    = "ORBD00001";
 
 // Default destinations.
@@ -26,16 +26,16 @@ constexpr const char *kLogPath = "/data/pkg/oribusdm.log";
 // IDM engine tuning.
 //
 // kMaxConnections is the ceiling the range planner is allowed to use. Going from
-// 8 to 12 costs a little console memory, not HTTP pool memory: the response
-// header limit (16 KiB) still leaves 192 KiB of the 4 MiB libSceHttp pool in use
-// (see the static_assert in http_client.cpp), so 12 streams cannot starve it.
-constexpr int    kMaxConnections   = 12;
+// 12 to 16 costs a little console memory, not HTTP pool memory: the response
+// header limit (16 KiB) still uses only 256 KiB of the 4 MiB libSceHttp pool
+// (see the static_assert in http_client.cpp), so 16 streams cannot starve it.
+constexpr int    kMaxConnections   = 16;
 constexpr uint64_t kMinRangedSize  = 1 * 1024 * 1024;   // below 1 MiB: single stream
 
 // Both buffers are heap-allocated per worker (never on the thread stack):
 //   read  - what one sceHttpReadData() call may return in one go
 //   write - how much one worker coalesces before a single positional pwrite()
-// 256 KiB keeps 12 streams to a handful of syscalls per megabyte and turns the
+// 256 KiB keeps 16 streams to a handful of syscalls per megabyte and turns the
 // per-stream writes into HDD-friendly sequential extents.
 constexpr uint32_t kReadBufferSize  = 256 * 1024;
 constexpr uint32_t kWriteBufferSize = 256 * 1024;

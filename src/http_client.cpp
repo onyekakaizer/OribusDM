@@ -34,7 +34,7 @@ const std::string g_user_agent =
     std::string("Mozilla/5.0 (PLAYSTATION 4; 1.00) AppleWebKit/537.36 (KHTML, like Gecko) OribusDM/") +
     kAppVersion;
 // libSceHttp/libSceSsl carve every template, connection, request and response
-// header buffer out of these pools. Twelve parallel TLS connections plus large
+// header buffer out of these pools. Sixteen parallel TLS connections plus large
 // redirect headers do not fit in the SDK's 128 KiB defaults: the allocator
 // starts failing at sceHttpSendRequest() with a pool error. 4 MiB / 2 MiB give
 // the libraries comfortable headroom.
@@ -42,7 +42,7 @@ const std::string g_user_agent =
 // These are deliberately NOT raised to accommodate bigger buffers: the 256 KiB
 // read buffer lives in our own heap (std::vector), and libSceHttp's internal
 // receive block is left at its default. sceHttpSetRecvBlockSize() would draw a
-// per-request block out of this pool, and 12 x 256 KiB = 3 MiB of a 4 MiB pool
+// per-request block out of this pool, and 16 x 256 KiB = 4 MiB of a 4 MiB pool
 // is precisely the starvation this sizing exists to avoid.
 constexpr size_t kSslPoolSize  = 2 * 1024 * 1024;   // 2 MiB
 constexpr size_t kHttpPoolSize = 4 * 1024 * 1024;   // 4 MiB
@@ -107,7 +107,7 @@ int g_template_id = 0;
 
 // Value handed to sceHttpSetResponseHeaderMaxSize(). 16 KiB comfortably covers
 // GitHub's 302 to objects.githubusercontent.com while staying small enough to
-// live inside the HTTP pool alongside twelve live connections (192 KiB of the
+// live inside the HTTP pool alongside sixteen live connections (256 KiB of the
 // 4 MiB pool - see the static_assert below).
 constexpr size_t kResponseHeaderLimit = 16 * 1024;
 
@@ -122,8 +122,8 @@ constexpr size_t kMaxHeaderBytes = kResponseHeaderLimit;
 
 // Compile-time guard for the v1.0.7 regression: every simultaneous response
 // header buffer must never be able to consume the HTTP pool, or every
-// sceHttpSendRequest() starts failing with a pool error. At 12 connections the
-// budget is 16 KiB * 12 = 192 KiB, comfortably inside the 1 MiB quarter-share
+// sceHttpSendRequest() starts failing with a pool error. At 16 connections the
+// budget is 16 KiB * 16 = 256 KiB, comfortably inside the 1 MiB quarter-share
 // of the 4 MiB pool.
 static_assert(kResponseHeaderLimit * kMaxConnections <= kHttpPoolSize / 4,
               "response header buffers would starve the libSceHttp pool - raise "

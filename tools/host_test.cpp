@@ -10,6 +10,7 @@
  */
 #include "archive_extractor.hpp"
 #include "chunk_plan.hpp"
+#include "disk_space.hpp"
 #include "download_state.hpp"
 #include "file_manager.hpp"
 #include "http_request_framer.hpp"
@@ -23,7 +24,9 @@
 #include <string>
 #include <vector>
 
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 using namespace oribus;
 
@@ -714,12 +717,12 @@ bool plan_is_exact(const ChunkPlan &plan, uint64_t size, int expected)
     return covered == size;
 }
 
-void test_twelve_way_partitioning()
+void test_partitioning()
 {
-    printf("[chunks: 12]\n");
+    printf("[chunks: %d]\n", kMaxConnections);
 
     const int streams = kMaxConnections;
-    check(streams == 12, "engine is configured for twelve connections");
+    check(streams == 16, "engine is configured for sixteen connections");
 
     // Every size from the 1 MiB threshold up: the remainder must land in the
     // final chunk without ever producing an empty or overlapping range.
@@ -732,9 +735,9 @@ void test_twelve_way_partitioning()
             break;
         }
     }
-    check(swept, "twelve chunks tile every size from 1 MiB upward with no gap or overlap");
+    check(swept, "sixteen chunks tile every size from 1 MiB upward with no gap or overlap");
 
-    // Awkward real-world sizes, including ones that are not divisible by 12 and
+    // Awkward real-world sizes, including ones that are not divisible by 16 and
     // one that is larger than a 4-byte length field can express.
     const uint64_t awkward[] = {
         kMinRangedSize,
@@ -769,23 +772,120 @@ void test_twelve_way_partitioning()
             remainder_last = false;
     }
 
-    check(exact, "twelve chunks exactly cover each awkward file size");
-    check(non_empty, "no chunk is empty at twelve-way split");
+    check(exact, "sixteen chunks exactly cover each awkward file size");
+    check(non_empty, "no chunk is empty at sixteen-way split");
     check(remainder_last, "the division remainder stays in the final chunk");
 
-    // The v1.0.11 eight-way layout must still be reproducible on demand: that
-    // is what keeps an upgrade from re-planning a saved 8-chunk resume map.
-    const uint64_t legacy_size = 10ULL * 1024 * 1024 * 1024 + 99;
-    const ChunkPlan legacy = plan_chunks(legacy_size, true, 8);
-    check(plan_is_exact(legacy, legacy_size, 8), "eight-way layout still tiles exactly");
-    check(legacy.start[0] == 0 && legacy.end[7] == legacy_size - 1,
-          "eight-way layout spans the whole file");
+    // --- backward-compatible restore maps --------------------------------
+    // A .state sidecar from v1.0.11 (8-way) or v1.0.12 (12-way) is replayed on
+    // its own boundaries. Restore adopts the saved stream count, so the planner
+    // must reproduce those layouts exactly or the chunk offsets would shift.
+    bool legacy_exact = true;
+    for (const uint64_t size : awkward)
+    {
+        if (!plan_is_exact(plan_chunks(size, true, 8), size, 8))
+            legacy_exact = false;
+        if (!plan_is_exact(plan_chunks(size, true, 12), size, 12))
+            legacy_exact = false;
+    }
+    check(legacy_exact, "8-way (v1.0.11) and 12-way (v1.0.12) restore layouts still tile exactly");
 
-    // Below the threshold, twelve connections must still yield a single stream.
+    const uint64_t legacy_size = 10ULL * 1024 * 1024 * 1024 + 99;
+    const ChunkPlan eight = plan_chunks(legacy_size, true, 8);
+    const ChunkPlan twelve = plan_chunks(legacy_size, true, 12);
+    check(eight.start[0] == 0 && eight.end[7] == legacy_size - 1,
+          "eight-way layout spans the whole file");
+    check(twelve.start[0] == 0 && twelve.end[11] == legacy_size - 1,
+          "twelve-way layout spans the whole file");
+
+    // A saved 16-way map must also replay identically, since a job paused after
+    // this release restores with conns=16.
+    check(plan_is_exact(plan_chunks(legacy_size, true, 16), legacy_size, 16),
+          "sixteen-way layout is reproducible for its own resume map");
+
+    // Below the threshold, sixteen connections must still yield a single stream.
     const ChunkPlan below = plan_chunks(kMinRangedSize - 1, true, streams);
     check(below.count == 1 && !below.ranged && below.end[0] == kMinRangedSize - 2,
-          "below 1 MiB stays single-stream even at twelve connections");
+          "below 1 MiB stays single-stream even at sixteen connections");
 }
+
+void test_disk_space_policy()
+{
+    printf("[disk space]\n");
+
+    const uint64_t gb = 1024ULL * 1024 * 1024;
+
+    // Unknown inputs never block: the console already proved it can report 0 for
+    // a mounted volume, and a false rejection is worse than a late ENOSPC.
+    check(space_allows_download(0, 0), "unknown size never blocks a download");
+    check(space_allows_download(10 * gb, 0), "unreadable free space never blocks a download");
+
+    check(space_allows_download(10 * gb, 20 * gb), "download that fits is allowed");
+    check(!space_allows_download(10 * gb, 5 * gb), "download larger than free space is rejected");
+    check(!space_allows_download(10 * gb, 10 * gb), "the safety margin must fit as well");
+    check(space_allows_download(10 * gb, 10 * gb + kSpaceHeadroom),
+          "exactly size + headroom fits");
+    check(!space_allows_download(10 * gb, 10 * gb + kSpaceHeadroom - 1),
+          "one byte below size + headroom is rejected");
+
+    // The rejection message must name both numbers, and "need" must include the
+    // headroom so it can never read as smaller than the free space.
+    const std::string message = insufficient_space_message(10 * gb, 2 * gb);
+    check(message.find("Not enough free space") != std::string::npos,
+          "space error is human readable");
+    check(message.find(format_bytes(10 * gb + kSpaceHeadroom)) != std::string::npos,
+          "space error reports the required bytes");
+    check(message.find(format_bytes(2 * gb)) != std::string::npos,
+          "space error reports the available bytes");
+
+    check(!space_allows_download(UINT64_MAX - 1024, 100 * gb),
+          "overflowing sizes are rejected instead of wrapping");
+
+    // Pre-allocation policy: a fresh download is reserved, a resumed file is not.
+    check(should_preallocate(false, 10 * gb), "fresh download is pre-allocated");
+    check(!should_preallocate(true, 10 * gb), "resumed download is never truncated");
+    check(!should_preallocate(false, 0), "unknown size is not pre-allocated");
+
+    // End-to-end at the fd level: pre-allocation reserves the full extent, and
+    // the resume path leaves already-written data untouched.
+    const std::string path = "/tmp/oribus_host_test_prealloc.bin";
+    remove_file(path);
+
+    int fd = open(path.c_str(), O_RDWR | O_CREAT, 0666);
+    check(fd >= 0, "prealloc fixture opens");
+    if (fd >= 0)
+    {
+        check(preallocate_fd(fd, 4 * 1024 * 1024), "fresh file is pre-allocated");
+        close(fd);
+        check(file_size(path) == 4 * 1024 * 1024, "pre-allocation reserved the full extent");
+
+        fd = open(path.c_str(), O_RDWR, 0666);
+        if (fd >= 0)
+        {
+            const char marker[] = "KEEP";
+            check(pwrite(fd, marker, 4, 0) == 4, "completed-chunk marker written");
+            close(fd);
+        }
+
+        // Simulate a resume. The policy gate is what prevents ftruncate, so a
+        // caller that follows it must never lose the marker.
+        check(!should_preallocate(true, 4 * 1024 * 1024), "resume skips pre-allocation");
+        fd = open(path.c_str(), O_RDWR, 0666);
+        check(fd >= 0, "resume re-opens the same file");
+        if (fd >= 0)
+        {
+            char buffer[4] = {};
+            check(pread(fd, buffer, 4, 0) == 4 && std::memcmp(buffer, "KEEP", 4) == 0,
+                  "resumed file keeps completed-chunk data");
+            close(fd);
+        }
+        check(file_size(path) == 4 * 1024 * 1024, "resume leaves the file size intact");
+        remove_file(path);
+
+        check(!preallocate_fd(-1, 1024), "pre-allocation rejects an invalid descriptor");
+    }
+}
+
 
 void test_download_state()
 {
@@ -853,7 +953,8 @@ int main(int argc, char **argv)
     test_request_framing();
     test_refresh_preserves_state();
     test_chunk_plan();
-    test_twelve_way_partitioning();
+    test_partitioning();
+    test_disk_space_policy();
     test_download_state();
     test_filesystem();
 

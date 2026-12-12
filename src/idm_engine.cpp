@@ -6,6 +6,7 @@
 #include "archive_extractor.hpp"
 #include "boot_log.hpp"
 #include "chunk_plan.hpp"
+#include "disk_space.hpp"
 #include "download_state.hpp"
 #include "http_client.hpp"
 #include "oribus.hpp"
@@ -36,9 +37,6 @@ namespace {
 constexpr int kMaxRetriesPerChunk = 6;
 constexpr int kMonitorTickMs = 400;
 constexpr int kStateSaveIntervalMs = 2000;
-
-// Free space headroom required before starting a download.
-constexpr uint64_t kSpaceHeadroom = 32ULL * 1024 * 1024;
 
 bool is_zip_archive(const std::string &path)
 {
@@ -1162,16 +1160,9 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         if (!info.final_url.empty() && info.final_url != job->url)
             ORIBUS_LOG_INFO("resolved %s -> %s", job->url.c_str(), info.final_url.c_str());
 
-        const uint64_t needed = job->total.load();
-        const uint64_t available = free_space(job->dir);
-
-        if (needed > 0 && available > 0 && needed + kSpaceHeadroom > available)
-        {
-            job->error = "not enough free space on " + job->dir;
-            ORIBUS_LOG_ERROR("%s", job->error.c_str());
-            job->set_state(JobState::Failed);
-            return;
-        }
+        // The free-space decision needs to know whether a .state sidecar will
+        // resume an already-allocated file, so it happens below, after the
+        // plan and the state load. Only the destination name is chosen here.
 
         job->path = unique_destination(job->dir, job->filename);
         job->state_path = job->path + ".state";
@@ -1206,6 +1197,28 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         remove_state_file(*job);
     }
 
+    const uint64_t total = job->total.load();
+
+    // --- Pre-flight free-space check --------------------------------------
+    // Only a fresh output needs this. A resumed job already owns its extent on
+    // disk, so charging `total` against the free count again would reject a
+    // download that is in fact resumable. The margin also covers the .state
+    // sidecar and any later extraction.
+    if (!resumed && total > 0)
+    {
+        const uint64_t available = free_space(job->dir);
+        if (!space_allows_download(total, available))
+        {
+            job->error = insufficient_space_message(total, available);
+            ORIBUS_LOG_ERROR("%s: %s (dir %s)", job->filename.c_str(), job->error.c_str(),
+                             job->dir.c_str());
+            boot_log_note("[download] %s rejected before start: %s",
+                          job->filename.c_str(), job->error.c_str());
+            job->set_state(JobState::Failed);
+            return;
+        }
+    }
+
     // --- Open + preallocate ----------------------------------------------
     const int fd = open(job->path.c_str(), O_RDWR | O_CREAT, 0666);
     if (fd < 0)
@@ -1216,14 +1229,27 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         return;
     }
 
-    const uint64_t total = job->total.load();
-    if (total > 0 && ftruncate(fd, static_cast<off_t>(total)) != 0)
+    if (should_preallocate(resumed, total))
     {
-        job->error = "cannot allocate " + format_bytes(total) + " for " + job->filename;
-        ORIBUS_LOG_ERROR("%s (errno=%d)", job->error.c_str(), errno);
-        close(fd);
-        job->set_state(JobState::Failed);
-        return;
+        if (preallocate_fd(fd, total))
+        {
+            ORIBUS_LOG_INFO("pre-allocated %s (%s) for %d concurrent write(s)",
+                            job->filename.c_str(), format_bytes(total).c_str(), job->chunk_count);
+        }
+        else
+        {
+            // exFAT/PFS can refuse to reserve the extent; writes still extend the
+            // file on demand, so this is a performance hint, never a failure.
+            ORIBUS_LOG_WARN("pre-allocation failed for %s (errno=%d), growing on demand",
+                            job->filename.c_str(), errno);
+        }
+    }
+    else if (resumed && total > 0)
+    {
+        // Never ftruncate here: the resumed file already spans `total` and may
+        // hold completed chunk data past the first missing byte.
+        ORIBUS_LOG_INFO("resuming %s, keeping the existing %s allocation",
+                        job->filename.c_str(), format_bytes(total).c_str());
     }
 
     job->set_state(JobState::Downloading);
@@ -1552,7 +1578,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     // A worker saw HTTP 429/503, i.e. the host refused this many parallel
     // streams. Chunk boundaries depend on the stream count, so the partial
     // offsets cannot be re-mapped: truncate, re-plan at roughly half the
-    // concurrency (12 -> 6 -> 3 -> 1) and start over. Only a ranged job can be
+    // concurrency (16 -> 8 -> 4 -> 1) and start over. Only a ranged job can be
     // demoted, which also guarantees this cannot loop once we reach 1.
     if (job->throttled.load() && job->ranged.load() && job->chunk_count > 1)
     {

@@ -1,8 +1,8 @@
 /* OribusDM - PS4 download manager
  * file_manager.hpp - saved-file listing and deletion for the save folders.
  *
- * Pure POSIX (opendir/stat/statvfs/unlink) so it can be unit tested on a
- * workstation and carries no dependency on the download engine.
+ * Pure POSIX (opendir/stat/free-space helper/unlink) so it can be unit tested
+ * on a workstation and carries no dependency on the download engine.
  */
 #ifndef ORIBUS_FILE_MANAGER_HPP
 #define ORIBUS_FILE_MANAGER_HPP

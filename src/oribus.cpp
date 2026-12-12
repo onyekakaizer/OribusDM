@@ -16,9 +16,22 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <unistd.h>
+
+#if defined(ORIBUS_HOST_BUILD)
+#include <sys/statvfs.h>
+#else
+// The console libc's statvfs() is a stub that reports 0 bytes free on both
+// /data/pkg/ and /mnt/usb0/. FreeBSD's statfs() is the real call. Note that this
+// toolchain does NOT define __ORBIS__ (only __FreeBSD__), so the project's own
+// host-build macro is what separates the two implementations.
+//
+// FreeBSD normally exposes struct statfs through <sys/mount.h>, but OpenOrbis'
+// mount.h carries only the mount/ioctl macros - the structure and prototype
+// live in <sys/statfs.h> (which pulls in <bits/statfs.h>).
+#include <sys/statfs.h>
+#endif
 
 #ifndef ORIBUS_HOST_BUILD
 #include <orbis/libkernel.h>
@@ -401,10 +414,25 @@ uint64_t file_size(const std::string &path)
 
 uint64_t free_space(const std::string &path)
 {
+#if defined(ORIBUS_HOST_BUILD)
+    // Workstations: the normal POSIX interface, which is reliable here.
     struct statvfs vfs;
     if (statvfs(path.c_str(), &vfs) != 0)
         return 0;
     return static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
+#else
+    // PS4: libc's statvfs() returns success with all-zero counters, which the UI
+    // and /api/files surfaced as "0 B free" and the engine could not use for a
+    // free-space guard. statfs() returns the real numbers; f_bsize is the
+    // fragment size on this filesystem. f_bavail is signed, so a nonsensical
+    // negative value is reported as "unknown" rather than a huge free count.
+    struct statfs st;
+    if (statfs(path.c_str(), &st) != 0)
+        return 0;
+    if (st.f_bavail <= 0)
+        return 0;
+    return static_cast<uint64_t>(st.f_bavail) * static_cast<uint64_t>(st.f_bsize);
+#endif
 }
 
 std::string human_free_space(const std::string &path)
