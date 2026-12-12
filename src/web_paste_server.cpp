@@ -4,6 +4,7 @@
 #include "web_paste_server.hpp"
 
 #include "boot_log.hpp"
+#include "http_request_framer.hpp"
 #include "http_util.hpp"
 #include "idm_engine.hpp"
 #include "oribus.hpp"
@@ -31,7 +32,6 @@ namespace oribus {
 namespace {
 
 constexpr size_t kMaxRequestBytes = 32 * 1024;
-constexpr int kClientTimeoutSeconds = 8;
 constexpr int kListenBacklog = 16;
 
 const char *kPageHtml = R"HTML(<!DOCTYPE html>
@@ -202,7 +202,7 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
     <div id="jobs"><div class="job"><div class="name">Loading…</div></div></div>
   </div>
 
-  <footer>OribusDM 1.0.0 &middot; Title ID ORBD00001 &middot; writing to __TARGET__</footer>
+  <footer>OribusDM __VERSION__ &middot; Title ID ORBD00001 &middot; writing to __TARGET__</footer>
 </div>
 <div class="toast" id="toast"></div>
 
@@ -212,6 +212,48 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
   var send = document.getElementById('send');
   var paste = document.getElementById('paste');
   var toast = document.getElementById('toast');
+  var jobsHost = document.getElementById('jobs');
+  var refererInput = document.getElementById('referer');
+  var cookieInput = document.getElementById('cookie');
+  var advanced = document.getElementById('advanced');
+
+  // Refresh-link state, kept outside the DOM because the queue re-renders.
+  // Declared before render()/listeners use them - a later `var` would hoist the
+  // binding without a value and crash the whole script before any listener ran.
+  var lastJobs = [];
+  var refreshOpen = {};
+  var refreshDraft = {};
+
+  function anyRefreshOpen() {
+    for (var key in refreshOpen) {
+      if (refreshOpen[key]) return true;
+    }
+    return false;
+  }
+
+  // Any uncaught error is reported straight into the queue box instead of
+  // leaving "Loading..." on screen forever.
+  window.onerror = function (message, source, line, column) {
+    var box = document.getElementById('jobs');
+    if (box) {
+      box.innerHTML = '<div class="job"><div class="name" style="color:#ff5f6d">' +
+        'UI error: ' + esc(message) + '</div><div class="meta"><span>line ' +
+        esc(line) + ':' + esc(column) + '</span></div></div>';
+    }
+    return false;
+  };
+
+  // Guarded: one unsupported API must never abort the script again.
+  if (window.addEventListener) {
+    window.addEventListener('unhandledrejection', function (event) {
+      var box = document.getElementById('jobs');
+      var reason = event && event.reason ? (event.reason.message || event.reason) : 'unknown';
+      if (box) {
+        box.innerHTML = '<div class="job"><div class="name" style="color:#ff5f6d">' +
+          'Request failed: ' + esc(reason) + '</div></div>';
+      }
+    });
+  }
 
   function flash(text, bad) {
     toast.textContent = text;
@@ -363,23 +405,6 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
     else if (event.target.classList.contains('r-cookie')) draft.cookie = event.target.value;
   });
 
-  var refererInput = document.getElementById('referer');
-  var cookieInput = document.getElementById('cookie');
-  var advanced = document.getElementById('advanced');
-  var jobsHost = document.getElementById('jobs');
-
-  // Refresh-link state, kept outside the DOM because the queue re-renders.
-  var lastJobs = [];
-  var refreshOpen = {};
-  var refreshDraft = {};
-
-  function anyRefreshOpen() {
-    for (var key in refreshOpen) {
-      if (refreshOpen[key]) return true;
-    }
-    return false;
-  }
-
   function submit() {
     var raw = textarea.value || '';
     var urls = raw.split(/[\s,]+/).filter(function (u) { return /^https?:\/\//i.test(u); });
@@ -418,14 +443,32 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
     }).catch(function () {});
 
   send.addEventListener('click', submit);
+  var CLIPBOARD_BLOCKED = 'Clipboard blocked on HTTP — press Cmd+V inside the box';
+
   paste.addEventListener('click', function () {
-    if (navigator.clipboard && navigator.clipboard.readText) {
-      navigator.clipboard.readText().then(function (text) {
-        textarea.value = textarea.value ? textarea.value + '\n' + text : text;
-      }).catch(function () { flash('Clipboard blocked — paste manually', true); });
-    } else {
-      flash('Use the keyboard paste menu', true);
+    // Plain HTTP on a LAN is not a secure context: navigator.clipboard is
+    // undefined or rejects outright, so never depend on it.
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+        navigator.clipboard.readText().then(function (text) {
+          if (text) {
+            textarea.value = textarea.value ? textarea.value + '\n' + text : text;
+          } else {
+            textarea.focus();
+            flash(CLIPBOARD_BLOCKED);
+          }
+        }).catch(function () {
+          textarea.focus();
+          flash(CLIPBOARD_BLOCKED);
+        });
+        return;
+      }
+    } catch (error) {
+      // fall through to the manual hint
     }
+
+    textarea.focus();
+    flash(CLIPBOARD_BLOCKED);
   });
 
   textarea.addEventListener('keydown', function (e) {
@@ -605,43 +648,52 @@ struct WebPasteServer::Impl
     void handle_client(int fd)
     {
         timeval timeout;
-        timeout.tv_sec = kClientTimeoutSeconds;
+        timeout.tv_sec = 3;          // short: the accept loop is single-threaded
         timeout.tv_usec = 0;
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 
-        std::string raw;
-        raw.reserve(4096);
-
+        // Browsers split a request across packets: headers in the first one,
+        // the JSON body in a second. RequestFramer keeps reading until the
+        // headers are complete *and* every Content-Length body byte arrived.
+        RequestFramer framer;
         char buffer[2048];
-        size_t expected = 0;
 
-        while (raw.size() < kMaxRequestBytes)
+        const uint64_t deadline = now_ms() + 8000;
+
+        for (;;)
         {
-            const ssize_t read_bytes = recv(fd, buffer, sizeof(buffer), 0);
-            if (read_bytes <= 0)
+            if (framer.complete())
                 break;
-            raw.append(buffer, static_cast<size_t>(read_bytes));
 
-            const size_t header_end = raw.find("\r\n\r\n");
-            if (header_end == std::string::npos)
-                continue;
-
-            if (expected == 0)
+            if (framer.oversized())
             {
-                const std::string lowered = to_lower(raw.substr(0, header_end));
-                const size_t pos = lowered.find("content-length:");
-                if (pos != std::string::npos)
-                    expected = static_cast<size_t>(strtoull(raw.c_str() + pos + 15, nullptr, 10));
-                else
-                    expected = 0;
-                if (expected > kMaxRequestBytes)
-                    expected = kMaxRequestBytes;
+                boot_log_note("paste server: request exceeded %zu bytes", RequestFramer::kMaxRequestBytes);
+                break;
             }
 
-            if (raw.size() >= header_end + 4 + expected)
+            if (now_ms() > deadline)
+            {
+                boot_log_note("paste server: request timed out after %zu bytes",
+                              framer.data().size());
+                break;
+            }
+
+            const ssize_t read_bytes = recv(fd, buffer, sizeof(buffer), 0);
+            if (read_bytes < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                break;
+            }
+            if (read_bytes == 0)
+                break;
+
+            if (!framer.append(buffer, static_cast<size_t>(read_bytes)))
                 break;
         }
+
+        const std::string raw = framer.data();
 
         HttpRequest request;
         if (!parse_request(raw, request))
@@ -660,6 +712,7 @@ struct WebPasteServer::Impl
             std::string page = kPageHtml;
             std::string target = engine ? engine->target() : std::string(kDataDir);
             page = replace_all(page, "__TARGET__", target);
+            page = replace_all(page, "__VERSION__", kAppVersion);
             send_response(fd, 200, "OK", "text/html; charset=utf-8", page);
         }
         else if (request.method == "GET" && path == "/api/status")

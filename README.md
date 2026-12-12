@@ -439,6 +439,29 @@ If even the plain GET fails, the job becomes `Failed` with a specific message su
 as *HTTP 401 Unauthorized - the link expired or needs a login token*, and the
 dashboard keeps running.
 
+### The paste page: request framing and browser quirks
+
+Two things bit the `:8080` UI in v1.0.9 and are now covered by tests:
+
+* **Requests arrive in pieces.** Chrome/Brave/Safari send the request line and
+  headers in one TCP segment and the `{"urls":[...]}` body in the next. The server
+  now uses `RequestFramer` (`include/http_request_framer.hpp`), which accumulates
+  until the `\r\n\r\n` terminator **and** every `Content-Length` byte have
+  arrived, with an 8 s deadline, a 32 KiB cap and a 3 s `SO_RCVTIMEO` so a stalled
+  client cannot pin the single-threaded accept loop. Multi-packet, split-header,
+  body-less GET, lower-case `content-length:` and oversized requests are all
+  unit-tested.
+* **`navigator.clipboard` does not exist on plain-HTTP LAN origins.** The Paste
+  button no longer depends on it: it tries the API inside `try/catch`, and on
+  failure or rejection focuses the textarea and shows
+  *"Clipboard blocked on HTTP — press Cmd+V inside the box"*.
+* **A broken script must not look like a hung server.** `window.onerror` and
+  `unhandledrejection` write the message straight into the CONSOLE QUEUE box, so a
+  future JS regression surfaces instead of freezing on *"Loading…"*.
+* Every response carries an accurate `Content-Length`, `Connection: close` and
+  `Cache-Control: no-store`, and the footer's version string is generated from
+  `kAppVersion` at serve time.
+
 ### Refreshing an expired link (IDM-style)
 
 Session URLs (`?token=…&expires=…`, AkiraBox-style `/download/e1/…` links) expire

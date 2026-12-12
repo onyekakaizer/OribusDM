@@ -11,6 +11,7 @@
 #include "archive_extractor.hpp"
 #include "chunk_plan.hpp"
 #include "download_state.hpp"
+#include "http_request_framer.hpp"
 #include "http_util.hpp"
 #include "oribus.hpp"
 
@@ -346,6 +347,82 @@ void test_session_headers()
     check(legacy.chunk_done[0] == 512, "legacy chunk offsets survive");
 }
 
+void test_request_framing()
+{
+    printf("[request-framing]\n");
+
+    const std::string body = "{\"urls\":[\"https://host/a.pkg\"]}";
+    const std::string headers =
+        "POST /api/add HTTP/1.1\r\n"
+        "Host: 192.168.1.50:8080\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: " + std::to_string(body.size()) + "\r\n"
+        "\r\n";
+    const size_t body_length = body.size();
+    check(body_length == 31, "test body length is what the header declares");
+
+    // 1. Everything in one packet.
+    {
+        RequestFramer framer;
+        const std::string packet = headers + body;
+        check(framer.append(packet.data(), packet.size()), "single packet accepted");
+        check(framer.complete(), "single packet completes the request");
+        check(framer.content_length() == body_length, "content-length parsed");
+    }
+
+    // 2. Headers in packet 1, body split across packets 2 and 3 (the real bug).
+    {
+        RequestFramer framer;
+        check(framer.append(headers.data(), headers.size()), "headers accepted");
+        check(!framer.complete(), "headers alone are not a complete request");
+        check(framer.content_length() == body_length, "content-length known before the body");
+
+        check(framer.append(body.data(), 20), "first body fragment accepted");
+        check(!framer.complete(), "partial body is not complete");
+
+        check(framer.append(body.data() + 20, body.size() - 20), "second fragment accepted");
+        check(framer.complete(), "full body completes the request");
+        check(framer.data().size() == headers.size() + body.size(), "all bytes retained");
+    }
+
+    // 3. Header split across packets as well.
+    {
+        RequestFramer framer;
+        const size_t cut = headers.find("Content-Length");
+        check(framer.append(headers.data(), cut), "partial headers accepted");
+        check(!framer.complete(), "incomplete headers are not complete");
+        check(framer.append(headers.data() + cut, headers.size() - cut), "rest of headers accepted");
+        check(framer.append(body.data(), body.size()), "body accepted");
+        check(framer.complete(), "split headers + body complete");
+    }
+
+    // 4. A GET has no body and must complete as soon as the headers end.
+    {
+        RequestFramer framer;
+        const std::string get = "GET /api/status HTTP/1.1\r\nHost: x\r\n\r\n";
+        check(framer.append(get.data(), get.size()), "GET accepted");
+        check(framer.complete(), "GET completes without a body");
+        check(framer.content_length() == 0, "GET has no content-length");
+    }
+
+    // 5. Header name case is irrelevant.
+    {
+        RequestFramer framer;
+        const std::string lower =
+            "POST /api/add HTTP/1.1\r\ncontent-length: 3\r\n\r\nabc";
+        check(framer.append(lower.data(), lower.size()), "lower-case header accepted");
+        check(framer.complete() && framer.content_length() == 3, "lower-case content-length honoured");
+    }
+
+    // 6. Oversized requests are rejected instead of buffered forever.
+    {
+        RequestFramer framer;
+        std::string huge(RequestFramer::kMaxRequestBytes + 10, 'x');
+        check(!framer.append(huge.data(), huge.size()), "oversized request rejected");
+        check(framer.oversized(), "oversized flagged");
+    }
+}
+
 void test_refresh_preserves_state()
 {
     printf("[refresh]\n");
@@ -535,6 +612,7 @@ int main(int argc, char **argv)
     test_head_fallback_policy();
     test_session_headers();
     test_sce_error_decoding();
+    test_request_framing();
     test_refresh_preserves_state();
     test_chunk_plan();
     test_download_state();
