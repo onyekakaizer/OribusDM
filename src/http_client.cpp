@@ -7,6 +7,7 @@
 #include "boot_log.hpp"
 #include "http_util.hpp"
 #include "oribus.hpp"
+#include "sce_http_extras.hpp"
 
 #include <cstdarg>
 #include <cstdio>
@@ -87,6 +88,10 @@ int g_template_id = 0;
 // libSceHttp hands back a pointer into request-owned memory; we copy it and
 // never free it. Anything larger than this is treated as a malformed response.
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
+
+// Value handed to sceHttpSetResponseHeaderMaxSize(); must match kMaxHeaderBytes
+// so the buffer we accept and the buffer the library keeps agree.
+constexpr size_t kResponseHeaderLimit = 64 * 1024;
 
 // Accept every certificate. PlayStation titles routinely hit CDNs that use
 // chains Sony's trust store does not ship; the payload itself is verified by
@@ -202,10 +207,7 @@ bool open_request(const std::string &url,
         probe_trace(verbose, "createConnection", session.conn);
         if (session.conn <= 0)
         {
-            char buffer[160];
-            snprintf(buffer, sizeof(buffer), "cannot connect to %s (0x%08X)",
-                     current.c_str(), static_cast<unsigned>(session.conn));
-            error = buffer;
+            error = "cannot connect to " + current + ": " + sce_error_text(session.conn);
             return false;
         }
 
@@ -214,10 +216,7 @@ bool open_request(const std::string &url,
         probe_trace(verbose, "createRequest", session.req);
         if (session.req <= 0)
         {
-            char buffer[96];
-            snprintf(buffer, sizeof(buffer), "sceHttpCreateRequestWithURL failed (0x%08X)",
-                     static_cast<unsigned>(session.req));
-            error = buffer;
+            error = "sceHttpCreateRequestWithURL failed: " + sce_error_text(session.req);
             return false;
         }
 
@@ -272,10 +271,7 @@ bool open_request(const std::string &url,
         probe_trace(verbose, "sendRequest", send_rc);
         if (send_rc < 0)
         {
-            char buffer[128];
-            snprintf(buffer, sizeof(buffer), "request failed for %s (0x%08X)",
-                     current.c_str(), static_cast<unsigned>(send_rc));
-            error = buffer;
+            error = "request failed for " + current + ": " + sce_error_text(send_rc);
             return false;
         }
 
@@ -284,7 +280,7 @@ bool open_request(const std::string &url,
         probe_trace(verbose, "getStatusCode", status_rc);
         if (status_rc < 0)
         {
-            error = "sceHttpGetStatusCode failed";
+            error = "sceHttpGetStatusCode failed: " + sce_error_text(status_rc);
             return false;
         }
         probe_note(verbose, "status=%d method=%s", status, head_request ? "HEAD" : "GET");
@@ -391,6 +387,18 @@ bool HttpClient::init()
         g_template_id = 0;
         return false;
     }
+
+    // GitHub Releases redirects to objects.githubusercontent.com with far more
+    // response headers than libSceHttp's ~4 KiB default, which fails the
+    // redirect with 0x80431073. Raise it to 64 KiB for the template.
+    const int32_t header_limit_rc = set_response_header_max_size(g_template_id, kResponseHeaderLimit);
+    boot_log_note("sceHttpSetResponseHeaderMaxSize(%u) rc=0x%08X",
+                  static_cast<unsigned>(kResponseHeaderLimit), static_cast<unsigned>(header_limit_rc));
+    ORIBUS_LOG_INFO("[probe] setResponseHeaderMaxSize(%u) rc=0x%08X",
+                    static_cast<unsigned>(kResponseHeaderLimit), static_cast<unsigned>(header_limit_rc));
+    if (header_limit_rc < 0)
+        ORIBUS_LOG_WARN("sceHttpSetResponseHeaderMaxSize failed: %s",
+                        sce_error_text(header_limit_rc).c_str());
 
     boot_log_step("sceHttpsSetSslCallback",
                   sceHttpsSetSslCallback(g_template_id, &ssl_verify_callback, nullptr));

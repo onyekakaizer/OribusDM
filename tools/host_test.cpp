@@ -346,6 +346,24 @@ void test_session_headers()
     check(legacy.chunk_done[0] == 512, "legacy chunk offsets survive");
 }
 
+void test_sce_error_decoding()
+{
+    printf("[sce-errors]\n");
+
+    const int32_t too_large = static_cast<int32_t>(0x80431073u);
+
+    check(is_header_too_large_error(too_large), "0x80431073 is recognised as a header-size error");
+    check(sce_error_text(too_large) == "HTTP response headers too large (0x80431073)",
+          "0x80431073 decodes to a readable message");
+    check(sce_error_text(too_large).find("0x80431073") != std::string::npos,
+          "decoded message keeps the raw code for bug reports");
+
+    check(!is_header_too_large_error(0), "success is not a header-size error");
+    check(sce_error_text(0).find("0x00000000") != std::string::npos,
+          "unknown codes fall back to the hex form");
+    check(!sce_error_text(0x80431001).empty(), "other SCE codes still get text");
+}
+
 void test_chunk_plan()
 {
     printf("[chunks]\n");
@@ -454,6 +472,7 @@ int main(int argc, char **argv)
     test_url_sanitizing();
     test_head_fallback_policy();
     test_session_headers();
+    test_sce_error_decoding();
     test_chunk_plan();
     test_download_state();
     test_filesystem();

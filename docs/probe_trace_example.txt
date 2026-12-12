@@ -1,6 +1,7 @@
 Excerpt from /data/pkg/oribusdm.log for a file host that rejects HEAD *and* ranged
 probes, and gates on the browser session (Referer + Cookie from the paste page).
 
+[INFO] [probe] setResponseHeaderMaxSize(65536) rc=0x00000000
 [INFO] queued job 1: https://stor3.zeppla.online/qDDBAJ.../[SuperPSX.com]-Game.pkg  [with session headers]
 [INFO] [probe] url sanitized for libSceHttp (78 -> 86 chars)
 [INFO] [probe] createConnection rc=0x01002001

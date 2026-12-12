@@ -163,7 +163,7 @@ def draw_header(c, web_url):
 
     c.text(MARGIN + 88, 26, 3, TEXT, "OribusDM")
     c.text(MARGIN + 90, 82, 1, TEXT_DIM,
-           "PS4 download manager  v1.0.6  -  title ORBD00001")
+           "PS4 download manager  v1.0.7  -  title ORBD00001")
 
     c.text_right(WIDTH - MARGIN, 30, 1, TEXT_DIM, "PASTE LINKS FROM YOUR PHONE")
     c.text_right(WIDTH - MARGIN, 52, 2, ACCENT, web_url)

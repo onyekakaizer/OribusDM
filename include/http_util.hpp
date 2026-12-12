@@ -263,6 +263,27 @@ inline bool ranged_probe_requires_plain_get(int status)
     return status == 400 || status == 401 || status == 403 || status == 416;
 }
 
+// Well-known libSceHttp error codes. 0x80431073 is what GitHub Releases hits
+// when the 302 to objects.githubusercontent.com carries more response headers
+// than the library's default ~4 KiB buffer.
+constexpr uint32_t kSceHttpErrorTooLargeResponseHeader = 0x80431073u;
+
+inline bool is_header_too_large_error(int32_t rc)
+{
+    return static_cast<uint32_t>(rc) == kSceHttpErrorTooLargeResponseHeader;
+}
+
+// Decodes an SCE return code into text suitable for the dashboard / logs.
+inline std::string sce_error_text(int32_t rc)
+{
+    if (is_header_too_large_error(rc))
+        return "HTTP response headers too large (0x80431073)";
+
+    char buffer[64];
+    snprintf(buffer, sizeof(buffer), "SCE error 0x%08X", static_cast<unsigned>(rc));
+    return buffer;
+}
+
 // Human-readable failure text for the UI / job error field.
 inline std::string http_status_hint(int status)
 {

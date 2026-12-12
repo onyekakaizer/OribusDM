@@ -385,6 +385,22 @@ call, which is exactly where the 401 trace stopped. Teardown calls are logged
 *before* they are issued (`calling deleteRequest(...)`), so a fault can never hide
 which call was in flight.
 
+### Large redirect headers (GitHub Releases)
+
+`libSceHttp` ships with a ~4 KiB response-header buffer. GitHub Releases answers
+`/releases/download/...` with a 302 to `objects.githubusercontent.com` whose header
+block is considerably larger, which fails the redirect with
+`0x80431073` (`SCE_HTTP_ERROR_TOO_LARGE_RESPONSE_HEADER`). The template therefore
+calls `sceHttpSetResponseHeaderMaxSize(tmpl, 64 * 1024)` right after
+`sceHttpCreateTemplate()`, and the header copy path accepts up to the same 64 KiB.
+The return code is logged (`[probe] setResponseHeaderMaxSize(65536) rc=…`), and the
+error decoder turns any remaining `0x80431073` into
+*"HTTP response headers too large (0x80431073)"* in the job error field.
+
+> The OpenOrbis header declares `sceHttpSetResponseHeaderMaxSize()` as a
+> parameterless `void` stub, so the correctly typed prototype lives in
+> `src/sce_http_extras.cpp`, which does not include `<orbis/Http.h>`.
+
 ### Three-stage probe
 
 1. **`HEAD`** — cheap and usually enough.
