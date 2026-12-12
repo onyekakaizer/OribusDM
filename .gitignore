@@ -6,6 +6,10 @@ eboot.bin
 *.elf
 *.oelf
 
+# ...but the published release snapshots are tracked
+!releases/
+!releases/*.pkg
+
 # Generated system metadata
 sce_sys/param.sfo
 

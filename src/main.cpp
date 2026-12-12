@@ -1080,6 +1080,8 @@ void Application::render_side_panel()
                                                   : "single stream";
         if (job->http_status > 0)
             connection_info += "   HTTP " + std::to_string(job->http_status);
+        if (job->custom_headers)
+            connection_info += "   session headers";
         ui_.text_clipped(x, y, 1, stat_width, theme::TextDim, connection_info);
         y += 20;
         if (!job->error.empty())

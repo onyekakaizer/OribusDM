@@ -89,6 +89,10 @@ struct IdmEngine::Job
     std::string state_path;
     std::string error;
 
+    // Browser session headers (optional), persisted in the .state sidecar.
+    std::string referer;
+    std::string cookie;
+
     std::atomic<int> state{static_cast<int>(JobState::Queued)};
     std::atomic<uint64_t> total{0};
     std::atomic<uint64_t> done{0};
@@ -101,6 +105,11 @@ struct IdmEngine::Job
     std::atomic<bool> extracted{false};
     std::atomic<bool> pause_req{false};
     std::atomic<bool> cancel_req{false};
+    std::atomic<bool> range_ignored{false};
+
+    // The server answered a ranged request with 200 OK: we restart the job as
+    // a single stream exactly once.
+    bool single_retry_done = false;
 
     int chunk_count = 1;
     uint64_t chunk_start[kMaxConnections] = {};
@@ -115,6 +124,14 @@ struct IdmEngine::Job
             chunk_start[i] = 0;
             chunk_end[i] = 0;
         }
+    }
+
+    HttpAuth auth() const
+    {
+        HttpAuth headers;
+        headers.referer = referer;
+        headers.cookie = cookie;
+        return headers;
     }
 
     JobState get_state() const { return static_cast<JobState>(state.load()); }
@@ -173,6 +190,8 @@ void save_job_state(IdmEngine::Job &job)
     DownloadState state;
     state.url = job.url;
     state.filename = job.filename;
+    state.referer = job.referer;
+    state.cookie = job.cookie;
     state.total = job.total.load();
     state.ranged = job.ranged.load();
     state.connections = job.chunk_count;
@@ -205,6 +224,12 @@ bool load_job_state(IdmEngine::Job &job)
 
     if (state.connections != job.chunk_count)
         return false;
+
+    // Headers are part of the session: resume with exactly what worked before.
+    if (!state.referer.empty())
+        job.referer = state.referer;
+    if (!state.cookie.empty())
+        job.cookie = state.cookie;
 
     job.ranged.store(state.ranged && job.chunk_count > 1);
 
@@ -470,7 +495,8 @@ bool IdmEngine::running() const
 // ---------------------------------------------------------------------------
 // IdmEngine - queue management
 // ---------------------------------------------------------------------------
-uint64_t IdmEngine::enqueue(const std::string &url, const std::string &dir)
+uint64_t IdmEngine::enqueue(const std::string &url, const std::string &dir,
+                            const std::string &referer, const std::string &cookie)
 {
     const std::string trimmed = trim(url);
     if (!is_http_url(trimmed))
@@ -483,6 +509,23 @@ uint64_t IdmEngine::enqueue(const std::string &url, const std::string &dir)
     job->url = trimmed;
     job->filename = filename_from_url(trimmed);
 
+    // Header values must never contain CR/LF: they come from the web UI and
+    // would otherwise be able to inject extra header lines.
+    auto clean_header = [](const std::string &value) {
+        std::string out;
+        out.reserve(value.size());
+        for (char c : value)
+        {
+            const unsigned char uc = static_cast<unsigned char>(c);
+            if (uc >= 0x20 && uc != 0x7f)
+                out.push_back(c);
+        }
+        return trim(out);
+    };
+
+    job->referer = clean_header(referer);
+    job->cookie = clean_header(cookie);
+
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         job->id = impl_->next_id++;
@@ -490,7 +533,9 @@ uint64_t IdmEngine::enqueue(const std::string &url, const std::string &dir)
         impl_->jobs.push_back(job);
     }
 
-    ORIBUS_LOG_INFO("queued job %llu: %s", static_cast<unsigned long long>(job->id), trimmed.c_str());
+    ORIBUS_LOG_INFO("queued job %llu: %s%s", static_cast<unsigned long long>(job->id),
+                    trimmed.c_str(),
+                    (!job->referer.empty() || !job->cookie.empty()) ? "  [with session headers]" : "");
     impl_->wake();
     return job->id;
 }
@@ -670,6 +715,7 @@ std::vector<JobInfo> IdmEngine::jobs() const
         info.http_status = job->http_status.load();
         info.resumable = !job->state_path.empty() && file_exists(job->state_path);
         info.extracted = job->extracted.load();
+        info.custom_headers = !job->referer.empty() || !job->cookie.empty();
         result.push_back(info);
     }
 
@@ -809,6 +855,8 @@ void IdmEngine::restore_sessions()
             job->path = target_path;
             job->state_path = state_file;
             job->filename = path_basename(target_path);
+            job->referer = state.referer;
+            job->cookie = state.cookie;
             job->total.store(size);
             job->ranged.store(conns > 1 && size >= kMinRangedSize);
             job->probed.store(true);
@@ -861,7 +909,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         }
 
         UrlInfo info;
-        if (!HttpClient::probe(job->url, info))
+        if (!HttpClient::probe(job->url, info, job->auth()))
         {
             job->error = info.error.empty() ? "could not query the server" : info.error;
             job->http_status.store(info.status);
@@ -1031,10 +1079,12 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 int status = 0;
                 uint64_t bytes = 0;
                 std::string error;
+                bool range_dropped = false;
 
                 const int64_t request_end = ranged ? static_cast<int64_t>(last) : -1;
                 const bool ok = HttpClient::fetch(job->url, pos, request_end, sink, cancelled,
-                                                  &status, &bytes, &error);
+                                                  &status, &bytes, &error, job->auth(),
+                                                  &range_dropped);
 
                 if (ok)
                 {
@@ -1049,6 +1099,20 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 if (job->pause_req.load())
                 {
                     outcomes[static_cast<size_t>(index)] = WorkerCode::Paused;
+                    return;
+                }
+
+                if (range_dropped)
+                {
+                    // The host ignored the Range header: flag the job for a
+                    // single-stream restart instead of failing it.
+                    job->range_ignored.store(true);
+                    {
+                        std::lock_guard<std::mutex> guard(error_mutex);
+                        if (first_error.empty())
+                            first_error = "server ignored Range requests";
+                    }
+                    outcomes[static_cast<size_t>(index)] = WorkerCode::Failed;
                     return;
                 }
 
@@ -1198,6 +1262,34 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         job->error = "cancelled";
         job->set_state(JobState::Cancelled);
         ORIBUS_LOG_INFO("job %llu cancelled", static_cast<unsigned long long>(job->id));
+        return;
+    }
+
+    // The server advertised ranges (or passed the probe) but answered with a
+    // full body. Restart once as a clean single stream rather than failing.
+    if (job->range_ignored.load() && job->ranged.load() && !job->single_retry_done)
+    {
+        job->single_retry_done = true;
+        job->ranged.store(false);
+        job->range_ignored.store(false);
+        job->probed.store(true);
+
+        ftruncate(fd, 0);
+        close(fd);
+
+        for (int i = 0; i < kMaxConnections; ++i)
+            job->chunk_done[i].store(0);
+        job->done.store(0);
+        job->speed.store(0.0);
+        remove_state_file(*job);
+
+        ORIBUS_LOG_WARN("%s ignored Range requests, restarting as a single stream",
+                        job->filename.c_str());
+        boot_log_note("[download] %s ignored Range, retrying single-stream",
+                      job->filename.c_str());
+
+        job->error.clear();
+        job->set_state(JobState::Queued);
         return;
     }
 

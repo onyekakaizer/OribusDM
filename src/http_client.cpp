@@ -91,6 +91,24 @@ constexpr size_t kMaxHeaderBytes = 64 * 1024;
 // Accept every certificate. PlayStation titles routinely hit CDNs that use
 // chains Sony's trust store does not ship; the payload itself is verified by
 // the user from the source they pasted.
+// Strip CR/LF and control bytes from a header value: these arrive from the web
+// UI and must never be able to inject a second header line.
+std::string sanitize_header_value(const std::string &value)
+{
+    std::string out;
+    out.reserve(value.size());
+
+    for (char c : value)
+    {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20 || uc == 0x7f)
+            continue;
+        out.push_back(c);
+    }
+
+    return trim(out);
+}
+
 // Returning 0 tells libSceSsl to continue the handshake even when the console
 // trust store does not know the CDN chain. Homebrew packages are routinely
 // served from hosts Sony never shipped a root for, and the alternative is a
@@ -144,7 +162,8 @@ bool open_request(const std::string &url,
                   int &status,
                   std::string &headers,
                   std::string &final_url,
-                  std::string &error)
+                  std::string &error,
+                  const HttpAuth &auth)
 {
     if (!HttpClient::ready())
     {
@@ -213,6 +232,21 @@ bool open_request(const std::string &url,
         // mirrors answer 401/403 to unknown agents) serve the file.
         probe_trace(verbose, "addUserAgentHeader",
                     sceHttpAddRequestHeader(session.req, "User-Agent", kUserAgent, kHeaderModeAdd));
+
+        // Session headers supplied from the web UI (browser DevTools values).
+        if (!auth.referer.empty())
+        {
+            const std::string value = sanitize_header_value(auth.referer);
+            probe_trace(verbose, "addRefererHeader",
+                        sceHttpAddRequestHeader(session.req, "Referer", value.c_str(), kHeaderModeAdd));
+        }
+
+        if (!auth.cookie.empty())
+        {
+            const std::string value = sanitize_header_value(auth.cookie);
+            probe_trace(verbose, "addCookieHeader",
+                        sceHttpAddRequestHeader(session.req, "Cookie", value.c_str(), kHeaderModeAdd));
+        }
 
         if (ranged)
         {
@@ -402,7 +436,7 @@ bool HttpClient::ready()
     return g_initialized.load();
 }
 
-bool HttpClient::probe(const std::string &url, UrlInfo &info)
+bool HttpClient::probe(const std::string &url, UrlInfo &info, const HttpAuth &auth)
 {
     info = UrlInfo();
     info.final_url = url;
@@ -413,7 +447,10 @@ bool HttpClient::probe(const std::string &url, UrlInfo &info)
     std::string final_url;
     std::string error;
 
-    bool head_ok = open_request(url, true, false, 0, -1, session, status, headers, final_url, error);
+    bool used_plain_get = false;
+
+    bool head_ok = open_request(url, true, false, 0, -1, session, status, headers, final_url, error,
+                                auth);
 
     // Plenty of file hosts answer HEAD with 401/403/405/501 (or reject it
     // outright) while serving GET normally: retry with a one byte ranged GET.
@@ -424,7 +461,24 @@ bool HttpClient::probe(const std::string &url, UrlInfo &info)
             probe_note(true, "HEAD rejected with HTTP %d, retrying with GET Range: bytes=0-0", status);
 
         session.close();
-        head_ok = open_request(url, false, true, 0, 0, session, status, headers, final_url, error);
+        head_ok = open_request(url, false, true, 0, 0, session, status, headers, final_url, error,
+                               auth);
+    }
+
+    // Some hosts reject ranged probes as well (or answer 416 because they
+    // ignore the Range header). A plain GET without Range is the last, always
+    // valid probe: read the headers, then drop the connection without touching
+    // the body.
+    if (!head_ok || ranged_probe_requires_plain_get(status))
+    {
+        if (head_ok)
+            probe_note(true, "ranged GET rejected with HTTP %d, retrying with a plain GET (no Range)",
+                       status);
+
+        session.close();
+        head_ok = open_request(url, false, false, 0, -1, session, status, headers, final_url, error,
+                               auth);
+        used_plain_get = true;
     }
 
     if (!head_ok)
@@ -449,6 +503,14 @@ bool HttpClient::probe(const std::string &url, UrlInfo &info)
     }
 
     info.accept_ranges = header_contains_token(headers, "accept-ranges", "bytes");
+
+    // The host already refused a ranged probe, so never trust a range here:
+    // downloading as a single stream is the only safe option.
+    if (used_plain_get)
+    {
+        info.accept_ranges = false;
+        info.range_verified = false;
+    }
 
     const std::string disposition = header_value(headers, "content-disposition");
     if (!disposition.empty())
@@ -505,7 +567,7 @@ bool HttpClient::probe(const std::string &url, UrlInfo &info)
         std::string probe_error;
 
         if (open_request(final_url, false, true, 0, 0, probe_session, probe_status,
-                         probe_headers, probe_url, probe_error))
+                         probe_headers, probe_url, probe_error, auth))
         {
             if (probe_status == 206)
             {
@@ -526,8 +588,13 @@ bool HttpClient::fetch(const std::string &url,
                        const CancelCheck &cancelled,
                        int *status_out,
                        uint64_t *bytes_out,
-                       std::string *error_out)
+                       std::string *error_out,
+                       const HttpAuth &auth,
+                       bool *range_dropped)
 {
+    if (range_dropped)
+        *range_dropped = false;
+
     int status = 0;
     uint64_t total = 0;
     std::string error;
@@ -540,7 +607,7 @@ bool HttpClient::fetch(const std::string &url,
     std::string final_url;
 
     if (!open_request(url, false, ranged, range_start, range_end, session, status, headers,
-                      final_url, error))
+                      final_url, error, auth))
     {
         if (status_out)
             *status_out = 0;
@@ -569,6 +636,11 @@ bool HttpClient::fetch(const std::string &url,
     // caller has to restart from byte zero.
     if (expects_partial && status != 206)
     {
+        // The server answered a ranged request with a full body: tell the
+        // engine so it can restart the job as a single stream.
+        if (range_dropped)
+            *range_dropped = (status == 200);
+
         if (error_out)
             *error_out = "server ignored the Range request";
         if (bytes_out)

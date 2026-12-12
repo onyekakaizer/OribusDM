@@ -385,12 +385,35 @@ call, which is exactly where the 401 trace stopped. Teardown calls are logged
 *before* they are issued (`calling deleteRequest(...)`), so a fault can never hide
 which call was in flight.
 
-`HEAD` probes that come back **400/401/403/405/501** are retried automatically as
-a `GET` with `Range: bytes=0-0`, `Accept: */*`, `Accept-Encoding: identity` and a
-browser-shaped `User-Agent` (many mirrors gate on it). If the GET also fails,
-the job becomes `Failed` with a specific message such as
-*HTTP 401 Unauthorized - the link expired or needs a login token* instead of
-taking the application down.
+### Three-stage probe
+
+1. **`HEAD`** — cheap and usually enough.
+2. If HEAD fails or returns **400/401/403/405/501**: **`GET` with `Range: bytes=0-0`**
+   (still only headers, body dropped).
+3. If the ranged probe is rejected with **400/401/403/416**: **plain `GET` without
+   any `Range` header**. The status, `Content-Length` and `Content-Disposition`
+   come from the response headers and the connection is closed without reading
+   the body.
+
+A successful plain-GET probe forces the job to **single-stream**, since the host
+has already refused ranged access. If a host advertises ranges and then answers a
+chunk request with `200 OK`, the engine notices (`range_dropped`), wipes the
+partial data and **restarts once as a clean single-stream download** instead of
+failing — so an over-eager `Accept-Ranges` header can never break a download.
+
+If even the plain GET fails, the job becomes `Failed` with a specific message such
+as *HTTP 401 Unauthorized - the link expired or needs a login token*, and the
+dashboard keeps running.
+
+### Session headers (Referer / Cookie)
+
+The paste page at `http://<ps4-ip>:8080` has an optional **Referer URL** and
+**Cookie header** section (DevTools → Network → copy request headers). Both are
+sent on the probe **and** on every download connection, and are written to the
+`.state` sidecar (percent-encoded so cookies containing `;`, `=`, or newlines
+survive) so a paused download resumes with the exact same browser session. Header
+values are stripped of CR/LF before they reach `libSceHttp`, so the web form can
+never inject additional headers.
 
 Each request is traced line by line into `/data/pkg/oribusdm.log`
 (`[probe] createTemplate`, `setSslCallback`, `disableStrictTlsFlags`,

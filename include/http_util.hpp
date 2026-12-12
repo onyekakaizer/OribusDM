@@ -256,6 +256,13 @@ inline bool head_status_requires_get_fallback(int status)
     return status == 400 || status == 401 || status == 403 || status == 405 || status == 501;
 }
 
+// A ranged GET probe carries "Range: bytes=0-0"; some hosts answer it with 416
+// (or an auth error) even though a normal GET works.
+inline bool ranged_probe_requires_plain_get(int status)
+{
+    return status == 400 || status == 401 || status == 403 || status == 416;
+}
+
 // Human-readable failure text for the UI / job error field.
 inline std::string http_status_hint(int status)
 {
@@ -284,6 +291,94 @@ inline std::string http_status_hint(int status)
             return "HTTP " + std::to_string(status) + " - redirect without a usable Location";
         return "HTTP " + std::to_string(status);
     }
+}
+
+// Minimal JSON string reader for the paste API: finds "key", then a quoted
+// value, and unescapes the standard sequences (including \uXXXX BMP).
+inline std::string extract_json_string(const std::string &body, const std::string &key)
+{
+    const std::string needle = "\"" + key + "\"";
+    size_t pos = body.find(needle);
+    if (pos == std::string::npos)
+        return std::string();
+
+    pos += needle.size();
+    while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\n' || body[pos] == '\r'))
+        ++pos;
+
+    if (pos >= body.size() || body[pos] != ':')
+        return std::string();
+    ++pos;
+
+    while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\n' || body[pos] == '\r'))
+        ++pos;
+
+    if (pos >= body.size() || body[pos] != '"')
+        return std::string();
+    ++pos;
+
+    std::string out;
+    while (pos < body.size())
+    {
+        const char c = body[pos++];
+        if (c == '"')
+            break;
+
+        if (c == '\\' && pos < body.size())
+        {
+            const char escape = body[pos++];
+            switch (escape)
+            {
+            case 'n': out.push_back('\n'); break;
+            case 'r': out.push_back('\r'); break;
+            case 't': out.push_back('\t'); break;
+            case 'b': out.push_back('\b'); break;
+            case 'f': out.push_back('\f'); break;
+            case '/': out.push_back('/'); break;
+            case '\\': out.push_back('\\'); break;
+            case '"': out.push_back('"'); break;
+            case 'u':
+            {
+                if (pos + 4 > body.size())
+                    break;
+                unsigned code = 0;
+                for (int i = 0; i < 4; ++i)
+                {
+                    const char h = body[pos + static_cast<size_t>(i)];
+                    code <<= 4;
+                    if (h >= '0' && h <= '9') code |= static_cast<unsigned>(h - '0');
+                    else if (h >= 'a' && h <= 'f') code |= static_cast<unsigned>(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') code |= static_cast<unsigned>(h - 'A' + 10);
+                }
+                pos += 4;
+                if (code < 0x80)
+                {
+                    out.push_back(static_cast<char>(code));
+                }
+                else if (code < 0x800)
+                {
+                    out.push_back(static_cast<char>(0xC0 | (code >> 6)));
+                    out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                }
+                else
+                {
+                    out.push_back(static_cast<char>(0xE0 | (code >> 12)));
+                    out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+                    out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                }
+                break;
+            }
+            default:
+                out.push_back(escape);
+                break;
+            }
+            continue;
+        }
+
+        out.push_back(c);
+    }
+
+    return trim(out);
 }
 
 // Extract every http(s) URL from a request body. Handles JSON payloads,

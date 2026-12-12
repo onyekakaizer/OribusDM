@@ -50,6 +50,7 @@ struct JobInfo
     int http_status = 0;
     bool resumable = false;
     bool extracted = false;
+    bool custom_headers = false;
 
     double fraction() const
     {
@@ -77,8 +78,12 @@ public:
     void stop();
     bool running() const;
 
-    // Queue a URL. Returns the new job id (0 on invalid URL).
-    uint64_t enqueue(const std::string &url, const std::string &dir = std::string());
+    // Queue a URL. `referer` / `cookie` are optional browser session headers
+    // forwarded on the probe and on every download request.
+    uint64_t enqueue(const std::string &url,
+                     const std::string &dir = std::string(),
+                     const std::string &referer = std::string(),
+                     const std::string &cookie = std::string());
 
     void pause(uint64_t id);
     void resume(uint64_t id);

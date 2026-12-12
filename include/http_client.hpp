@@ -30,6 +30,17 @@ struct UrlInfo
     std::string error;               // human readable error when status == 0
 };
 
+// Optional per-job HTTP headers. Real-world file hosts gate on the browser
+// session: the same URL answers 401 without the Referer and Cookie that the
+// download page used.
+struct HttpAuth
+{
+    std::string referer;
+    std::string cookie;
+
+    bool empty() const { return referer.empty() && cookie.empty(); }
+};
+
 using DataSink = std::function<bool(const uint8_t *data, size_t length)>;
 using CancelCheck = std::function<bool()>;
 
@@ -42,7 +53,9 @@ public:
     static bool ready();
 
     // Query size / range support / filename without downloading the payload.
-    static bool probe(const std::string &url, UrlInfo &info);
+    // HEAD is tried first, then a ranged GET, then a plain GET without Range.
+    static bool probe(const std::string &url, UrlInfo &info,
+                      const HttpAuth &auth = HttpAuth());
 
     // Stream a byte range into on_data. range_end < 0 means "to end of file".
     // Returns true when the whole range was delivered.
@@ -53,7 +66,9 @@ public:
                       const CancelCheck &cancelled,
                       int *status_out,
                       uint64_t *bytes_out,
-                      std::string *error_out);
+                      std::string *error_out,
+                      const HttpAuth &auth = HttpAuth(),
+                      bool *range_dropped = nullptr);
 
     // Download a small document (used by the ZIP / link helpers) into memory.
     static bool get_text(const std::string &url, std::string &out, size_t max_bytes = 64 * 1024);

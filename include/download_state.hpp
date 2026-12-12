@@ -18,6 +18,7 @@
 #define ORIBUS_DOWNLOAD_STATE_HPP
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -32,6 +33,12 @@ struct DownloadState
 {
     std::string url;
     std::string filename;
+
+    // Session headers captured from the browser (Referer / Cookie). Percent-
+    // encoded on disk so a single line always survives the line-based format.
+    std::string referer;
+    std::string cookie;
+
     uint64_t total = 0;
     bool ranged = false;
     int connections = 1;
@@ -41,6 +48,8 @@ struct DownloadState
     {
         url.clear();
         filename.clear();
+        referer.clear();
+        cookie.clear();
         total = 0;
         ranged = false;
         connections = 1;
@@ -48,6 +57,37 @@ struct DownloadState
             chunk_done[i] = 0;
     }
 };
+
+// Newlines and '%' must be escaped or they would break the line format / the
+// decoder. Everything else (including '=' and ';' found in cookies) is safe
+// because the parser splits on the first '='.
+inline std::string encode_state_value(const std::string &value)
+{
+    std::string out;
+    out.reserve(value.size());
+
+    for (char c : value)
+    {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc == '%' || uc < 0x20 || uc == 0x7f)
+        {
+            char buffer[8];
+            snprintf(buffer, sizeof(buffer), "%%%02X", static_cast<unsigned>(uc));
+            out += buffer;
+        }
+        else
+        {
+            out.push_back(c);
+        }
+    }
+
+    return out;
+}
+
+inline std::string decode_state_value(const std::string &value)
+{
+    return url_decode(value);
+}
 
 inline bool parse_u64_dec(const std::string &text, uint64_t &value)
 {
@@ -70,6 +110,8 @@ inline std::string serialize_download_state(const DownloadState &state)
     data += '\n';
     data += "url=" + state.url + '\n';
     data += "file=" + state.filename + '\n';
+    data += "referer=" + encode_state_value(state.referer) + '\n';
+    data += "cookie=" + encode_state_value(state.cookie) + '\n';
     data += "size=" + std::to_string(state.total) + '\n';
     data += std::string("ranged=") + (state.ranged ? "1" : "0") + '\n';
     data += "conns=" + std::to_string(state.connections) + '\n';
@@ -117,6 +159,14 @@ inline bool parse_download_state(const std::string &data, DownloadState &out, st
         else if (key == "file")
         {
             out.filename = value;
+        }
+        else if (key == "referer")
+        {
+            out.referer = decode_state_value(value);
+        }
+        else if (key == "cookie")
+        {
+            out.cookie = decode_state_value(value);
         }
         else if (key == "size")
         {

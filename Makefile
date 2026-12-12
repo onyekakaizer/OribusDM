@@ -11,7 +11,9 @@
 # =============================================================================
 
 TITLE       := OribusDM
-VERSION     := 1.05
+# VERSION is what goes into param.sfo (max 8 chars); SEMVER names the artefact.
+VERSION     := 1.06
+SEMVER      := 1.0.6
 TITLE_ID    := ORBD00001
 CONTENT_ID  := IV0000-ORBD00001_00-ORIBUSDM00000000
 
@@ -162,6 +164,14 @@ font: include/font8x8.hpp
 include/font8x8.hpp: tools/gen_font.py
 	@python3 tools/gen_font.py 13
 
+# Snapshot the validated package under releases/ (tracked in git).
+.PHONY: release
+release: $(PKG)
+	@mkdir -p releases
+	@cp -f $(PKG) releases/$(TITLE)-v$(SEMVER).pkg
+	@echo "==> releases/$(TITLE)-v$(SEMVER).pkg ($$(du -h $(PKG) | cut -f1))"
+	@shasum -a 256 releases/$(TITLE)-v$(SEMVER).pkg 2>/dev/null || sha256sum releases/$(TITLE)-v$(SEMVER).pkg
+
 env:
 	@echo "host:        $(UNAME_S) $$(uname -m)"
 	@echo "toolchain:   $(TOOLCHAIN)"
@@ -169,7 +179,7 @@ env:
 	@echo "cxx:         $(CXX)"
 	@echo "ld:          $(LD)"
 	@echo "tools:       $(TOOLS)"
-	@echo "pkg:         $(PKG) ($(CONTENT_ID))"
+	@echo "pkg:         $(PKG) ($(CONTENT_ID)) v$(SEMVER)"
 	@echo "sources:     $(words $(SRC_FILES)) file(s)"
 
 check-tools: $(PKGTOOL) $(CREATEGP4) $(CREATEFSELF)

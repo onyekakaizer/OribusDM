@@ -94,6 +94,26 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
   button:active { transform: translateY(1px); filter: brightness(.95); }
   button.ghost { background: #1e2938; color: var(--muted); box-shadow: none; flex: 0 0 auto; }
   .hint { color: var(--muted); font-size: 13px; margin-top: 10px; }
+  details.advanced { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
+  details.advanced summary {
+    cursor: pointer; color: var(--muted); font-size: 13px; font-weight: 600;
+    list-style: none; padding: 6px 0; user-select: none;
+  }
+  details.advanced summary::-webkit-details-marker { display: none; }
+  details.advanced summary:before { content: "▸ "; color: var(--accent); }
+  details.advanced[open] summary:before { content: "▾ "; }
+  details.advanced label { margin-top: 12px; }
+  details.advanced .opt { text-transform: none; letter-spacing: 0; color: var(--text-faint, #5d6c80); }
+  input[type="url"], textarea.cookie {
+    width: 100%; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line);
+    background: #0e141d; color: var(--text); font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+    outline: none; resize: vertical;
+  }
+  input[type="url"]:focus, textarea.cookie:focus {
+    border-color: var(--accent); box-shadow: 0 0 0 3px rgba(76,141,255,.18);
+  }
+  .tip { color: var(--muted); font-size: 12px; line-height: 1.6; margin: 12px 0 0; }
+  .tip b { color: var(--text); font-weight: 600; }
   .status { margin-top: 18px; }
   .status h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0 0 10px; }
   .job {
@@ -134,6 +154,27 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
       <button id="send">Download on PS4</button>
       <button id="paste" class="ghost" type="button">Paste</button>
     </div>
+
+    <details class="advanced" id="advanced">
+      <summary>Blocked with 401 / 403? Add browser headers</summary>
+
+      <label for="referer">Referer URL <span class="opt">(optional)</span></label>
+      <input id="referer" type="url" inputmode="url" autocapitalize="off" autocorrect="off"
+             spellcheck="false" placeholder="https://file-host.com/download-page.html">
+
+      <label for="cookie">Cookie header <span class="opt">(optional)</span></label>
+      <textarea id="cookie" class="cookie" rows="2" spellcheck="false" autocomplete="off"
+                placeholder="session=abc123; cf_clearance=..."></textarea>
+
+      <p class="tip">
+        On the page that hosts the file, open <b>DevTools &rarr; Network</b>, reload,
+        click the file request, then copy <b>Referer</b> from Request Headers and the
+        whole <b>Cookie</b> value. Paste them here and the PS4 will send them with the
+        probe and with every download connection. They are stored with the job so a
+        paused download resumes with the same session.
+      </p>
+    </details>
+
     <div class="hint" id="hint">Direct http(s) links only. Saves to __TARGET__</div>
   </div>
 
@@ -207,6 +248,10 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
       .catch(function () {});
   }
 
+  var refererInput = document.getElementById('referer');
+  var cookieInput = document.getElementById('cookie');
+  var advanced = document.getElementById('advanced');
+
   function submit() {
     var raw = textarea.value || '';
     var urls = raw.split(/[\s,]+/).filter(function (u) { return /^https?:\/\//i.test(u); });
@@ -215,7 +260,11 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
     fetch('api/add', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ urls: urls })
+      body: JSON.stringify({
+        urls: urls,
+        referer: refererInput ? refererInput.value.trim() : '',
+        cookie: cookieInput ? cookieInput.value.trim() : ''
+      })
     }).then(function (r) { return r.json(); })
       .then(function (data) {
         if (data.queued > 0) {
@@ -229,6 +278,16 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
       .catch(function () { flash('Could not reach the PS4', true); })
       .then(function () { send.disabled = false; });
   }
+
+  // If the console rejected the last attempt with 401/403 the headers panel is
+  // the fix - open it automatically for convenience.
+  fetch('api/status', { cache: 'no-store' }).then(function (r) { return r.json(); })
+    .then(function (data) {
+      var jobs = data.jobs || [];
+      for (var i = 0; i < jobs.length; i++) {
+        if (/401|403/.test(jobs[i].error || '')) { advanced.open = true; break; }
+      }
+    }).catch(function () {});
 
   send.addEventListener('click', submit);
   paste.addEventListener('click', function () {
@@ -486,12 +545,17 @@ struct WebPasteServer::Impl
         else if (request.method == "POST" && path == "/api/add")
         {
             const std::vector<std::string> urls = extract_http_urls(request.body);
+
+            // Optional browser session headers (DevTools copy/paste).
+            const std::string referer = extract_json_string(request.body, "referer");
+            const std::string cookie = extract_json_string(request.body, "cookie");
+
             int queued = 0;
             int rejected = 0;
 
             for (const std::string &url : urls)
             {
-                if (engine && engine->enqueue(url) != 0)
+                if (engine && engine->enqueue(url, std::string(), referer, cookie) != 0)
                     ++queued;
                 else
                     ++rejected;

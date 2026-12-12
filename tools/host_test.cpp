@@ -287,6 +287,65 @@ void test_head_fallback_policy()
     check(!http_status_hint(418).empty(), "unknown statuses still get text");
 }
 
+void test_session_headers()
+{
+    printf("[session-headers]\n");
+
+    const std::string body =
+        "{\"urls\":[\"https://host/a.pkg\"],"
+        "\"referer\":\"https://host/download-page.html\","
+        "\"cookie\":\"session=abc123; cf_clearance=xyz\"}";
+
+    check(extract_json_string(body, "referer") == "https://host/download-page.html",
+          "referer is parsed from the paste API body");
+    check(extract_json_string(body, "cookie") == "session=abc123; cf_clearance=xyz",
+          "cookie keeps semicolons and equals signs");
+    check(extract_json_string(body, "missing").empty(), "missing keys yield an empty string");
+
+    check(extract_json_string("{\"cookie\":\"a\\\"b\"}", "cookie") == "a\"b",
+          "escaped quotes are unescaped");
+    check(extract_json_string("{\"cookie\":\"a\\u003Db\"}", "cookie") == "a=b",
+          "\\uXXXX escapes are decoded");
+    check(extract_json_string("{}", "cookie").empty(), "empty object yields nothing");
+
+    // Plain-GET policy used by the three-stage probe.
+    check(ranged_probe_requires_plain_get(400), "400 ranged probe retries without Range");
+    check(ranged_probe_requires_plain_get(401), "401 ranged probe retries without Range");
+    check(ranged_probe_requires_plain_get(403), "403 ranged probe retries without Range");
+    check(ranged_probe_requires_plain_get(416), "416 ranged probe retries without Range");
+    check(!ranged_probe_requires_plain_get(200), "200 does not retry");
+
+    // Headers must survive a pause/resume cycle in the .state file, including
+    // values with newlines (which would otherwise break the line format).
+    DownloadState state;
+    state.url = "https://host/a.pkg";
+    state.filename = "a.pkg";
+    state.total = 1024;
+    state.connections = 1;
+    state.referer = "https://host/page.html?x=1&y=2";
+    state.cookie = "session=abc=123; token=zzz\nsecond=line";
+
+    const std::string serialized = serialize_download_state(state);
+    check(serialized.find('\n') != std::string::npos, "state is line based");
+
+    DownloadState parsed;
+    std::string error;
+    check(parse_download_state(serialized, parsed, &error), "state with headers parses");
+    check(parsed.referer == state.referer, "referer round trips through the state file");
+    check(parsed.cookie == state.cookie, "cookie (with newline) round trips through the state file");
+    check(serialized.find("referer=") != std::string::npos, "referer key is written");
+    check(serialized.find("cookie=") != std::string::npos, "cookie key is written");
+
+    // Files written by v1.0.5 (no header keys) must still load.
+    DownloadState legacy;
+    const std::string legacy_data =
+        "ORIBUSDM-STATE 1\nurl=https://host/old.pkg\nfile=old.pkg\nsize=2048\n"
+        "ranged=0\nconns=1\nchunk0=512\n";
+    check(parse_download_state(legacy_data, legacy, &error), "legacy state files still parse");
+    check(legacy.referer.empty() && legacy.cookie.empty(), "legacy state has empty headers");
+    check(legacy.chunk_done[0] == 512, "legacy chunk offsets survive");
+}
+
 void test_chunk_plan()
 {
     printf("[chunks]\n");
@@ -394,6 +453,7 @@ int main(int argc, char **argv)
     test_http_helpers();
     test_url_sanitizing();
     test_head_fallback_policy();
+    test_session_headers();
     test_chunk_plan();
     test_download_state();
     test_filesystem();

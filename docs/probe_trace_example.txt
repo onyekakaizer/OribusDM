@@ -1,16 +1,16 @@
-Excerpt from /data/pkg/oribusdm.log for the URL that used to end in a crash.
-The host answers HEAD with 401, so the probe falls back to a ranged GET; the
-response headers are copied and the library-owned buffer is never freed.
+Excerpt from /data/pkg/oribusdm.log for a file host that rejects HEAD *and* ranged
+probes, and gates on the browser session (Referer + Cookie from the paste page).
 
-[INFO] queued job 1: https://stor3.zeppla.online/qDDBAJSgeA7aTCnDUpv_U/[SuperPSX.com]-Game.pkg
+[INFO] queued job 1: https://stor3.zeppla.online/qDDBAJ.../[SuperPSX.com]-Game.pkg  [with session headers]
 [INFO] [probe] url sanitized for libSceHttp (78 -> 86 chars)
 [INFO] [probe] createConnection rc=0x01002001
 [INFO] [probe] createRequest rc=0x03002001
 [INFO] [probe] addAcceptHeader rc=0x00000000
 [INFO] [probe] addAcceptEncodingHeader rc=0x00000000
 [INFO] [probe] addUserAgentHeader rc=0x00000000
+[INFO] [probe] addRefererHeader rc=0x00000000
+[INFO] [probe] addCookieHeader rc=0x00000000
 [INFO] [probe] sendRequest rc=0x00000000
-[INFO] [probe] getStatusCode rc=0x00000000
 [INFO] [probe] status=401 method=HEAD
 [INFO] [probe] getAllResponseHeaders rc=0x00000000 size=999
 [INFO] [probe] headers copied (999 bytes, library-owned buffer left untouched)
@@ -18,26 +18,32 @@ response headers are copied and the library-owned buffer is never freed.
 [INFO] [probe] deleteRequest rc=0x00000000
 [INFO] [probe] calling deleteConnection(0x01002001)
 [INFO] [probe] deleteConnection rc=0x00000000
+
 [INFO] [probe] HEAD rejected with HTTP 401, retrying with GET Range: bytes=0-0
 [INFO] [probe] createConnection rc=0x01002002
-[INFO] [probe] createRequest rc=0x03002002
 [INFO] [probe] addRangeHeader rc=0x00000000
-[INFO] [probe] sendRequest rc=0x00000000
-[INFO] [probe] getStatusCode rc=0x00000000
-[INFO] [probe] status=206 method=GET
-[INFO] [probe] getAllResponseHeaders rc=0x00000000 size=1180
-[INFO] [probe] headers copied (1180 bytes, library-owned buffer left untouched)
+[INFO] [probe] status=416 method=GET
 [INFO] [probe] calling deleteRequest(0x03002002)
 [INFO] [probe] deleteRequest rc=0x00000000
-[INFO] [probe] calling deleteConnection(0x01002002)
-[INFO] [probe] deleteConnection rc=0x00000000
-[INFO] downloading [SuperPSX.com]-Game.pkg (2.4 GB) via 8 connection(s), 0 B already present
 
-If the ranged GET also answers 401, the job fails cleanly instead of crashing:
+[INFO] [probe] ranged GET rejected with HTTP 416, retrying with a plain GET (no Range)
+[INFO] [probe] createConnection rc=0x01002003
+[INFO] [probe] createRequest rc=0x03002003
+[INFO] [probe] addRefererHeader rc=0x00000000
+[INFO] [probe] addCookieHeader rc=0x00000000
+[INFO] [probe] sendRequest rc=0x00000000
+[INFO] [probe] status=200 method=GET
+[INFO] [probe] getAllResponseHeaders rc=0x00000000 size=1204
+[INFO] [probe] headers copied (1204 bytes, library-owned buffer left untouched)
+[INFO] [probe] calling deleteRequest(0x03002003)
+[INFO] [probe] deleteRequest rc=0x00000000
+[INFO] downloading [SuperPSX.com]-Game.pkg (2.4 GB) via 1 connection(s), 0 B already present
 
-[ERROR] probe of https://... failed: HTTP 401 Unauthorized - the link expired or needs a login token
-[probe] giving up: HTTP 401 Unauthorized - the link expired or needs a login token
+Because the successful probe was a plain GET, the job is marked single-stream and
+never asks the host for ranges again.
 
-and the dashboard shows the job as Failed with that message. The template is
-created once at startup and deleted only at shutdown, so per-request teardown
-only ever touches a Request and its Connection.
+If a host advertises ranges but then answers a chunk request with 200 OK, the
+engine notices and restarts once, single-stream:
+
+[WARN] [probe] server ignored Range requests
+[WARN] [SuperPSX.com]-Game.pkg ignored Range requests, restarting as a single stream
