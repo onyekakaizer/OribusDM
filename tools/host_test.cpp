@@ -11,10 +11,13 @@
 #include "archive_extractor.hpp"
 #include "chunk_plan.hpp"
 #include "download_state.hpp"
+#include "file_manager.hpp"
 #include "http_request_framer.hpp"
+#include "job_locks.hpp"
 #include "http_util.hpp"
 #include "oribus.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -347,6 +350,141 @@ void test_session_headers()
     check(legacy.chunk_done[0] == 512, "legacy chunk offsets survive");
 }
 
+void test_saved_files()
+{
+    printf("[saved-files]\n");
+
+    const std::string dir = "/tmp/oribus_files_test";
+    system("rm -rf /tmp/oribus_files_test");
+    check(make_dirs(dir), "save folder created");
+
+    check(write_text_file(dir + "/game.pkg", std::string(2048, 'p')), "package written");
+    check(write_text_file(dir + "/pack.zip", std::string(512, 'z')), "archive written");
+    check(write_text_file(dir + "/game.pkg.state", "ORIBUSDM-STATE 1\n"), "sidecar written");
+    check(write_text_file(dir + "/oribusdm.log", "log\n"), "log written");
+    check(write_text_file(dir + "/.hidden", "x"), "dotfile written");
+    check(make_dirs(dir + "/subdir"), "subdirectory created");
+
+    const std::vector<std::string> locked = {"pack.zip"};
+    const FileListing listing = list_saved_files(dir, locked);
+
+    check(listing.ok, "listing succeeds");
+    check(listing.files.size() == 2, "only user-visible regular files are listed");
+
+    bool has_pkg = false;
+    bool has_zip = false;
+    bool saw_state = false;
+    bool saw_log = false;
+    bool saw_hidden = false;
+    bool saw_subdir = false;
+
+    for (const SavedFile &file : listing.files)
+    {
+        if (file.name == "game.pkg")
+        {
+            has_pkg = true;
+            check(file.size == 2048, "package size reported");
+            check(file.package && !file.archive, "package type detected");
+            check(!file.active, "completed package is not locked");
+        }
+        if (file.name == "pack.zip")
+        {
+            has_zip = true;
+            check(file.active, "actively downloaded archive is flagged");
+            check(file.archive && !file.package, "archive type detected");
+        }
+        if (file.name == "game.pkg.state")
+            saw_state = true;
+        if (file.name == "oribusdm.log")
+            saw_log = true;
+        if (file.name == ".hidden")
+            saw_hidden = true;
+        if (file.name == "subdir")
+            saw_subdir = true;
+    }
+
+    check(has_pkg && has_zip, "both real files listed");
+    check(!saw_state, "state sidecar hidden from the listing");
+    check(!saw_log, "application log hidden from the listing");
+    check(!saw_hidden, "dotfiles hidden from the listing");
+    check(!saw_subdir, "directories hidden from the listing");
+
+    // Path traversal and malformed names are refused.
+    const char *bad_names[] = {"../escape.pkg", "..", ".", "", "a/b.pkg", "a\\b.pkg",
+                               "C:evil.pkg", "bad\nname"};
+    for (const char *bad : bad_names)
+        check(!is_safe_file_name(bad), std::string("rejects name '") + bad + "'");
+
+    std::string error;
+    check(!delete_saved_file(dir, "../escape.pkg", locked, error), "traversal delete refused");
+    check(!delete_saved_file(dir, "pack.zip", locked, error), "locked file delete refused");
+    check(error.find("in use") != std::string::npos, "locked refusal explains why");
+    check(!delete_saved_file(dir, "missing.pkg", locked, error), "missing file delete refused");
+    check(!delete_saved_file(dir, "subdir", locked, error), "directory delete refused");
+
+    // Deleting a package must also drop its .state sidecar.
+    check(file_exists(dir + "/game.pkg.state"), "sidecar exists before delete");
+    check(delete_saved_file(dir, "game.pkg", locked, error), "package delete succeeds");
+    check(!file_exists(dir + "/game.pkg"), "package removed from disk");
+    check(!file_exists(dir + "/game.pkg.state"), "matching .state sidecar removed");
+
+    // The remaining archive is still there and still locked.
+    check(file_exists(dir + "/pack.zip"), "unrelated file untouched");
+    check(state_sidecar_for("pack.zip") == "pack.zip.state", "sidecar name is derived");
+    check(state_sidecar_for("../x") == "", "sidecar name refuses traversal");
+}
+
+void test_job_file_locks()
+{
+    printf("[job-locks]\n");
+
+    std::vector<JobInfo> jobs;
+    JobInfo running;
+    running.id = 1;
+    running.filename = "active.pkg";
+    running.path = "/data/pkg/active.pkg";
+    running.state = JobState::Downloading;
+    jobs.push_back(running);
+
+    JobInfo paused;
+    paused.id = 2;
+    paused.filename = "paused.zip";
+    paused.path = "/data/pkg/paused.zip";
+    paused.state = JobState::Paused;
+    jobs.push_back(paused);
+
+    JobInfo done;
+    done.id = 3;
+    done.filename = "done.pkg";
+    done.path = "/data/pkg/done.pkg";
+    done.state = JobState::Completed;
+    jobs.push_back(done);
+
+    JobInfo cancelled;
+    cancelled.id = 4;
+    cancelled.filename = "gone.pkg";
+    cancelled.path = "/data/pkg/gone.pkg";
+    cancelled.state = JobState::Cancelled;
+    jobs.push_back(cancelled);
+
+    const std::vector<std::string> locked = locked_file_names(jobs);
+
+    check(job_locks_its_file(JobState::Downloading), "downloading locks its file");
+    check(job_locks_its_file(JobState::Paused), "paused locks its file (resume needs it)");
+    check(job_locks_its_file(JobState::Failed), "failed locks its file (resume needs it)");
+    check(!job_locks_its_file(JobState::Completed), "completed does not lock its file");
+    check(!job_locks_its_file(JobState::Cancelled), "cancelled does not lock its file");
+
+    check(std::find(locked.begin(), locked.end(), "active.pkg") != locked.end(),
+          "active download is in the lock list");
+    check(std::find(locked.begin(), locked.end(), "paused.zip") != locked.end(),
+          "paused download is in the lock list");
+    check(std::find(locked.begin(), locked.end(), "done.pkg") == locked.end(),
+          "completed package is deletable");
+    check(std::find(locked.begin(), locked.end(), "gone.pkg") == locked.end(),
+          "cancelled package is deletable");
+}
+
 void test_request_framing()
 {
     printf("[request-framing]\n");
@@ -612,6 +750,8 @@ int main(int argc, char **argv)
     test_head_fallback_policy();
     test_session_headers();
     test_sce_error_decoding();
+    test_saved_files();
+    test_job_file_locks();
     test_request_framing();
     test_refresh_preserves_state();
     test_chunk_plan();

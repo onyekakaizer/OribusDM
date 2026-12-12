@@ -4,9 +4,11 @@
 #include "web_paste_server.hpp"
 
 #include "boot_log.hpp"
+#include "file_manager.hpp"
 #include "http_request_framer.hpp"
 #include "http_util.hpp"
 #include "idm_engine.hpp"
+#include "job_locks.hpp"
 #include "oribus.hpp"
 #include "thread_util.hpp"
 
@@ -145,6 +147,19 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
   .refresh .row2 { display: flex; gap: 8px; }
   .refresh .row2 input { flex: 1 1 0; }
   .refresh .hintline { color: var(--muted); font-size: 12px; margin: 2px 0 10px; }
+  .pathtag { text-transform: none; letter-spacing: 0; color: var(--muted); font-weight: 400; }
+  .file {
+    display: flex; align-items: center; gap: 10px;
+    border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px;
+    margin-bottom: 8px; background: #101823;
+  }
+  .file .fname { flex: 1 1 auto; font-size: 14px; word-break: break-all; }
+  .file .fmeta { flex: 0 0 auto; color: var(--muted); font-size: 12px; }
+  .file .badge {
+    flex: 0 0 auto; background: #3a2c12; color: #ffb020; border: 1px solid #6b4d16;
+    border-radius: 8px; padding: 4px 8px; font-size: 11px; font-weight: 700; letter-spacing: .04em;
+  }
+  .file button.mini { padding: 7px 12px; }
   .toast {
     position: fixed; left: 50%; bottom: 26px; transform: translate(-50%, 20px);
     background: #16324f; border: 1px solid #27507a; color: #dbe9ff;
@@ -200,6 +215,11 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
   <div class="status">
     <h2>Console queue</h2>
     <div id="jobs"><div class="job"><div class="name">Loading…</div></div></div>
+  </div>
+
+  <div class="status">
+    <h2>Saved files <span id="files-path" class="pathtag"></span></h2>
+    <div id="files"><div class="job"><div class="name">Loading…</div></div></div>
   </div>
 
   <footer>OribusDM __VERSION__ &middot; Title ID ORBD00001 &middot; writing to __TARGET__</footer>
@@ -350,6 +370,71 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
       .catch(function () {});
   }
 
+  var filesHost = document.getElementById('files');
+  var filesPath = document.getElementById('files-path');
+
+  function refreshFiles() {
+    fetch('api/files', { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (filesPath) {
+          filesPath.textContent = '· ' + (data.path || '') + ' · ' + fmtBytes(data.free) + ' free';
+        }
+        if (!filesHost) return;
+
+        if (!data.ok) {
+          filesHost.innerHTML = '<div class="job"><div class="name" style="color:#ff5f6d">' +
+            esc(data.error || 'cannot read folder') + '</div></div>';
+          return;
+        }
+        if (!data.files || !data.files.length) {
+          filesHost.innerHTML = '<div class="job"><div class="name">No saved files yet</div>' +
+            '<div class="meta"><span>Finished downloads appear here</span></div></div>';
+          return;
+        }
+
+        var html = '';
+        for (var i = 0; i < data.files.length; i++) {
+          var f = data.files[i];
+          html += '<div class="file">' +
+            '<div class="fname">' + esc(f.name) + '</div>' +
+            '<div class="fmeta">' + fmtBytes(f.size) + '</div>' +
+            (f.active
+              ? '<span class="badge">ACTIVE</span>'
+              : '<button class="mini" type="button" data-del="' + esc(f.name) + '">Delete</button>') +
+            '</div>';
+        }
+        filesHost.innerHTML = html;
+      })
+      .catch(function () {});
+  }
+
+  if (filesHost) {
+    filesHost.addEventListener('click', function (event) {
+      var button = event.target.closest('[data-del]');
+      if (!button) return;
+
+      var name = button.getAttribute('data-del');
+      if (!window.confirm('Delete ' + name + ' from the PS4? This cannot be undone.')) return;
+
+      fetch('api/files/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: name })
+      }).then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (data.ok) {
+            flash('Deleted ' + name);
+            refreshFiles();
+            refresh();
+          } else {
+            flash(data.error || 'Delete failed', true);
+          }
+        })
+        .catch(function () { flash('Could not reach the PS4', true); });
+    });
+  }
+
   function submitRefresh(id, form) {
     var url = (form.querySelector('.r-url').value || '').trim();
     if (!/^https?:\/\//i.test(url)) { flash('Paste the fresh http(s) URL', true); return; }
@@ -476,7 +561,9 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
   });
 
   refresh();
+  refreshFiles();
   setInterval(refresh, 2000);
+  setInterval(refreshFiles, 3000);
 })();
 </script>
 </body>
@@ -779,6 +866,64 @@ struct WebPasteServer::Impl
 
             std::string json = "{\"ok\":";
             json += ok ? "true" : "false";
+            if (!ok)
+                json += ",\"error\":\"" + json_escape(error) + "\"";
+            json += "}";
+            send_json(fd, 200, "OK", json);
+        }
+        else if (request.method == "GET" && path == "/api/files")
+        {
+            const std::string directory = engine ? engine->target() : std::string(kDataDir);
+            const std::vector<std::string> locked =
+                engine ? locked_file_names(engine->jobs()) : std::vector<std::string>();
+            const FileListing listing = list_saved_files(directory, locked);
+
+            std::string json = "{\"ok\":" + std::string(listing.ok ? "true" : "false");
+            json += ",\"path\":\"" + json_escape(directory) + "\"";
+            json += ",\"free\":" + std::to_string(listing.free_bytes);
+            if (!listing.ok)
+                json += ",\"error\":\"" + json_escape(listing.error) + "\"";
+
+            json += ",\"files\":[";
+            for (size_t i = 0; i < listing.files.size(); ++i)
+            {
+                const SavedFile &file = listing.files[i];
+                if (i > 0)
+                    json += ',';
+                json += "{\"name\":\"" + json_escape(file.name) + "\"";
+                json += ",\"size\":" + std::to_string(file.size);
+                json += ",\"active\":" + std::string(file.active ? "true" : "false");
+                json += ",\"package\":" + std::string(file.package ? "true" : "false");
+                json += ",\"archive\":" + std::string(file.archive ? "true" : "false");
+                json += "}";
+            }
+            json += "]}";
+
+            send_json(fd, 200, "OK", json);
+        }
+        else if (request.method == "POST" && path == "/api/files/delete")
+        {
+            const std::string name = extract_json_string(request.body, "name");
+            const std::string directory = engine ? engine->target() : std::string(kDataDir);
+            const std::vector<std::string> locked =
+                engine ? locked_file_names(engine->jobs()) : std::vector<std::string>();
+
+            std::string error;
+            bool ok = false;
+
+            if (name.empty())
+                error = "missing file name";
+            else
+                ok = delete_saved_file(directory, name, locked, error);
+
+            if (ok)
+            {
+                boot_log_note("[files] web delete %s/%s", directory.c_str(), name.c_str());
+                ORIBUS_LOG_INFO("[files] web delete %s/%s", directory.c_str(), name.c_str());
+                notify("OribusDM: deleted " + name);
+            }
+
+            std::string json = "{\"ok\":" + std::string(ok ? "true" : "false");
             if (!ok)
                 json += ",\"error\":\"" + json_escape(error) + "\"";
             json += "}";

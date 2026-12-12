@@ -3,13 +3,16 @@
  */
 #include "archive_extractor.hpp"
 #include "boot_log.hpp"
+#include "file_manager.hpp"
 #include "http_client.hpp"
 #include "idm_engine.hpp"
+#include "job_locks.hpp"
 #include "oribus.hpp"
 #include "system_service.hpp"
 #include "ui.hpp"
 #include "web_paste_server.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -210,6 +213,12 @@ private:
     void reveal_dashboard();
     void poll_system_service();
 
+    // Saved-file browser.
+    void handle_files_input(uint32_t pressed);
+    void refresh_files(bool force);
+    void delete_selected_file();
+    void render_files();
+
     Ui ui_;
     IdmEngine engine_;
     WebPasteServer web_;
@@ -232,6 +241,21 @@ private:
     std::string web_error_;
     std::string activity_cache_;
     uint64_t activity_refresh_at_ = 0;
+
+    enum class MainView
+    {
+        Downloads = 0,
+        Files
+    };
+
+    MainView view_ = MainView::Downloads;
+    FileListing files_;
+    uint64_t files_refresh_at_ = 0;
+    int file_selected_ = 0;
+    std::string confirm_file_delete_;
+    uint64_t confirm_file_until_ = 0;
+    uint64_t confirm_job_delete_ = 0;
+    uint64_t confirm_job_until_ = 0;
 
     InputMode mode_ = InputMode::Dashboard;
     std::string typed_url_;
@@ -649,6 +673,30 @@ void Application::handle_dashboard_input(uint32_t pressed)
     jobs_ = engine_.jobs();
     jobs_refresh_at_ = now_ms();
 
+    // [L2] switches the main panel between the download queue and the files
+    // that actually exist in the selected save folder.
+    if (pressed & ORBIS_PAD_BUTTON_L2)
+    {
+        view_ = (view_ == MainView::Downloads) ? MainView::Files : MainView::Downloads;
+        if (view_ == MainView::Files)
+        {
+            refresh_files(true);
+            file_selected_ = 0;
+            confirm_file_delete_.clear();
+        }
+        confirm_job_delete_ = 0;
+        status_message_ = (view_ == MainView::Files) ? "Saved files in " + engine_.target()
+                                                     : "Back to the download queue";
+        status_until_ = now_ms() + 4000;
+        return;
+    }
+
+    if (view_ == MainView::Files)
+    {
+        handle_files_input(pressed);
+        return;
+    }
+
     if (pressed & ORBIS_PAD_BUTTON_DOWN)
     {
         if (!jobs_.empty())
@@ -665,11 +713,59 @@ void Application::handle_dashboard_input(uint32_t pressed)
 
     if (pressed & ORBIS_PAD_BUTTON_CIRCLE)
     {
-        use_usb_ = !use_usb_;
-        const std::string target = use_usb_ ? kUsbDir : kDataDir;
-        engine_.set_target(target);
-        status_message_ = "New downloads go to " + target;
-        status_until_ = now_ms() + 5000;
+        JobInfo *job = selected_job(jobs_, selected_);
+        if (job == nullptr)
+        {
+            // No job selected: CIRCLE keeps its old meaning (switch drive).
+            use_usb_ = !use_usb_;
+            const std::string target = use_usb_ ? kUsbDir : kDataDir;
+            engine_.set_target(target);
+            status_message_ = "New downloads go to " + target;
+            status_until_ = now_ms() + 5000;
+        }
+        else if (job->state == JobState::Queued || job_state_is_active(job->state))
+        {
+            engine_.cancel(job->id);
+            status_message_ = "Cancelled " + job->filename;
+            status_until_ = now_ms() + 5000;
+        }
+        else if (now_ms() < confirm_job_until_ && confirm_job_delete_ == job->id)
+        {
+            // Second press: remove the job and its file from disk.
+            const std::string path = job->path;
+            const std::string filename = job->filename;
+            const uint64_t id = job->id;
+
+            confirm_job_delete_ = 0;
+            confirm_job_until_ = 0;
+
+            if (job->state == JobState::Completed && !path.empty())
+            {
+                std::string error;
+                if (!delete_saved_file(path_dirname(path), path_basename(path),
+                                       locked_file_names(jobs_), error))
+                {
+                    // No lock applies to a completed job, but report anything else.
+                    boot_log_note("delete after complete failed for %s: %s",
+                                  path.c_str(), error.c_str());
+                }
+            }
+
+            engine_.cancel(id);
+            engine_.remove(id);
+
+            status_message_ = "Deleted " + filename + " from disk";
+            status_until_ = now_ms() + 5000;
+            refresh_files(true);
+        }
+        else
+        {
+            confirm_job_delete_ = job->id;
+            confirm_job_until_ = now_ms() + 5000;
+            status_message_ = "Press [CIRCLE] again to delete " + job->filename +
+                              " from disk (and its .state)";
+            status_until_ = now_ms() + 5000;
+        }
     }
 
     if (pressed & ORBIS_PAD_BUTTON_SQUARE)
@@ -692,7 +788,7 @@ void Application::handle_dashboard_input(uint32_t pressed)
         status_until_ = now_ms() + 5000;
     }
 
-    if (pressed & ORBIS_PAD_BUTTON_L2)
+    if (pressed & ORBIS_PAD_BUTTON_L3)
     {
         engine_.set_auto_extract(!engine_.auto_extract());
         status_message_ = std::string("Auto-extract ") + (engine_.auto_extract() ? "enabled" : "disabled");
@@ -1284,12 +1380,23 @@ void Application::render_footer()
     ui_.rect(0, y, 1920, kFooterHeight, theme::Panel);
     ui_.rect(0, y, 1920, 2, theme::Line);
 
+    if (view_ == MainView::Files)
+    {
+        ui_.text(kMargin, y + 22, 1, theme::TextDim,
+                 "[D-PAD] select file    [CIRCLE] delete (press twice)    [TRIANGLE] rescan folder");
+        ui_.text(kMargin, y + 46, 1, theme::TextDim,
+                 "[L2] back to downloads    [L1] pause all    [R1] resume all    files marked ACTIVE cannot be deleted");
+        ui_.text(kMargin, y + 70, 1, theme::Accent,
+                 "Deleting a file also removes its .state sidecar, so no ghost download is left behind.");
+        return;
+    }
+
     ui_.text(kMargin, y + 22, 1, theme::TextDim,
-             "[D-PAD] select    [CROSS] pause / resume    [CIRCLE] cancel    [SQUARE] extract ZIP");
+             "[D-PAD] select    [CROSS] pause / resume    [CIRCLE] cancel / delete file (twice)    [SQUARE] extract ZIP");
     ui_.text(kMargin, y + 46, 1, theme::TextDim,
-             "[TRIANGLE] switch save location    [L1] pause all    [R1] resume all    [R2] clear finished");
+             "[TRIANGLE] switch save location    [L2] saved files    [L1] pause all    [R1] resume all    [R2] clear finished");
     ui_.text(kMargin, y + 70, 1, theme::Accent,
-             "[OPTIONS] type a URL with the system keyboard    [TOUCHPAD] built-in on-screen keyboard");
+             "[OPTIONS] type a URL with the system keyboard    [TOUCHPAD] built-in keyboard    [L3] auto-extract");
 
     const std::string clock = std::to_string(static_cast<unsigned long long>(
         (now_ms() - started_at_) / 1000)) + "s";
@@ -1362,6 +1469,208 @@ void Application::render_keyboard()
              "[D-PAD] move    [CROSS] type    [CIRCLE] backspace    [R1] queue download    [OPTIONS] close");
 }
 
+// ---------------------------------------------------------------------------
+// Saved-file browser
+// ---------------------------------------------------------------------------
+void Application::refresh_files(bool force)
+{
+    const uint64_t now = now_ms();
+    if (!force && now - files_refresh_at_ < 1500)
+        return;
+
+    files_refresh_at_ = now;
+
+    const std::vector<JobInfo> jobs = engine_.jobs();
+    files_ = list_saved_files(engine_.target(), locked_file_names(jobs));
+
+    if (file_selected_ >= static_cast<int>(files_.files.size()))
+        file_selected_ = files_.files.empty() ? 0 : static_cast<int>(files_.files.size()) - 1;
+}
+
+void Application::handle_files_input(uint32_t pressed)
+{
+    refresh_files(true);
+
+    if (pressed & ORBIS_PAD_BUTTON_DOWN)
+    {
+        if (!files_.files.empty())
+            file_selected_ = (file_selected_ + 1) % static_cast<int>(files_.files.size());
+        confirm_file_delete_.clear();
+    }
+
+    if (pressed & ORBIS_PAD_BUTTON_UP)
+    {
+        if (!files_.files.empty())
+            file_selected_ = (file_selected_ - 1 + static_cast<int>(files_.files.size())) %
+                             static_cast<int>(files_.files.size());
+        confirm_file_delete_.clear();
+    }
+
+    if (pressed & ORBIS_PAD_BUTTON_TRIANGLE)
+    {
+        refresh_files(true);
+        status_message_ = "Rescanned " + files_.directory;
+        status_until_ = now_ms() + 4000;
+    }
+
+    if (!(pressed & ORBIS_PAD_BUTTON_CIRCLE))
+        return;
+
+    if (files_.files.empty())
+    {
+        status_message_ = "No files to delete in " + files_.directory;
+        status_until_ = now_ms() + 4000;
+        return;
+    }
+
+    const SavedFile &file = files_.files[static_cast<size_t>(file_selected_)];
+
+    if (file.active)
+    {
+        status_message_ = file.name + " is in use by a download - cancel it in the queue first";
+        status_until_ = now_ms() + 6000;
+        return;
+    }
+
+    if (confirm_file_delete_ != file.name || now_ms() > confirm_file_until_)
+    {
+        confirm_file_delete_ = file.name;
+        confirm_file_until_ = now_ms() + 6000;
+        status_message_ = "Press [CIRCLE] again to permanently delete " + file.name;
+        status_until_ = now_ms() + 6000;
+        return;
+    }
+
+    delete_selected_file();
+}
+
+void Application::delete_selected_file()
+{
+    if (files_.files.empty())
+        return;
+
+    const std::string name = files_.files[static_cast<size_t>(file_selected_)].name;
+
+    std::string error;
+    if (!delete_saved_file(files_.directory, name, locked_file_names(engine_.jobs()), error))
+    {
+        status_message_ = "Could not delete " + name + ": " + error;
+        status_until_ = now_ms() + 7000;
+        boot_log_note("[files] delete failed for %s: %s", name.c_str(), error.c_str());
+        return;
+    }
+
+    confirm_file_delete_.clear();
+    confirm_file_until_ = 0;
+
+    status_message_ = "Deleted " + name + " (" + human_free_space(files_.directory) + ")";
+    status_until_ = now_ms() + 6000;
+
+    boot_log_note("[files] deleted %s/%s", files_.directory.c_str(), name.c_str());
+    ORIBUS_LOG_INFO("[files] deleted %s/%s", files_.directory.c_str(), name.c_str());
+
+    refresh_files(true);
+}
+
+void Application::render_files()
+{
+    ui_.rect(kLeftX, kPanelY, kLeftW, kPanelH, theme::Panel);
+    ui_.border(kLeftX, kPanelY, kLeftW, kPanelH, theme::Line, 1);
+
+    ui_.text(kLeftX + 24, kPanelY + 18, 2, theme::Text, "SAVED FILES");
+    ui_.text(kLeftX + 24 + 11 * 9 * 2 + 24, kPanelY + 24, 1, theme::Accent, files_.directory);
+    ui_.text_right(kLeftX + kLeftW - 24, kPanelY + 24, 1, theme::TextDim,
+                   human_free_space(files_.directory));
+    ui_.rect(kLeftX + 24, kPanelY + 56, kLeftW - 48, 1, theme::Line);
+
+    if (!files_.ok)
+    {
+        ui_.text_centered(kLeftX + kLeftW / 2, kPanelY + 200, 2, theme::Danger,
+                          "Cannot read " + files_.directory);
+        ui_.text_centered(kLeftX + kLeftW / 2, kPanelY + 244, 1, theme::TextFaint,
+                          files_.error.empty() ? "Is the USB drive connected?" : files_.error);
+        return;
+    }
+
+    if (files_.files.empty())
+    {
+        ui_.text_centered(kLeftX + kLeftW / 2, kPanelY + 220, 2, theme::TextDim,
+                          "No saved files in this folder");
+        ui_.text_centered(kLeftX + kLeftW / 2, kPanelY + 262, 1, theme::TextFaint,
+                          "Downloaded packages and archives will appear here.");
+        return;
+    }
+
+    const int row_height = 74;
+    const int first_row_y = kPanelY + 72;
+    const int visible_rows = std::min<int>(static_cast<int>(files_.files.size()),
+                                           (kPanelH - 120) / row_height);
+
+    // Keep the selection on screen.
+    static int scroll = 0;
+    if (file_selected_ < scroll)
+        scroll = file_selected_;
+    if (file_selected_ >= scroll + visible_rows)
+        scroll = file_selected_ - visible_rows + 1;
+    if (scroll < 0)
+        scroll = 0;
+    if (scroll > static_cast<int>(files_.files.size()) - visible_rows)
+        scroll = std::max(0, static_cast<int>(files_.files.size()) - visible_rows);
+
+    for (int row = 0; row < visible_rows; ++row)
+    {
+        const int index = scroll + row;
+        if (index >= static_cast<int>(files_.files.size()))
+            break;
+
+        const SavedFile &file = files_.files[static_cast<size_t>(index)];
+        const bool selected = (index == file_selected_);
+        const int y = first_row_y + row * row_height;
+
+        ui_.rect(kLeftX + 16, y, kLeftW - 32, row_height - 6,
+                 selected ? theme::PanelAlt : theme::PanelDeep);
+        if (selected)
+        {
+            ui_.rect(kLeftX + 16, y, 6, row_height - 6, theme::Accent);
+            ui_.border(kLeftX + 16, y, kLeftW - 32, row_height - 6, theme::AccentDeep, 1);
+        }
+
+        // Type badge + name.
+        const char *badge = file.package ? "PKG" : (file.archive ? "ZIP" : "FILE");
+        ui_.rect(kLeftX + 40, y + 16, 58, 24, file.package ? theme::AccentDeep : theme::PanelAlt);
+        ui_.text_centered(kLeftX + 40 + 29, y + 21, 1, theme::White, badge);
+
+        ui_.text_clipped(kLeftX + 112, y + 14, 2,
+                         kLeftW - 112 - 24 - (file.active ? 150 : 0), theme::Text, file.name);
+
+        ui_.text(kLeftX + 112, y + 44, 1, theme::TextDim, format_bytes(file.size));
+
+        if (file.active)
+        {
+            ui_.rect(kLeftX + kLeftW - 24 - 132, y + 14, 132, 26, theme::Warning);
+            ui_.text_centered(kLeftX + kLeftW - 24 - 66, y + 18, 1, theme::Background, "ACTIVE");
+            ui_.text_right(kLeftX + kLeftW - 24, y + 44, 1, theme::Warning, "download in progress");
+        }
+        else
+        {
+            ui_.text_right(kLeftX + kLeftW - 24, y + 44, 1, theme::TextFaint, "ok to delete");
+        }
+    }
+
+    if (static_cast<int>(files_.files.size()) > visible_rows)
+        ui_.text_right(kLeftX + kLeftW - 24, kPanelY + kPanelH - 34, 1, theme::TextFaint,
+                       std::to_string(file_selected_ + 1) + " / " +
+                           std::to_string(files_.files.size()));
+
+    // Armed deletion prompt.
+    if (!confirm_file_delete_.empty() && now_ms() < confirm_file_until_)
+    {
+        ui_.rect(kLeftX + 16, kPanelY + kPanelH - 66, kLeftW - 32, 44, theme::Danger);
+        ui_.text_centered(kLeftX + kLeftW / 2, kPanelY + kPanelH - 54, 1, theme::White,
+                          "Press [CIRCLE] again to permanently delete " + confirm_file_delete_);
+    }
+}
+
 void Application::render()
 {
     ui_.begin(theme::Background);
@@ -1374,7 +1683,12 @@ void Application::render()
     }
 
     render_header();
-    render_jobs();
+
+    if (view_ == MainView::Files)
+        render_files();
+    else
+        render_jobs();
+
     render_side_panel();
     render_footer();
     ui_.present();
@@ -1400,6 +1714,9 @@ int Application::run()
 
             poll_ime();
             poll_system_service();
+
+            if (view_ == MainView::Files)
+                refresh_files(false);
 
             // Cheap no-op once the splash is gone; retries after a transient
             // HideSplashScreen failure otherwise.

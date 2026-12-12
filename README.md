@@ -91,9 +91,11 @@ falls back to this controller-driven keyboard:
 | --- | --- |
 | D-Pad Up / Down | Select a download |
 | Cross | Pause / resume the selected job |
-| Circle | Cancel the selected job |
+| Circle | Cancel the selected job — or, for paused/failed/completed jobs, arm a second press that deletes the file from disk |
 | Square | Extract the selected `.zip` (completed jobs only) |
-| Triangle | Switch save location between `/data/pkg/` and `/mnt/usb0/` |
+| Triangle | Switch save location between `/data/pkg/` and `/mnt/usb0/` (Files view: rescan) |
+| L2 | Toggle the main panel between **Downloads** and **Saved Files** |
+| L3 | Toggle auto-extract |
 | L1 / R1 | Pause all / resume all |
 | L2 / R2 | Toggle auto-extract / clear finished jobs |
 | OPTIONS | Type a URL with the PS4 system keyboard |
@@ -461,6 +463,32 @@ Two things bit the `:8080` UI in v1.0.9 and are now covered by tests:
 * Every response carries an accurate `Content-Length`, `Connection: close` and
   `Cache-Control: no-store`, and the footer's version string is generated from
   `kAppVersion` at serve time.
+
+### Saved files (on-console and on the web)
+
+`[L2]` switches the main panel between the queue and a listing of the selected
+save folder (`/data/pkg/` or `/mnt/usb0/`). The listing shows each file's name,
+size and a `PKG`/`ZIP` badge, hides internal bookkeeping (`*.state`,
+`oribusdm.log`, dotfiles, subdirectories), and marks files a live or resumable job
+still owns with an **ACTIVE** lock.
+
+`[CIRCLE]` on an unlocked file arms a two-press confirmation
+(*"Press [CIRCLE] again to permanently delete …"*), then deletes the file **and**
+its `<name>.state` sidecar so no ghost resume entry survives, and the free-space
+readout updates immediately. `ACTIVE` files refuse deletion with an explanation.
+
+In the Downloads view `[CIRCLE]` works the same way for **Paused**, **Failed** and
+**Completed** jobs: first press arms, second press removes the job and its file
+(plus sidecar). Queued/running jobs are cancelled immediately, as before.
+
+The web UI mirrors this with a **Saved files** card below the queue, backed by:
+
+* `GET /api/files` → `{"path", "free", "files":[{"name","size","active","package","archive"}]}`
+* `POST /api/files/delete` `{"name":"..."}` → `{"ok"}` / `{"ok":false,"error"}`
+
+Both endpoints reuse the same `file_manager` code as the console UI: names must be
+a single safe path component (no `/`, `\`, `:`, `..` or control bytes), active
+files are refused, and the sidecar is removed with the file.
 
 ### Refreshing an expired link (IDM-style)
 
