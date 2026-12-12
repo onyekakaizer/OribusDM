@@ -19,6 +19,11 @@ namespace oribus {
 // (SCE_HTTP_ERROR_TOO_LARGE_RESPONSE_HEADER) when a CDN sends more.
 int32_t set_response_header_max_size(int32_t template_id, size_t max_bytes);
 
+// Receive timeout for one template/connection/request, in microseconds.
+// A pure hint: the caller logs the return code and never treats a failure as
+// fatal, because the template stays fully usable on the library default.
+int32_t set_recv_timeout(int32_t template_id, uint32_t usec);
+
 } // namespace oribus
 
 #endif // ORIBUS_SCE_HTTP_EXTRAS_HPP

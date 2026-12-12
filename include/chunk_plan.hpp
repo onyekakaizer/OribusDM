@@ -2,8 +2,9 @@
  * chunk_plan.hpp - byte-range partitioning for the multi-connection engine.
  *
  * Kept header-only and console-independent so the arithmetic that splits a file
- * across eight connections can be unit tested on a workstation: every byte must
- * be covered exactly once, with the remainder folded into the final chunk.
+ * across kMaxConnections connections can be unit tested on a workstation: every
+ * byte must be covered exactly once, with the remainder folded into the final
+ * chunk.
  */
 #ifndef ORIBUS_CHUNK_PLAN_HPP
 #define ORIBUS_CHUNK_PLAN_HPP
@@ -26,7 +27,7 @@ struct ChunkPlan
 // Split [0, total) into up to kMaxConnections contiguous ranges.
 // - total == 0 (unknown length / chunked): one open-ended chunk [0, UINT64_MAX)
 // - !ranged_supported or total < kMinRangedSize: one chunk covering the file
-// - otherwise: eight chunks, remainder added to the last one
+// - otherwise: `connections` chunks, remainder added to the last one
 inline ChunkPlan plan_chunks(uint64_t total, bool ranged_supported, int connections = kMaxConnections)
 {
     ChunkPlan plan;

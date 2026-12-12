@@ -34,15 +34,28 @@ const std::string g_user_agent =
     std::string("Mozilla/5.0 (PLAYSTATION 4; 1.00) AppleWebKit/537.36 (KHTML, like Gecko) OribusDM/") +
     kAppVersion;
 // libSceHttp/libSceSsl carve every template, connection, request and response
-// header buffer out of these pools. Eight parallel TLS connections plus large
+// header buffer out of these pools. Twelve parallel TLS connections plus large
 // redirect headers do not fit in the SDK's 128 KiB defaults: the allocator
 // starts failing at sceHttpSendRequest() with a pool error. 4 MiB / 2 MiB give
 // the libraries comfortable headroom.
+//
+// These are deliberately NOT raised to accommodate bigger buffers: the 256 KiB
+// read buffer lives in our own heap (std::vector), and libSceHttp's internal
+// receive block is left at its default. sceHttpSetRecvBlockSize() would draw a
+// per-request block out of this pool, and 12 x 256 KiB = 3 MiB of a 4 MiB pool
+// is precisely the starvation this sizing exists to avoid.
 constexpr size_t kSslPoolSize  = 2 * 1024 * 1024;   // 2 MiB
 constexpr size_t kHttpPoolSize = 4 * 1024 * 1024;   // 4 MiB
 constexpr size_t kNetPoolSize  = 4 * 1024;
 constexpr int    kMaxRedirects = 5;
 constexpr int    kHeaderModeAdd = 0;   // ORBIS_HTTP_ADDREQ_FLAG_ADD
+
+// Socket receive timeout hint, in microseconds. 60 s is generous for a slow CDN
+// while still reclaiming a connection whose peer has silently gone away; the
+// library default (often two minutes) lets a stalled stream hold a worker slot
+// for longer. Applied to the shared template as a pure hint: a rejected value
+// is logged at startup and the download path carries on unchanged.
+constexpr uint32_t kRecvTimeoutUsec = 60u * 1000u * 1000u;
 
 // Sony's TLS verification flags (not exported by this toolchain's headers).
 constexpr uint32_t kHttpsFlagServerVerify   = 0x01;
@@ -94,7 +107,8 @@ int g_template_id = 0;
 
 // Value handed to sceHttpSetResponseHeaderMaxSize(). 16 KiB comfortably covers
 // GitHub's 302 to objects.githubusercontent.com while staying small enough to
-// live inside the HTTP pool alongside eight live connections.
+// live inside the HTTP pool alongside twelve live connections (192 KiB of the
+// 4 MiB pool - see the static_assert below).
 constexpr size_t kResponseHeaderLimit = 16 * 1024;
 
 // Fallback if the firmware rejects 16 KiB for any reason.
@@ -106,9 +120,11 @@ constexpr size_t kResponseHeaderLimitFallback = 8 * 1024;
 // a malformed response.
 constexpr size_t kMaxHeaderBytes = kResponseHeaderLimit;
 
-// Compile-time guard for the v1.0.7 regression: eight simultaneous response
-// header buffers must never be able to consume the HTTP pool, or every
-// sceHttpSendRequest() starts failing with a pool error.
+// Compile-time guard for the v1.0.7 regression: every simultaneous response
+// header buffer must never be able to consume the HTTP pool, or every
+// sceHttpSendRequest() starts failing with a pool error. At 12 connections the
+// budget is 16 KiB * 12 = 192 KiB, comfortably inside the 1 MiB quarter-share
+// of the 4 MiB pool.
 static_assert(kResponseHeaderLimit * kMaxConnections <= kHttpPoolSize / 4,
               "response header buffers would starve the libSceHttp pool - raise "
               "kHttpPoolSize or lower kResponseHeaderLimit");
@@ -446,10 +462,23 @@ bool HttpClient::init()
                             sce_error_text(header_limit_rc).c_str());
     }
 
-    boot_log_note("HTTP pools: ssl=%.1f MiB http=%.1f MiB, header limit=%u bytes",
+    // Receive-timeout hint. The SDK header stubs this symbol out as
+    // "void sceHttpSetRecvTimeOut()", so it is called through the typed wrapper
+    // in sce_http_extras.cpp. A non-zero return only means the firmware declined
+    // the value; the template keeps working on its default timeout.
+    const int32_t recv_timeout_rc = set_recv_timeout(g_template_id, kRecvTimeoutUsec);
+    boot_log_note("sceHttpSetRecvTimeOut(%u us) rc=0x%08X",
+                  static_cast<unsigned>(kRecvTimeoutUsec), static_cast<unsigned>(recv_timeout_rc));
+    ORIBUS_LOG_INFO("[probe] setRecvTimeOut(%u us) rc=0x%08X",
+                    static_cast<unsigned>(kRecvTimeoutUsec), static_cast<unsigned>(recv_timeout_rc));
+    if (recv_timeout_rc != 0)
+        ORIBUS_LOG_WARN("receive timeout hint unsupported, keeping the library default: %s",
+                        sce_error_text(recv_timeout_rc).c_str());
+
+    boot_log_note("HTTP pools: ssl=%.1f MiB http=%.1f MiB, header limit=%u bytes, max connections=%d",
                   static_cast<double>(kSslPoolSize) / (1024.0 * 1024.0),
                   static_cast<double>(kHttpPoolSize) / (1024.0 * 1024.0),
-                  static_cast<unsigned>(applied_limit));
+                  static_cast<unsigned>(applied_limit), kMaxConnections);
 
     boot_log_step("sceHttpsSetSslCallback",
                   sceHttpsSetSslCallback(g_template_id, &ssl_verify_callback, nullptr));
@@ -715,6 +744,11 @@ bool HttpClient::fetch(const std::string &url,
         has_limit = true;
     }
 
+    // Deliberately heap-allocated (std::vector), never a stack array: each of the
+    // kMaxConnections workers owns one 256 KiB buffer, and a console thread
+    // stack is far too small for that. The buffer is the upper bound handed to
+    // sceHttpReadData(); a short return is normal and simply produces one more
+    // iteration, so partial reads never lose data.
     std::vector<uint8_t> buffer(kReadBufferSize);
 
     for (;;)

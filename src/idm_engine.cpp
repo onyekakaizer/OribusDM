@@ -107,6 +107,16 @@ struct IdmEngine::Job
     std::atomic<bool> cancel_req{false};
     std::atomic<bool> range_ignored{false};
 
+    // Host rejected the stream count (HTTP 429 / 503). Set by any worker; the
+    // finaliser demotes the plan instead of failing the job.
+    std::atomic<bool> throttled{false};
+    std::atomic<int> throttle_status{0};
+
+    // Ceiling for the next range plan. Defaults to kMaxConnections, is lowered
+    // by a throttle demotion, and is restored from the .state sidecar so an
+    // interrupted v1.0.11 (8-way) download keeps its original boundaries.
+    int connection_cap = kMaxConnections;
+
     // The server answered a ranged request with 200 OK: we restart the job as
     // a single stream exactly once.
     bool single_retry_done = false;
@@ -137,6 +147,116 @@ struct IdmEngine::Job
     JobState get_state() const { return static_cast<JobState>(state.load()); }
     void set_state(JobState value) { state.store(static_cast<int>(value)); }
 };
+
+namespace {
+
+// Per-worker disk writer that coalesces the network sink into large positional
+// writes. libSceHttp hands back whatever a single socket read produced (often
+// 8-64 KiB), and pwrite()ing each fragment straight through turns 12 streams
+// into a storm of small, interleaved HDD writes. Buffering kWriteBufferSize
+// bytes turns that into one sequential extent per worker.
+//
+// Two invariants make this safe to resume from:
+//   * the buffer lives on the heap (worker stacks are only 1 MiB), and
+//   * chunk_done/done advance only after a batch has actually reached the file,
+//     so the .state sidecar can never point past data that is still in RAM.
+// A failed flush leaves the counters at the last durable byte; the batch is
+// dropped and simply fetched again on resume, which is idempotent.
+class ChunkWriter
+{
+public:
+    ChunkWriter(int fd, IdmEngine::Job &job, int index, uint64_t base, uint64_t position)
+        : fd_(fd), job_(job), index_(index), base_(base), committed_(position)
+    {
+        buffer_.resize(kWriteBufferSize);
+    }
+
+    uint64_t position() const { return committed_; }
+
+    // DataSink entry point: copy into the batch, flushing whenever it is full.
+    bool append(const uint8_t *data, size_t length)
+    {
+        if (failed_)
+            return false;
+
+        size_t offset = 0;
+
+        while (offset < length)
+        {
+            const size_t room = buffer_.size() - used_;
+            const size_t take = (length - offset < room) ? (length - offset) : room;
+
+            std::memcpy(buffer_.data() + used_, data + offset, take);
+            used_ += take;
+            offset += take;
+
+            if (used_ == buffer_.size() && !flush())
+                return false;
+        }
+
+        return true;
+    }
+
+    // Write the pending batch at its absolute offset. Partial writes are retried;
+    // a hard failure is sticky so the worker reports a disk error rather than
+    // retrying the same broken volume as if it were a network hiccup.
+    bool flush()
+    {
+        if (failed_)
+            return false;
+        if (used_ == 0)
+            return true;
+
+        size_t written = 0;
+        while (written < used_)
+        {
+            const ssize_t rc = pwrite(fd_, buffer_.data() + written, used_ - written,
+                                      static_cast<off_t>(committed_ + written));
+            if (rc < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+
+                used_ = 0;
+                failed_ = true;
+                return false;
+            }
+            if (rc == 0)
+            {
+                used_ = 0;
+                failed_ = true;
+                return false;
+            }
+
+            written += static_cast<size_t>(rc);
+        }
+
+        committed_ += static_cast<uint64_t>(used_);
+        job_.chunk_done[index_].store(committed_ - base_);
+        job_.done.fetch_add(static_cast<uint64_t>(used_));
+        used_ = 0;
+        return true;
+    }
+
+    // Only valid with no pending bytes: used when a stream restarts at `position`.
+    void reset(uint64_t position)
+    {
+        used_ = 0;
+        committed_ = position;
+    }
+
+private:
+    int fd_;
+    IdmEngine::Job &job_;
+    int index_;
+    uint64_t base_;
+    uint64_t committed_;
+    size_t used_ = 0;
+    bool failed_ = false;
+    std::vector<uint8_t> buffer_;
+};
+
+} // namespace
 
 // ---------------------------------------------------------------------------
 // Engine internals
@@ -274,10 +394,19 @@ void remove_state_file(IdmEngine::Job &job)
         remove_file(job.state_path);
 }
 
-// Fill the job's chunk table from the shared range planner.
+// Fill the job's chunk table from the shared range planner. The cap is normally
+// kMaxConnections, but it is lowered by a throttle demotion and restored from a
+// pre-v1.0.12 state file (which was planned 8-way) so the recorded offsets stay
+// valid instead of being re-mapped onto different boundaries.
 void apply_chunk_plan(IdmEngine::Job &job)
 {
-    const ChunkPlan plan = plan_chunks(job.total.load(), job.ranged.load(), kMaxConnections);
+    int cap = job.connection_cap;
+    if (cap < 1)
+        cap = 1;
+    if (cap > kMaxConnections)
+        cap = kMaxConnections;
+
+    const ChunkPlan plan = plan_chunks(job.total.load(), job.ranged.load(), cap);
 
     job.chunk_count = plan.count;
     job.ranged.store(plan.ranged);
@@ -953,6 +1082,16 @@ void IdmEngine::restore_sessions()
             job->ranged.store(conns > 1 && size >= kMinRangedSize);
             job->probed.store(true);
 
+            // Resume on the exact boundaries the sidecar was written with. A
+            // v1.0.11 file holds an 8-way map; planning it with today's 12-way
+            // default would shift every start/end and silently mismatch the
+            // saved offsets, so the saved count is adopted before planning.
+            job->connection_cap = state.ranged ? conns : 1;
+            if (job->connection_cap < 1)
+                job->connection_cap = 1;
+            if (job->connection_cap > kMaxConnections)
+                job->connection_cap = kMaxConnections;
+
             apply_chunk_plan(*job);
             if (!load_job_state(*job))
             {
@@ -1124,6 +1263,14 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
             try
             {
+            // One heap-backed batch buffer per worker. Progress counters only
+            // advance once a batch is on disk, so a pause/failure can never
+            // record bytes that are still sitting in RAM.
+            ChunkWriter writer(fd, *job, index, base, pos);
+            const DataSink sink = [&writer](const uint8_t *data, size_t length) -> bool {
+                return writer.append(data, length);
+            };
+
             for (;;)
             {
                 if (job->cancel_req.load() || !impl_->running.load())
@@ -1142,32 +1289,6 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                     return;
                 }
 
-                const DataSink sink = [&job, fd, index, base, &pos](const uint8_t *data, size_t length) -> bool {
-                    if (job->cancel_req.load() || job->pause_req.load())
-                        return false;
-
-                    size_t written = 0;
-                    while (written < length)
-                    {
-                        const ssize_t rc = pwrite(fd, data + written, length - written,
-                                                  static_cast<off_t>(pos + written));
-                        if (rc < 0)
-                        {
-                            if (errno == EINTR)
-                                continue;
-                            return false;
-                        }
-                        if (rc == 0)
-                            return false;
-                        written += static_cast<size_t>(rc);
-                    }
-
-                    pos += length;
-                    job->chunk_done[index].store(pos - base);
-                    job->done.fetch_add(length);
-                    return true;
-                };
-
                 int status = 0;
                 uint64_t bytes = 0;
                 std::string error;
@@ -1177,6 +1298,23 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 const bool ok = HttpClient::fetch(job->url, pos, request_end, sink, cancelled,
                                                   &status, &bytes, &error, job->auth(),
                                                   &range_dropped);
+
+                // Settle the batch before deciding anything else: the sink may
+                // have accepted bytes that a cancelled/failed fetch left
+                // buffered, and those must not be re-downloaded unnecessarily.
+                const bool flushed = writer.flush();
+                pos = writer.position();
+
+                if (!flushed)
+                {
+                    {
+                        std::lock_guard<std::mutex> guard(error_mutex);
+                        if (first_error.empty())
+                            first_error = "cannot write to " + job->filename;
+                    }
+                    outcomes[static_cast<size_t>(index)] = WorkerCode::Failed;
+                    return;
+                }
 
                 if (ok)
                 {
@@ -1218,8 +1356,33 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                         job->done.store(job->done.load() > already ? job->done.load() - already : 0);
                         job->chunk_done[index].store(0);
                         pos = base;
+                        writer.reset(base);
                     }
                     continue;
+                }
+
+                // HTTP 429/503 with a ranged plan means the host refused the
+                // stream count, not that the bytes are unavailable. Flag it and
+                // let the finaliser retry with fewer connections; burning the
+                // shared retry budget would only hammer the same limit.
+                if (ranged && (status == 429 || status == 503))
+                {
+                    job->throttle_status.store(status);
+                    job->throttled.store(true);
+                    {
+                        std::lock_guard<std::mutex> guard(error_mutex);
+                        if (first_error.empty())
+                        {
+                            char msg[96];
+                            snprintf(msg, sizeof(msg), "host throttled %d connections (HTTP %d)",
+                                     job->chunk_count, status);
+                            first_error = msg;
+                        }
+                    }
+                    ORIBUS_LOG_WARN("%s: HTTP %d at %d connections, falling back",
+                                    job->filename.c_str(), status, job->chunk_count);
+                    outcomes[static_cast<size_t>(index)] = WorkerCode::Failed;
+                    return;
                 }
 
                 ++attempts;
@@ -1379,6 +1542,41 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                         job->filename.c_str());
         boot_log_note("[download] %s ignored Range, retrying single-stream",
                       job->filename.c_str());
+
+        job->error.clear();
+        job->set_state(JobState::Queued);
+        return;
+    }
+
+    // --- Concurrency fallback ------------------------------------------------
+    // A worker saw HTTP 429/503, i.e. the host refused this many parallel
+    // streams. Chunk boundaries depend on the stream count, so the partial
+    // offsets cannot be re-mapped: truncate, re-plan at roughly half the
+    // concurrency (12 -> 6 -> 3 -> 1) and start over. Only a ranged job can be
+    // demoted, which also guarantees this cannot loop once we reach 1.
+    if (job->throttled.load() && job->ranged.load() && job->chunk_count > 1)
+    {
+        const int previous = job->chunk_count;
+        const int next = previous > 4 ? previous / 2 : 1;
+
+        job->throttled.store(false);
+        job->connection_cap = next;
+        job->ranged.store(next > 1);
+        job->probed.store(true);
+
+        ftruncate(fd, 0);
+        close(fd);
+
+        for (int i = 0; i < kMaxConnections; ++i)
+            job->chunk_done[i].store(0);
+        job->done.store(0);
+        job->speed.store(0.0);
+        remove_state_file(*job);
+
+        ORIBUS_LOG_WARN("%s: host refused %d connections (HTTP %d), retrying with %d",
+                        job->filename.c_str(), previous, job->throttle_status.load(), next);
+        boot_log_note("[download] %s throttled (HTTP %d), retry connections=%d",
+                      job->filename.c_str(), job->throttle_status.load(), next);
 
         job->error.clear();
         job->set_state(JobState::Queued);

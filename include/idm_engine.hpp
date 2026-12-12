@@ -1,7 +1,8 @@
 /* OribusDM - PS4 download manager
  * idm_engine.hpp - multi-connection (IDM style) download engine.
  *
- * Files that advertise byte ranges are split across eight HTTP connections and
+ * Files that advertise byte ranges are split across up to kMaxConnections HTTP
+ * connections and
  * written concurrently into a pre-allocated file; anything else falls back to a
  * single stream. Progress is persisted in a ".state" sidecar file so multi
  * gigabyte .pkg downloads survive a pause, a crash or a console reboot.

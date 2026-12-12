@@ -3,7 +3,7 @@
 **A multi-connection download manager for the PlayStation 4** — built as a native PS4
 homebrew application with the OpenOrbis toolchain.
 
-Paste a link from your phone, watch eight connections saturate your line, pause and
+Paste a link from your phone, watch twelve connections saturate your line, pause and
 resume multi-gigabyte `.pkg` downloads without losing a byte, and drop the finished
 package straight into `/data/pkg/` where GoldHEN's package installer already looks.
 
@@ -29,9 +29,9 @@ Package  : OribusDM.pkg
   `Accept-Ranges: bytes` and `Content-Disposition`. Servers that reject `HEAD` (or
   omit `Accept-Ranges`) are verified with a real `Range: bytes=0-0` request, so
   segmented downloading is only used when the server genuinely supports it.
-* **Eight parallel connections** — the file is split into eight byte ranges and
-  written concurrently into a pre-allocated file with positional `pwrite()` calls,
-  so there is no seeking and no lock contention.
+* **Twelve parallel connections** — the file is split into up to twelve byte ranges
+  and written concurrently into a pre-allocated file with positional, 256 KiB-batched
+  `pwrite()` calls, so there is no seeking and no lock contention.
 * **Clean fallback** — files under 1 MiB, servers without range support, and
   chunked responses without a length all fall back to a single stream.
 * **Pause / resume that survives reboots** — chunk offsets are flushed to a
@@ -202,7 +202,8 @@ extractor are compiled and exercised on the workstation:
 
 ```bash
 /usr/bin/clang++ -std=c++17 -O1 -Iinclude -DORIBUS_HOST_BUILD \
-    tools/host_test.cpp src/oribus.cpp src/archive_extractor.cpp -o /tmp/oribus_host_test
+    tools/host_test.cpp src/oribus.cpp src/archive_extractor.cpp \
+    src/file_manager.cpp -o /tmp/oribus_host_test
 /tmp/oribus_host_test /path/to/test.zip
 ```
 
@@ -226,7 +227,8 @@ run.
 1. The dashboard header shows `http://<your-ip>:8080`.
 2. On a phone or PC on the same network, open that address, paste one or more
    direct links and tap **Download on PS4**.
-3. Downloads start immediately, eight connections each.
+3. Downloads start immediately, twelve connections each (fewer if the host
+   throttles them — see *Throughput tuning*).
 4. Finished `.pkg` files land in `/data/pkg/` — open GoldHEN's package installer
    and they are already listed.
 
@@ -275,7 +277,7 @@ OpenOrbis does not ship a PS4 build of libcurl, and cross-compiling curl plus a 
 backend would add an OpenSSL/mbedTLS dependency and megabytes of code. The PS4
 firmware already contains a complete HTTP client with TLS, keep-alive and the Sony
 trust store (`libSceHttp` + `libSceSsl` + `libSceNet`). OribusDM uses it directly:
-requests are issued the same way `curl_easy_setopt(CURLOPT_RANGE)` would be, eight
+requests are issued the same way `curl_easy_setopt(CURLOPT_RANGE)` would be, twelve
 `Range: bytes=start-end` requests in parallel, each streamed into `pwrite()` at its
 own offset. Redirects (301/302/303/307/308, including relative and protocol-relative
 `Location` headers) are followed manually so the final URL and filename are known.
@@ -288,16 +290,18 @@ url=https://example.com/game.pkg
 file=game.pkg
 size=42949672960
 ranged=1
-conns=8
-chunk0=1610612736
-chunk1=1610612736
+conns=12
+chunk0=3579139413
+chunk1=3579139413
 ...
 ```
 
 The file is written next to the partial download as `game.pkg.state`. On resume the
 total size and connection count must match exactly, otherwise the offsets are
 discarded and the file restarts from zero — a corrupt state file can never produce a
-corrupt download. Deleting the `.state` file is a safe way to force a restart.
+corrupt download. Deleting the `.state` file is a safe way to force a restart. A
+sidecar from v1.0.11 or earlier (`conns=8`) is honoured on its own 8-way
+boundaries, so upgrading does not discard in-flight progress.
 
 ### Error handling
 
@@ -387,6 +391,56 @@ call, which is exactly where the 401 trace stopped. Teardown calls are logged
 *before* they are issued (`calling deleteRequest(...)`), so a fault can never hide
 which call was in flight.
 
+### Throughput tuning (v1.0.12)
+
+v1.0.10 and v1.0.11 are the known-good **15.9 MB/s** baseline. v1.0.12 changes
+only transfer plumbing, never the correctness contract:
+
+| Knob | v1.0.11 | v1.0.12 |
+| --- | --- | --- |
+| Parallel ranged streams | 8 | **12** |
+| Per-worker read buffer (`sceHttpReadData`) | 128 KiB stack-free heap | **256 KiB** heap |
+| Disk write granularity | one `pwrite()` per socket read | **256 KiB batches** |
+| `sceSslInit` / `sceHttpInit` pool | 2 MiB / 4 MiB | *unchanged* |
+| `sceHttpSetResponseHeaderMaxSize` | 16 KiB | *unchanged* |
+
+Why this is safe:
+
+* **Pool headroom is unchanged and still compile-time checked.** The 16 KiB header
+  limit is the only per-connection allocation taken from the 4 MiB HTTP pool, and
+  `static_assert(16384 * 12 <= 4 MiB / 4)` holds with a wide margin
+  (192 KiB used, 1 MiB allowed). The bigger read buffer lives in OribusDM's own
+  heap, not in the pool.
+* **`sceHttpSetRecvBlockSize()` is deliberately *not* raised.** It would allocate
+  the block out of the HTTP pool, and 12 × 256 KiB = 3 MiB of a 4 MiB pool is
+  exactly the starvation v1.0.9 fixed. The library keeps its default block.
+* **Both buffers are heap objects.** Download workers run on 1 MiB pthread stacks;
+  a 256 KiB stack array would be reckless. `std::vector<uint8_t>` owns both the
+  read buffer and the per-worker write batch.
+* **Progress is only recorded after bytes reach the file.** `chunk_done` advances
+  when a 256 KiB batch is flushed, so the `.state` sidecar can never point past
+  data still in RAM, and a pause always resumes from a real byte boundary.
+* **The kernel's `SO_RCVBUF` cannot be reached for these sockets.** libSceHttp
+  owns the download sockets and exposes no descriptor, so there is no safe place
+  to call `sceNetSetsockopt()` on them (the paste-server sockets are separate and
+  untouched). The only socket-level knob the firmware offers is
+  `sceHttpSetRecvTimeOut()`, applied to the template at startup. Its return code
+  is logged and **never** treated as fatal.
+
+**Host throttling.** If a ranged stream is answered with `HTTP 429` or `503`, the
+engine treats it as *"too many connections"*, not as a dead link: the job is
+re-planned at roughly half the concurrency (12 → 6 → 3 → 1) and retried. Chunk
+boundaries depend on the stream count, so the partial file is truncated rather
+than mis-resumed; once a single stream is reached it cannot demote further, which
+bounds the loop. A 429 on a single stream is a genuine rate limit and fails
+normally.
+
+**Upgrade compatibility.** A `.state` sidecar written by v1.0.11 records 8 chunk
+offsets. On restore the engine adopts that saved stream count before planning
+(and the planner is verified against the 8-way layout in the host tests), so an
+in-flight download resumes on its original boundaries instead of being re-mapped
+onto 12 chunks.
+
 ### Large redirect headers (GitHub Releases)
 
 `libSceHttp` ships with a ~4 KiB response-header buffer. GitHub Releases answers
@@ -405,8 +459,8 @@ allocator: v1.0.7 asked for 64 KiB on top of a 128 KiB pool and every
 | `sceHttpInit` pool | **4 MiB** |
 | `sceHttpSetResponseHeaderMaxSize` | **16 KiB** (fallback 8 KiB) |
 
-16 KiB covers GitHub's redirect headers with room to spare while eight live
-response-header buffers use only 128 KiB of the 4 MiB pool. The call's return
+16 KiB covers GitHub's redirect headers with room to spare while twelve live
+response-header buffers use only 192 KiB of the 4 MiB pool. The call's return
 value is checked (`rc == 0` expected); on failure it retries once at 8 KiB and then
 leaves the library default. A `static_assert` fails the build if a future change
 lets the header buffers grow into the pool again.
@@ -565,7 +619,7 @@ terminating the process.
   not cover every CDN used for homebrew packages, so the app accepts the chain and
   relies on the user's source. Do not use it for anything security-sensitive.
 * Single-file downloads per job; a job queue is supported but only one job downloads
-  at a time (eight connections already saturate most connections).
+  at a time (twelve connections already saturate most connections).
 
 ---
 

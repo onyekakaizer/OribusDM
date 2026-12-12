@@ -686,7 +686,105 @@ void test_chunk_plan()
     const ChunkPlan two = plan_chunks(big, true, 2);
     check(two.count == 2 && two.end[1] == big - 1, "connection count is honoured");
     const ChunkPlan clamped = plan_chunks(big, true, 99);
-    check(clamped.count <= kMaxConnections, "connection count is clamped to the maximum");
+    check(clamped.count == kMaxConnections, "connection count is clamped to the maximum");
+}
+
+// True when `plan` splits [0, size) into exactly `expected` contiguous ranges
+// that each hold at least one byte and together cover every byte once.
+bool plan_is_exact(const ChunkPlan &plan, uint64_t size, int expected)
+{
+    if (plan.count != expected || !plan.ranged || plan.total != size)
+        return false;
+    if (plan.start[0] != 0 || plan.end[expected - 1] != size - 1)
+        return false;
+
+    for (int i = 0; i < plan.count; ++i)
+    {
+        // Empty (end < start) or overlapping (start before the previous end).
+        if (plan.end[i] < plan.start[i])
+            return false;
+        if (i > 0 && plan.start[i] != plan.end[i - 1] + 1)
+            return false;
+    }
+
+    uint64_t covered = 0;
+    for (int i = 0; i < plan.count; ++i)
+        covered += plan.end[i] - plan.start[i] + 1;
+
+    return covered == size;
+}
+
+void test_twelve_way_partitioning()
+{
+    printf("[chunks: 12]\n");
+
+    const int streams = kMaxConnections;
+    check(streams == 12, "engine is configured for twelve connections");
+
+    // Every size from the 1 MiB threshold up: the remainder must land in the
+    // final chunk without ever producing an empty or overlapping range.
+    bool swept = true;
+    for (uint64_t size = kMinRangedSize; size < kMinRangedSize + 4096; ++size)
+    {
+        if (!plan_is_exact(plan_chunks(size, true, streams), size, streams))
+        {
+            swept = false;
+            break;
+        }
+    }
+    check(swept, "twelve chunks tile every size from 1 MiB upward with no gap or overlap");
+
+    // Awkward real-world sizes, including ones that are not divisible by 12 and
+    // one that is larger than a 4-byte length field can express.
+    const uint64_t awkward[] = {
+        kMinRangedSize,
+        kMinRangedSize + 1,
+        100ULL * 1024 * 1024 + 12345,
+        1ULL * 1024 * 1024 * 1024 + 1,
+        10ULL * 1024 * 1024 * 1024 + 1,
+        40ULL * 1024 * 1024 * 1024 + 7,
+        42949672960ULL + 11,
+    };
+
+    bool exact = true;
+    bool non_empty = true;
+    bool remainder_last = true;
+
+    for (const uint64_t size : awkward)
+    {
+        const ChunkPlan plan = plan_chunks(size, true, streams);
+        if (!plan_is_exact(plan, size, streams))
+            exact = false;
+
+        for (int i = 0; i < plan.count; ++i)
+            if (plan.end[i] < plan.start[i])
+                non_empty = false;
+
+        // Only the final chunk may absorb the division remainder.
+        const uint64_t smallest = size / static_cast<uint64_t>(streams);
+        for (int i = 0; i < plan.count - 1; ++i)
+            if (plan.end[i] - plan.start[i] + 1 != smallest)
+                remainder_last = false;
+        if (plan.end[plan.count - 1] - plan.start[plan.count - 1] + 1 < smallest)
+            remainder_last = false;
+    }
+
+    check(exact, "twelve chunks exactly cover each awkward file size");
+    check(non_empty, "no chunk is empty at twelve-way split");
+    check(remainder_last, "the division remainder stays in the final chunk");
+
+    // The v1.0.11 eight-way layout must still be reproducible on demand: that
+    // is what keeps an upgrade from re-planning a saved 8-chunk resume map.
+    const uint64_t legacy_size = 10ULL * 1024 * 1024 * 1024 + 99;
+    const ChunkPlan legacy = plan_chunks(legacy_size, true, 8);
+    check(plan_is_exact(legacy, legacy_size, 8), "eight-way layout still tiles exactly");
+    check(legacy.start[0] == 0 && legacy.end[7] == legacy_size - 1,
+          "eight-way layout spans the whole file");
+
+    // Below the threshold, twelve connections must still yield a single stream.
+    const ChunkPlan below = plan_chunks(kMinRangedSize - 1, true, streams);
+    check(below.count == 1 && !below.ranged && below.end[0] == kMinRangedSize - 2,
+          "below 1 MiB stays single-stream even at twelve connections");
 }
 
 void test_download_state()
@@ -755,6 +853,7 @@ int main(int argc, char **argv)
     test_request_framing();
     test_refresh_preserves_state();
     test_chunk_plan();
+    test_twelve_way_partitioning();
     test_download_state();
     test_filesystem();
 
