@@ -15,6 +15,10 @@ ROOT = Path(__file__).resolve().parent.parent
 FONT_HEADER = ROOT / "include" / "font8x8.hpp"
 OUT_DIR = ROOT / "docs"
 
+# Keep the mock in lockstep with the application version.
+_ORIBUS_HPP = (ROOT / "include" / "oribus.hpp").read_text()
+APP_VERSION = re.search(r'kAppVersion\s*=\s*"([^"]+)"', _ORIBUS_HPP).group(1)
+
 # Must match ui.hpp theme values.
 BG = (0x0B, 0x0F, 0x16)
 PANEL = (0x14, 0x1B, 0x26)
@@ -163,7 +167,7 @@ def draw_header(c, web_url):
 
     c.text(MARGIN + 88, 26, 3, TEXT, "OribusDM")
     c.text(MARGIN + 90, 82, 1, TEXT_DIM,
-           "PS4 download manager  v1.0.11  -  title ORBD00001")
+           f"PS4 download manager  v{APP_VERSION}  -  title ORBD00001")
 
     c.text_right(WIDTH - MARGIN, 30, 1, TEXT_DIM, "PASTE LINKS FROM YOUR PHONE")
     c.text_right(WIDTH - MARGIN, 52, 2, ACCENT, web_url)
@@ -175,7 +179,7 @@ def draw_left(c, jobs, selected):
     c.border(LEFT_X, PANEL_Y, LEFT_W, PANEL_H, LINE, 1)
 
     c.text(LEFT_X + 24, PANEL_Y + 18, 2, TEXT, f"DOWNLOADS  ({len(jobs)})")
-    summary = "1 active   3 queued   6/9"
+    summary = "1 active   1 queued   6 total"
     c.text_right(LEFT_X + LEFT_W - 24, PANEL_Y + 22, 1, TEXT_DIM, summary)
     c.rect(LEFT_X + 24, PANEL_Y + 56, LEFT_W - 48, 1, LINE)
 
@@ -200,13 +204,13 @@ def draw_right(c, jobs, selected):
     c.text(x, y, 2, TEXT, "DOWNLOAD STATUS")
     y += 44
 
-    stat("TOTAL SPEED", "18.7 MB/s")
+    stat("TOTAL SPEED", "20.1 MB/s")
     y += 24
     stat("ACTIVE JOBS", "1")
     y += 24
-    stat("QUEUED", "3")
+    stat("QUEUED", "1")
     y += 24
-    stat("FINISHED", "2")
+    stat("FINISHED", "3")
     y += 40
 
     c.rect(x, y, RIGHT_W - 48, 1, LINE)
@@ -251,14 +255,14 @@ def draw_right(c, jobs, selected):
     y += 22
     activity = [
         "[INFO] resolved cdn.example.net -> 151.101.1.1",
-        "[INFO] downloading Bloodborne.pkg (8 connections)",
-        "[WARN] retrying firmware-11.00.bin chunk 3, attempt 1/6",
-        "[INFO] extracted ps4-homebrew-pack.zip (14 files)",
+        "[INFO] downloading Example_Game.pkg (16 connections)",
+        "[WARN] retrying update-image.bin chunk 3, attempt 1/6",
+        "[INFO] extracted homebrew-tools.zip (14 files)",
     ]
     for index, line in enumerate(activity):
         c.text_clipped(x, y + index * 18, 1, RIGHT_W - 48, TEXT_FAINT, line)
     c.text_clipped(x, PANEL_Y + PANEL_H - 40, 1, RIGHT_W - 48, ACCENT,
-                   "Queued: Bloodborne.pkg")
+                   "Queued: Sample_Title.pkg")
 
 
 def draw_footer(c):
@@ -266,11 +270,11 @@ def draw_footer(c):
     c.rect(0, y, WIDTH, FOOTER_H, PANEL)
     c.rect(0, y, WIDTH, 2, LINE)
     c.text(MARGIN, y + 22, 1, TEXT_DIM,
-           "[D-PAD] select    [CROSS] pause / resume    [CIRCLE] cancel    [SQUARE] extract ZIP")
+           "[D-PAD] select    [CROSS] pause / resume    [SQUARE] cancel    [TRIANGLE] extract ZIP")
     c.text(MARGIN, y + 46, 1, TEXT_DIM,
-           "[TRIANGLE] switch save location    [L1] pause all    [R1] resume all    [R2] clear finished")
+           "[CIRCLE] cancel / delete (twice)    [L2] saved files    [L3] auto-extract    [R1] resume all    [R2] clear finished")
     c.text(MARGIN, y + 70, 1, ACCENT,
-           "[OPTIONS] type a URL with the system keyboard    [TOUCHPAD] built-in on-screen keyboard")
+           "[L1] pause all    [OPTIONS] system keyboard    [TOUCHPAD] built-in on-screen keyboard")
 
 
 def draw_keyboard(c):
@@ -322,32 +326,32 @@ def main():
     OUT_DIR.mkdir(exist_ok=True)
 
     jobs = [
-        {"name": "Bloodborne.pkg", "state": "Downloading", "done": 5200936960,
-         "total": 32400000000, "path": "/data/pkg/Bloodborne.pkg",
-         "connection": "8 parallel connections   HTTP 206",
-         "details": "4.8 GB / 30.2 GB   18.7 MB/s   ETA 22:41   8 conn"},
+        {"name": "Example_Game.pkg", "state": "Downloading", "done": 5200936960,
+         "total": 32400000000, "path": "/data/pkg/Example_Game.pkg",
+         "connection": "16 parallel connections   HTTP 206",
+         "details": "4.8 GB / 30.2 GB   20.1 MB/s   ETA 22:41   16 conn"},
         {"name": "RetroArch.zip", "state": "Queued", "done": 0, "total": 0,
          "path": "/data/pkg/RetroArch.zip", "connection": "waiting for a free slot",
          "details": "waiting"},
-        {"name": "Ghost_of_Tsushima.pkg", "state": "Paused", "done": 8900000000,
-         "total": 42000000000, "path": "/data/pkg/Ghost_of_Tsushima.pkg",
-         "connection": "8 parallel connections   HTTP 206",
+        {"name": "Sample_Title.pkg", "state": "Paused", "done": 8900000000,
+         "total": 42000000000, "path": "/data/pkg/Sample_Title.pkg",
+         "connection": "16 parallel connections   HTTP 206",
          "details": "8.3 GB / 39.1 GB   paused"},
-        {"name": "ps4-homebrew-pack.zip", "state": "Completed", "done": 184000000,
-         "total": 184000000, "path": "/data/pkg/ps4-homebrew-pack.zip",
-         "connection": "8 parallel connections   HTTP 206",
+        {"name": "homebrew-tools.zip", "state": "Completed", "done": 184000000,
+         "total": 184000000, "path": "/data/pkg/homebrew-tools.zip",
+         "connection": "16 parallel connections   HTTP 206",
          "details": "175.5 MB   extracted"},
-        {"name": "firmware-11.00.bin", "state": "Failed", "done": 1200000,
-         "total": 1200000000, "path": "/data/pkg/firmware-11.00.bin",
+        {"name": "update-image.bin", "state": "Failed", "done": 1200000,
+         "total": 1200000000, "path": "/data/pkg/update-image.bin",
          "connection": "single stream   HTTP 200",
          "details": "server closed the connection", "error": "download interrupted"},
-        {"name": "linux-loader.pkg", "state": "Cancelled", "done": 0, "total": 0,
-         "path": "/data/pkg/linux-loader.pkg", "connection": "single stream",
+        {"name": "example-tool.pkg", "state": "Cancelled", "done": 0, "total": 0,
+         "path": "/data/pkg/example-tool.pkg", "connection": "single stream",
          "details": "cancelled"},
     ]
 
     dashboard = Canvas()
-    draw_header(dashboard, "http://192.168.1.50:8080")
+    draw_header(dashboard, "http://192.168.1.100:8080")
     draw_left(dashboard, jobs, 0)
     draw_right(dashboard, jobs, 0)
     draw_footer(dashboard)

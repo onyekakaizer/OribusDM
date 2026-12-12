@@ -194,7 +194,7 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
 
       <label for="referer">Referer URL <span class="opt">(optional)</span></label>
       <input id="referer" type="url" inputmode="url" autocapitalize="off" autocorrect="off"
-             spellcheck="false" placeholder="https://file-host.com/download-page.html">
+             spellcheck="false" placeholder="https://example.com/download-page.html">
 
       <label for="cookie">Cookie header <span class="opt">(optional)</span></label>
       <textarea id="cookie" class="cookie" rows="2" spellcheck="false" autocomplete="off"

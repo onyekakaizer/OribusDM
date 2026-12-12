@@ -31,10 +31,16 @@ include/miniz.h
   Released under the MIT No Attribution license / public domain (Unlicense),
   see the header retained inside include/miniz.h.
 
-sce_module/libc.prx, sce_module/libSceFios2.prx
-  Redistribution of the OpenOrbis PS4 toolchain runtime modules, licensed
-  under the terms shipped with https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.
+sce_module/libc.prx, sce_module/libSceFios2.prx, sce_sys/about/right.sprx
+  Unmodified runtime modules and the attribution screen shipped with the
+  OpenOrbis PS4 Toolchain (https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain),
+  which is distributed under the GNU General Public License v3.0.
 
-sce_sys/about/right.sprx
-  Placeholder copyright/attribution screen taken from the OpenOrbis samples
-  (same license as the toolchain). Replace it with your own before publishing.
+  They are included as separate, dynamically loaded modules so that the
+  application package is usable without a local toolchain checkout; they are not
+  linked into, or derived from, the MIT-licensed OribusDM sources. The complete
+  corresponding source is available at the upstream repository linked above.
+
+  No Sony first-party SDK headers, libraries or runtime binaries are included in
+  this repository. The OpenOrbis headers used to build OribusDM are fetched from
+  the toolchain by the user, not vendored here.

@@ -1,9 +1,9 @@
 Excerpt from /data/pkg/oribusdm.log for a file host that rejects HEAD *and* ranged
 probes, and gates on the browser session (Referer + Cookie from the paste page).
 
-[INFO] [probe] setResponseHeaderMaxSize(65536) rc=0x00000000
-[INFO] queued job 1: https://stor3.zeppla.online/qDDBAJ.../[SuperPSX.com]-Game.pkg  [with session headers]
-[INFO] [probe] url sanitized for libSceHttp (78 -> 86 chars)
+[INFO] [probe] setResponseHeaderMaxSize(16384) rc=0x00000000
+[INFO] queued job 1: https://files.example.com/tok3n/[ExampleHost]-Game.pkg  [with session headers]
+[INFO] [probe] url sanitized for libSceHttp (54 -> 58 chars)
 [INFO] [probe] createConnection rc=0x01002001
 [INFO] [probe] createRequest rc=0x03002001
 [INFO] [probe] addAcceptHeader rc=0x00000000
@@ -38,7 +38,7 @@ probes, and gates on the browser session (Referer + Cookie from the paste page).
 [INFO] [probe] headers copied (1204 bytes, library-owned buffer left untouched)
 [INFO] [probe] calling deleteRequest(0x03002003)
 [INFO] [probe] deleteRequest rc=0x00000000
-[INFO] downloading [SuperPSX.com]-Game.pkg (2.4 GB) via 1 connection(s), 0 B already present
+[INFO] downloading [ExampleHost]-Game.pkg (2.4 GB) via 1 connection(s), 0 B already present
 
 Because the successful probe was a plain GET, the job is marked single-stream and
 never asks the host for ranges again.
@@ -47,4 +47,4 @@ If a host advertises ranges but then answers a chunk request with 200 OK, the
 engine notices and restarts once, single-stream:
 
 [WARN] [probe] server ignored Range requests
-[WARN] [SuperPSX.com]-Game.pkg ignored Range requests, restarting as a single stream
+[WARN] [ExampleHost]-Game.pkg ignored Range requests, restarting as a single stream

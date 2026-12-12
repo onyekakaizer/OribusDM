@@ -542,7 +542,7 @@ bool HttpClient::probe(const std::string &url, UrlInfo &info, const HttpAuth &au
 
     // Plenty of file hosts answer HEAD with 401/403/405/501 (or reject it
     // outright) while serving GET normally: retry with a one byte ranged GET.
-    // `stor3.zeppla.online` is exactly that case.
+    // CDNs that only provision GET are exactly that case.
     if (!head_ok || head_status_requires_get_fallback(status))
     {
         if (head_ok)

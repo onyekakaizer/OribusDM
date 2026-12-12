@@ -33,7 +33,7 @@ public:
     std::string last_error() const;
     uint64_t accepted_count() const;
 
-    // "http://192.168.1.50:8080" (empty when the console has no address yet).
+    // "http://<console-ip>:8080" (empty when the console has no address yet).
     std::string display_url() const;
 
 private:

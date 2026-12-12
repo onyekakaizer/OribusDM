@@ -215,18 +215,18 @@ void test_url_sanitizing()
     printf("[url-sanitize]\n");
 
     // The exact failure mode from the console: raw brackets in the path crash
-    // libSceHttp's IPv6-aware parser.
+    // libSceHttp's IPv6-aware parser. (Neutral example host and filename.)
     const std::string bracketed =
-        "https://stor3.zeppla.online/qDDBAJSgeA7aTCnDUpv_U/[SuperPSX.com]-Game.pkg";
+        "https://files.example.com/tok3n/[ExampleHost]-Game.pkg";
     const std::string encoded = sanitize_url_for_scehttp(bracketed);
-    check(encoded == "https://stor3.zeppla.online/qDDBAJSgeA7aTCnDUpv_U/"
-                     "%5BSuperPSX.com%5D-Game.pkg",
+    check(encoded == "https://files.example.com/tok3n/"
+                     "%5BExampleHost%5D-Game.pkg",
           "brackets in the path are percent-encoded");
     check(encoded.find('[') == std::string::npos && encoded.find(']') == std::string::npos,
           "no raw brackets survive sanitising");
 
     // The host, port and scheme must be untouched.
-    check(starts_with(encoded, "https://stor3.zeppla.online/"),
+    check(starts_with(encoded, "https://files.example.com/"),
           "scheme and authority are preserved");
 
     // Spaces in the path/query.
@@ -264,11 +264,11 @@ void test_url_sanitizing()
 
     // Filename derivation keeps the human-readable name from the original URL,
     // not the encoded one.
-    check(filename_from_url(bracketed) == "[SuperPSX.com]-Game.pkg",
+    check(filename_from_url(bracketed) == "[ExampleHost]-Game.pkg",
           "filename keeps decoded brackets for the saved file");
-    check(filename_from_url(encoded) == "[SuperPSX.com]-Game.pkg",
+    check(filename_from_url(encoded) == "[ExampleHost]-Game.pkg",
           "filename also decodes correctly from a sanitized URL");
-    check(sanitize_filename(filename_from_url(bracketed)) == "[SuperPSX.com]-Game.pkg",
+    check(sanitize_filename(filename_from_url(bracketed)) == "[ExampleHost]-Game.pkg",
           "sanitize_filename keeps brackets and dots intact");
 }
 

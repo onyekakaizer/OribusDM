@@ -91,8 +91,8 @@ def render_glyphs(font: ImageFont.FreeTypeFont):
 def preview(glyphs):
     scale = 2
     lines = [
-        "OribusDM 1.0.0  TITLE ORBD00001",
-        "http://192.168.1.50:8080 -> paste",
+        "OribusDM 1.0.13  TITLE ORBD00001",
+        "http://192.168.1.100:8080 -> paste",
         "Downloading 42.7% 12.4 MB/s ETA 00:42",
         "!\"#$%&'()*+,-./0123456789:;<=>?@",
         "ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`",
