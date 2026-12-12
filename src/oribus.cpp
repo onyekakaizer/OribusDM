@@ -1,0 +1,628 @@
+/* OribusDM - PS4 download manager
+ * oribus.cpp - implementation of the shared helpers.
+ */
+#include "oribus.hpp"
+
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <mutex>
+
+#include <cerrno>
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#ifndef ORIBUS_HOST_BUILD
+#include <orbis/libkernel.h>
+#endif
+
+namespace oribus {
+
+// ---------------------------------------------------------------------------
+// String helpers
+// ---------------------------------------------------------------------------
+std::string to_lower(std::string value)
+{
+    for (char &c : value)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    return value;
+}
+
+std::string trim(const std::string &value)
+{
+    size_t first = 0;
+    while (first < value.size() && (value[first] == ' ' || value[first] == '\t' ||
+                                    value[first] == '\r' || value[first] == '\n'))
+        ++first;
+
+    size_t last = value.size();
+    while (last > first && (value[last - 1] == ' ' || value[last - 1] == '\t' ||
+                            value[last - 1] == '\r' || value[last - 1] == '\n'))
+        --last;
+
+    return value.substr(first, last - first);
+}
+
+bool starts_with(const std::string &value, const std::string &prefix)
+{
+    return value.size() >= prefix.size() && value.compare(0, prefix.size(), prefix) == 0;
+}
+
+bool starts_with_ci(const std::string &value, const std::string &prefix)
+{
+    return value.size() >= prefix.size() &&
+           to_lower(value.substr(0, prefix.size())) == to_lower(prefix);
+}
+
+bool ends_with_ci(const std::string &value, const std::string &suffix)
+{
+    return value.size() >= suffix.size() &&
+           to_lower(value.substr(value.size() - suffix.size())) == to_lower(suffix);
+}
+
+bool contains_ci(const std::string &value, const std::string &needle)
+{
+    return to_lower(value).find(to_lower(needle)) != std::string::npos;
+}
+
+std::vector<std::string> split(const std::string &value, char separator)
+{
+    std::vector<std::string> parts;
+    std::string current;
+    for (char c : value)
+    {
+        if (c == separator)
+        {
+            parts.push_back(current);
+            current.clear();
+        }
+        else
+        {
+            current.push_back(c);
+        }
+    }
+    parts.push_back(current);
+    return parts;
+}
+
+std::string json_escape(const std::string &value)
+{
+    std::string out;
+    out.reserve(value.size() + 8);
+    for (unsigned char c : value)
+    {
+        switch (c)
+        {
+        case '"':  out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b";  break;
+        case '\f': out += "\\f";  break;
+        case '\n': out += "\\n";  break;
+        case '\r': out += "\\r";  break;
+        case '\t': out += "\\t";  break;
+        default:
+            if (c < 0x20)
+            {
+                char escape[8];
+                snprintf(escape, sizeof(escape), "\\u%04x", c);
+                out += escape;
+            }
+            else
+            {
+                out.push_back(static_cast<char>(c));
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+bool is_http_url(const std::string &url)
+{
+    return starts_with_ci(url, "http://") || starts_with_ci(url, "https://");
+}
+
+std::string url_decode(const std::string &value)
+{
+    std::string out;
+    out.reserve(value.size());
+    for (size_t i = 0; i < value.size(); ++i)
+    {
+        if (value[i] == '%' && i + 2 < value.size())
+        {
+            const char hi = value[i + 1];
+            const char lo = value[i + 2];
+            auto hex = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            const int h = hex(hi);
+            const int l = hex(lo);
+            if (h >= 0 && l >= 0)
+            {
+                out.push_back(static_cast<char>((h << 4) | l));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(value[i]);
+    }
+    return out;
+}
+
+std::string strip_url_query(const std::string &url)
+{
+    size_t cut = url.find_first_of("?#");
+    return cut == std::string::npos ? url : url.substr(0, cut);
+}
+
+std::string sanitize_filename(const std::string &name)
+{
+    std::string out;
+    out.reserve(name.size());
+
+    for (char c : name)
+    {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20 || uc == 0x7f)
+            continue;
+        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
+            c == '"' || c == '<' || c == '>' || c == '|')
+        {
+            out.push_back('_');
+        }
+        else
+        {
+            out.push_back(c);
+        }
+    }
+
+    // Never allow leading dots or spaces to hide the file / break dotfiles.
+    while (!out.empty() && (out.front() == '.' || out.front() == ' '))
+        out.erase(out.begin());
+    while (!out.empty() && (out.back() == ' ' || out.back() == '.'))
+        out.pop_back();
+
+    if (out.empty())
+        out = "download.bin";
+    if (out.size() > 180)
+        out = out.substr(0, 180);
+
+    return out;
+}
+
+std::string filename_from_url(const std::string &url, const std::string &fallback)
+{
+    const std::string clean = strip_url_query(url);
+    size_t slash = clean.find_last_of('/');
+    std::string name = (slash == std::string::npos) ? clean : clean.substr(slash + 1);
+    name = url_decode(name);
+    name = sanitize_filename(name);
+
+    if (name.empty() || name == "." || name == ".." || name == "download.bin")
+    {
+        // No usable tail (e.g. "https://host/"): fall back to the host name.
+        size_t scheme = clean.find("://");
+        if (scheme != std::string::npos)
+        {
+            std::string host = clean.substr(scheme + 3);
+            size_t slash2 = host.find('/');
+            if (slash2 != std::string::npos)
+                host = host.substr(0, slash2);
+            host = sanitize_filename(host);
+            if (!host.empty())
+                return host + ".bin";
+        }
+        return fallback;
+    }
+    return name;
+}
+
+std::string path_basename(const std::string &path)
+{
+    if (path.empty())
+        return "";
+    size_t slash = path.find_last_of('/');
+    if (slash == std::string::npos)
+        return path;
+    if (slash + 1 >= path.size())
+        return path.substr(0, slash);
+    return path.substr(slash + 1);
+}
+
+std::string path_dirname(const std::string &path)
+{
+    size_t slash = path.find_last_of('/');
+    if (slash == std::string::npos)
+        return ".";
+    if (slash == 0)
+        return "/";
+    return path.substr(0, slash);
+}
+
+std::string path_join(const std::string &dir, const std::string &name)
+{
+    if (dir.empty())
+        return name;
+    if (dir.back() == '/')
+        return dir + name;
+    return dir + "/" + name;
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------------
+std::string format_bytes(uint64_t bytes)
+{
+    static const char *units[] = {"B", "KB", "MB", "GB", "TB"};
+    double value = static_cast<double>(bytes);
+    int unit = 0;
+    while (value >= 1024.0 && unit < 4)
+    {
+        value /= 1024.0;
+        ++unit;
+    }
+
+    char buffer[64];
+    if (unit == 0)
+        snprintf(buffer, sizeof(buffer), "%llu %s", static_cast<unsigned long long>(bytes), units[unit]);
+    else
+        snprintf(buffer, sizeof(buffer), "%.1f %s", value, units[unit]);
+    return buffer;
+}
+
+std::string format_speed(double bytes_per_sec)
+{
+    if (bytes_per_sec < 1.0)
+        return "0 B/s";
+
+    static const char *units[] = {"B/s", "KB/s", "MB/s", "GB/s"};
+    double value = bytes_per_sec;
+    int unit = 0;
+    while (value >= 1024.0 && unit < 3)
+    {
+        value /= 1024.0;
+        ++unit;
+    }
+
+    char buffer[64];
+    if (unit == 0)
+        snprintf(buffer, sizeof(buffer), "%.0f %s", value, units[unit]);
+    else
+        snprintf(buffer, sizeof(buffer), "%.1f %s", value, units[unit]);
+    return buffer;
+}
+
+std::string format_eta(double seconds)
+{
+    if (seconds < 0.0 || seconds > 359999.0)
+        return "--:--";
+
+    const uint64_t total = static_cast<uint64_t>(seconds);
+    const uint64_t hours = total / 3600;
+    const uint64_t minutes = (total % 3600) / 60;
+    const uint64_t secs = total % 60;
+
+    char buffer[32];
+    if (hours > 0)
+        snprintf(buffer, sizeof(buffer), "%02llu:%02llu:%02llu",
+                 static_cast<unsigned long long>(hours),
+                 static_cast<unsigned long long>(minutes),
+                 static_cast<unsigned long long>(secs));
+    else
+        snprintf(buffer, sizeof(buffer), "%02llu:%02llu",
+                 static_cast<unsigned long long>(minutes),
+                 static_cast<unsigned long long>(secs));
+    return buffer;
+}
+
+std::string format_percent(double fraction)
+{
+    if (fraction < 0.0)
+        fraction = 0.0;
+    if (fraction > 1.0)
+        fraction = 1.0;
+
+    char buffer[16];
+    snprintf(buffer, sizeof(buffer), "%5.1f%%", fraction * 100.0);
+    return buffer;
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem helpers
+// ---------------------------------------------------------------------------
+bool file_exists(const std::string &path)
+{
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+bool dir_exists(const std::string &path)
+{
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool make_dirs(const std::string &path)
+{
+    if (path.empty())
+        return false;
+    if (dir_exists(path))
+        return true;
+
+    std::string current;
+    current.reserve(path.size());
+
+    size_t index = 0;
+    if (path[0] == '/')
+    {
+        current = "/";
+        index = 1;
+    }
+
+    while (index <= path.size())
+    {
+        size_t slash = path.find('/', index);
+        const std::string part = path.substr(index, (slash == std::string::npos ? path.size() : slash) - index);
+        if (!part.empty())
+        {
+            if (current.empty() || current.back() != '/')
+                current += "/";
+            current += part;
+            if (mkdir(current.c_str(), 0777) != 0 && errno != EEXIST)
+                return false;
+        }
+        if (slash == std::string::npos)
+            break;
+        index = slash + 1;
+    }
+
+    return dir_exists(path);
+}
+
+uint64_t file_size(const std::string &path)
+{
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0)
+        return 0;
+    return static_cast<uint64_t>(st.st_size);
+}
+
+uint64_t free_space(const std::string &path)
+{
+    struct statvfs vfs;
+    if (statvfs(path.c_str(), &vfs) != 0)
+        return 0;
+    return static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
+}
+
+std::string human_free_space(const std::string &path)
+{
+    const uint64_t bytes = free_space(path);
+    if (bytes == 0)
+        return "n/a";
+    return format_bytes(bytes) + " free";
+}
+
+bool remove_file(const std::string &path)
+{
+    return unlink(path.c_str()) == 0;
+}
+
+bool rename_file(const std::string &from, const std::string &to)
+{
+    return rename(from.c_str(), to.c_str()) == 0;
+}
+
+bool read_text_file(const std::string &path, std::string &out)
+{
+    FILE *file = fopen(path.c_str(), "rb");
+    if (!file)
+        return false;
+
+    out.clear();
+    char buffer[4096];
+    size_t read_bytes = 0;
+    while ((read_bytes = fread(buffer, 1, sizeof(buffer), file)) > 0)
+        out.append(buffer, read_bytes);
+
+    fclose(file);
+    return true;
+}
+
+bool write_text_file(const std::string &path, const std::string &data)
+{
+    FILE *file = fopen(path.c_str(), "wb");
+    if (!file)
+        return false;
+
+    const size_t written = fwrite(data.data(), 1, data.size(), file);
+    const bool flushed = fflush(file) == 0;
+    fclose(file);
+    return written == data.size() && flushed;
+}
+
+// ---------------------------------------------------------------------------
+// Logging
+// ---------------------------------------------------------------------------
+namespace {
+std::mutex g_log_mutex;
+bool g_log_ready = false;
+FILE *g_log_file = nullptr;
+}
+
+void log_init()
+{
+    {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        if (g_log_ready)
+            return;
+
+        make_dirs(kDataDir);
+        g_log_file = fopen(kLogPath, "ab");
+        g_log_ready = true;
+    }
+
+    if (!g_log_file)
+        ORIBUS_LOG_WARN("log file %s is not writable, console logging only", kLogPath);
+}
+
+void log_shutdown()
+{
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (g_log_file)
+    {
+        fflush(g_log_file);
+        fclose(g_log_file);
+        g_log_file = nullptr;
+    }
+    g_log_ready = false;
+}
+
+void log_msg(const char *level, const char *fmt, ...)
+{
+    char message[2048];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(message, sizeof(message), fmt, args);
+    va_end(args);
+
+    char stamp[32];
+    const time_t now = time(nullptr);
+    struct tm tm_now;
+    if (localtime_r(&now, &tm_now) != nullptr)
+        strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm_now);
+    else
+        snprintf(stamp, sizeof(stamp), "----/--/-- --:--:--");
+
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    printf("[%s] [%s] %s\n", stamp, level, message);
+
+    if (g_log_file)
+    {
+        fprintf(g_log_file, "[%s] [%s] %s\n", stamp, level, message);
+        fflush(g_log_file);
+    }
+}
+
+std::string log_tail(size_t max_lines)
+{
+    std::string content;
+    if (!read_text_file(kLogPath, content))
+        return "";
+
+    std::vector<std::string> lines = split(content, '\n');
+    const size_t first = lines.size() > max_lines ? lines.size() - max_lines : 0;
+
+    std::string out;
+    for (size_t i = first; i < lines.size(); ++i)
+    {
+        if (lines[i].empty())
+            continue;
+        out += lines[i];
+        out += '\n';
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// PS4 system integration
+// ---------------------------------------------------------------------------
+std::string local_ip_address()
+{
+#ifdef ORIBUS_HOST_BUILD
+    return std::string();
+#else
+    // libSceNetCtl would work, but it is an optional system library that must
+    // be initialised (sceNetCtlInit) and loaded before use; calling
+    // sceNetCtlGetInfo without that is an instant crash on retail hardware.
+    // A connected UDP socket needs neither: connect() only selects a route, it
+    // does not send a packet, and getsockname() reports the chosen local
+    // address. Pure libkernel, zero module dependencies.
+    static std::string cached;
+    static bool resolved = false;
+    if (resolved)
+        return cached;
+    resolved = true;
+
+    const int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0)
+        return cached;
+
+    sockaddr_in target;
+    memset(&target, 0, sizeof(target));
+    target.sin_family = AF_INET;
+    target.sin_port = htons(53);
+    inet_pton(AF_INET, "8.8.8.8", &target.sin_addr);
+
+    if (connect(fd, reinterpret_cast<sockaddr *>(&target), sizeof(target)) == 0)
+    {
+        sockaddr_in local;
+        socklen_t length = sizeof(local);
+        memset(&local, 0, sizeof(local));
+
+        if (getsockname(fd, reinterpret_cast<sockaddr *>(&local), &length) == 0)
+        {
+            char buffer[INET_ADDRSTRLEN];
+            memset(buffer, 0, sizeof(buffer));
+            if (inet_ntop(AF_INET, &local.sin_addr, buffer, sizeof(buffer)) != nullptr)
+                cached.assign(buffer);
+        }
+    }
+
+    close(fd);
+
+    if (cached == "0.0.0.0" || cached == "127.0.0.1")
+        cached.clear();
+
+    return cached;
+#endif
+}
+
+void notify(const std::string &message)
+{
+#ifdef ORIBUS_HOST_BUILD
+    (void)message;
+#else
+    OrbisNotificationRequest request;
+    memset(&request, 0, sizeof(request));
+
+    request.type = NotificationRequest;
+    request.reqId = -1;
+    request.priority = 0;
+    request.msgId = 0;
+    request.targetId = -1;
+    request.userId = -1;
+    request.unk1 = 0;
+    request.unk2 = 0;
+    request.appId = 0;
+    request.errorNum = 0;
+    request.unk3 = 0;
+    request.useIconImageUri = 0;
+
+    snprintf(request.message, sizeof(request.message), "%s", message.c_str());
+    snprintf(request.iconUri, sizeof(request.iconUri), "%s", "");
+
+    sceKernelSendNotificationRequest(0, &request, sizeof(request), 0);
+#endif
+}
+
+uint64_t now_ms()
+{
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    return static_cast<uint64_t>(tv.tv_sec) * 1000ULL + static_cast<uint64_t>(tv.tv_usec) / 1000ULL;
+}
+
+} // namespace oribus

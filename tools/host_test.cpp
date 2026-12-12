@@ -1,0 +1,409 @@
+/* OribusDM - host-side validation harness.
+ *
+ * Builds and runs on macOS/Linux (not on the console) to exercise the pure
+ * logic that is otherwise hard to verify without hardware:
+ *   - URL / filename sanitising and formatting helpers
+ *   - ZIP detection and streaming extraction (nested paths, binary payloads)
+ *   - zip-slip traversal rejection
+ *
+ * Usage: host_test <path-to-generated-zip>
+ */
+#include "archive_extractor.hpp"
+#include "chunk_plan.hpp"
+#include "download_state.hpp"
+#include "http_util.hpp"
+#include "oribus.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <sys/stat.h>
+
+using namespace oribus;
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool condition, const std::string &what)
+{
+    if (condition)
+    {
+        printf("  ok   %s\n", what.c_str());
+    }
+    else
+    {
+        printf("  FAIL %s\n", what.c_str());
+        ++g_failures;
+    }
+}
+
+std::string read_file(const std::string &path)
+{
+    std::string data;
+    if (!read_text_file(path, data))
+        return "<missing>";
+    return data;
+}
+
+void test_strings()
+{
+    printf("[strings]\n");
+    check(to_lower("AbC") == "abc", "to_lower");
+    check(trim("  hello \r\n") == "hello", "trim");
+    check(starts_with_ci("HTTPS://x", "https://"), "starts_with_ci");
+    check(ends_with_ci("Game.PKG", ".pkg"), "ends_with_ci");
+    check(is_http_url("https://example.com/a.pkg"), "is_http_url https");
+    check(!is_http_url("ftp://example.com/a.pkg"), "is_http_url rejects ftp");
+    check(filename_from_url("https://example.com/dl/Game%20Pack.pkg?token=1") == "Game Pack.pkg",
+          "filename_from_url decodes and strips query");
+    check(filename_from_url("https://example.com/") == "example.com.bin",
+          "filename_from_url falls back to host");
+    const std::string sanitized = sanitize_filename("../../etc/passwd");
+    check(sanitized.find('/') == std::string::npos && sanitized.front() != '.' &&
+              sanitized != "..",
+          "sanitize_filename strips path separators and leading dots");
+    check(sanitize_filename("a<b>c:d?.pkg") == "a_b_c_d_.pkg", "sanitize_filename replaces reserved chars");
+    printf("    sanitize('../evil.pkg') = '%s'\n", sanitize_filename("../evil.pkg").c_str());
+    printf("    sanitize('../../etc/passwd') = '%s'\n", sanitize_filename("../../etc/passwd").c_str());
+    check(json_escape("a\"b\\c\n") == "a\\\"b\\\\c\\n", "json_escape");
+    check(url_decode("a%20b%2Fc") == "a b/c", "url_decode");
+    check(format_bytes(1536) == "1.5 KB", "format_bytes");
+    check(format_speed(12.4 * 1024 * 1024) == "12.4 MB/s", "format_speed");
+    check(format_eta(3725) == "01:02:05", "format_eta hours");
+    check(format_eta(95) == "01:35", "format_eta minutes");
+    check(format_percent(0.427) == " 42.7%", "format_percent");
+}
+
+void test_extraction(const std::string &zip_path)
+{
+    printf("[extraction]\n");
+    check(detect_archive(zip_path) == ArchiveKind::Zip, "detect_archive identifies ZIP");
+
+    const std::string out_dir = "/tmp/oribus_host_test_out";
+    std::string command = "rm -rf " + out_dir;
+    if (system(command.c_str()) != 0)
+        printf("    (cleanup warning)\n");
+
+    ExtractStats stats;
+    std::string error;
+    const bool ok = extract_zip_archive(zip_path, out_dir, stats, error);
+    printf("    extract: ok=%d files=%llu bytes=%llu skipped=%llu error='%s'\n", ok ? 1 : 0,
+           (unsigned long long)stats.files, (unsigned long long)stats.bytes,
+           (unsigned long long)stats.skipped, error.c_str());
+
+    check(ok, "extract_zip_archive succeeds");
+    check(stats.files >= 3, "extracts at least three files");
+    check(read_file(out_dir + "/hello.txt") == "hello from oribus\n", "text payload matches");
+    check(read_file(out_dir + "/nested/deep/answer.txt") == "42\n", "nested directory payload matches");
+    check(file_size(out_dir + "/binary.bin") == 100000, "binary payload has the expected size");
+    check(!file_exists("/tmp/oribus_host_test_out/../oribus_evil.txt"), "no traversal artefacts outside the target");
+    check(stats.skipped >= 1, "unsafe entry was skipped");
+
+    ExtractStats second;
+    std::string second_error;
+    check(!extract_zip_archive("/tmp/oribus_host_test_nonexistent.zip", out_dir, second, second_error),
+          "missing archive is rejected");
+    check(!second_error.empty(), "missing archive reports an error");
+
+    // A RAR file must be detected but refused with a clear message.
+    const std::string fake_rar = "/tmp/oribus_host_test_fake.rar";
+    FILE *rar = fopen(fake_rar.c_str(), "wb");
+    if (rar)
+    {
+        fwrite("Rar!\x1a\x07\x00", 1, 8, rar);
+        fclose(rar);
+    }
+    check(detect_archive(fake_rar) == ArchiveKind::Rar, "detect_archive spots RAR by magic");
+    ExtractStats rar_stats;
+    std::string rar_error;
+    check(!extract_zip_archive(fake_rar, out_dir, rar_stats, rar_error), "RAR extraction is refused");
+    printf("    rar error: %s\n", rar_error.c_str());
+
+    check(!extract_zip_archive(zip_path, "/proc/definitely/not/writable", second, second_error) ||
+              !second_error.empty(),
+          "unwritable destination is reported");
+}
+
+void test_http_helpers()
+{
+    printf("[http]\n");
+
+    const std::string headers =
+        "HTTP/1.1 206 Partial Content\r\n"
+        "Content-Type: application/octet-stream\r\n"
+        "Accept-Ranges: bytes\r\n"
+        "Content-Range: bytes 0-0/42949672960\r\n"
+        "Content-Disposition: attachment; filename=\"My Game.pkg\"\r\n"
+        "Location: /cdn/second.pkg\r\n"
+        "\r\n";
+
+    check(header_value(headers, "content-type") == "application/octet-stream", "header_value content-type");
+    check(header_value(headers, "accept-ranges") == "bytes", "header_value accept-ranges");
+    check(header_contains_token(headers, "accept-ranges", "bytes"), "header_contains_token");
+    check(!header_contains_token(headers, "accept-ranges", "none"), "header_contains_token negative");
+    check(header_value(headers, "missing") == "", "header_value missing header");
+
+    bool known = false;
+    check(content_range_total(header_value(headers, "content-range"), known) == 42949672960ULL && known,
+          "content_range_total parses the full size");
+    known = true;
+    check(content_range_total("bytes 0-0/*", known) == 0 && !known, "content_range_total handles '*'");
+
+    check(filename_from_content_disposition(
+              "attachment; filename=\"My Game.pkg\"") == "My Game.pkg",
+          "content-disposition quoted filename");
+    check(filename_from_content_disposition(
+              "attachment; filename*=UTF-8''Na%C3%AFve%20Pack.zip") == "Na\xC3\xAFve Pack.zip",
+          "content-disposition RFC5987 filename");
+    check(filename_from_content_disposition("inline") == "", "content-disposition without filename");
+
+    check(resolve_redirect("https://host.example/a/b/file.pkg", "/root.pkg") ==
+              "https://host.example/root.pkg",
+          "resolve_redirect absolute path");
+    check(resolve_redirect("https://host.example/a/b/file.pkg", "other.pkg") ==
+              "https://host.example/a/b/other.pkg",
+          "resolve_redirect relative path");
+    check(resolve_redirect("https://host.example/a/b/file.pkg", "//cdn.example/x.pkg") ==
+              "https://cdn.example/x.pkg",
+          "resolve_redirect protocol relative");
+    check(resolve_redirect("https://host.example/a/b/file.pkg", "https://cdn.example/x.pkg") ==
+              "https://cdn.example/x.pkg",
+          "resolve_redirect absolute URL");
+    check(is_redirect_status(302) && is_redirect_status(308) && !is_redirect_status(200),
+          "is_redirect_status");
+
+    // Body parsing used by the paste server.
+    auto urls = extract_http_urls("{\"urls\":[\"https://a.example/x.pkg\",\"https://b.example/y.zip\"]}");
+    check(urls.size() == 2, "JSON body yields two URLs");
+    check(urls[0] == "https://a.example/x.pkg", "JSON body keeps the first URL intact");
+
+    urls = extract_http_urls("url=https%3A%2F%2Fa.example%2Fgame.pkg&note=hello");
+    check(urls.size() == 1 && urls[0] == "https://a.example/game.pkg",
+          "form body is decoded and split on ampersands");
+
+    urls = extract_http_urls("grab this: https://a.example/x.pkg?token=1&sig=2 now");
+    check(urls.size() == 1 && urls[0] == "https://a.example/x.pkg?token=1&sig=2",
+          "query strings keep their ampersands");
+
+    urls = extract_http_urls("see (https://a.example/x.pkg). bye");
+    check(urls.size() == 1 && urls[0] == "https://a.example/x.pkg",
+          "prose punctuation is trimmed from the URL");
+
+    urls = extract_http_urls("https://a.example/x.pkg&amp;y=1 https://b.example/z.rar");
+    check(urls.size() == 2, "HTML entities do not break multi-link pastes");
+    check(urls[0] == "https://a.example/x.pkg&y=1", "&amp; is decoded back to &");
+
+    urls = extract_http_urls("ftp://nope/x https://ok.example/y.pkg");
+    check(urls.size() == 1 && urls[0] == "https://ok.example/y.pkg", "non-http schemes are ignored");
+
+    urls = extract_http_urls("nothing to see here");
+    check(urls.empty(), "plain text yields no URLs");
+}
+
+void test_url_sanitizing()
+{
+    printf("[url-sanitize]\n");
+
+    // The exact failure mode from the console: raw brackets in the path crash
+    // libSceHttp's IPv6-aware parser.
+    const std::string bracketed =
+        "https://stor3.zeppla.online/qDDBAJSgeA7aTCnDUpv_U/[SuperPSX.com]-Game.pkg";
+    const std::string encoded = sanitize_url_for_scehttp(bracketed);
+    check(encoded == "https://stor3.zeppla.online/qDDBAJSgeA7aTCnDUpv_U/"
+                     "%5BSuperPSX.com%5D-Game.pkg",
+          "brackets in the path are percent-encoded");
+    check(encoded.find('[') == std::string::npos && encoded.find(']') == std::string::npos,
+          "no raw brackets survive sanitising");
+
+    // The host, port and scheme must be untouched.
+    check(starts_with(encoded, "https://stor3.zeppla.online/"),
+          "scheme and authority are preserved");
+
+    // Spaces in the path/query.
+    check(sanitize_url_for_scehttp("https://host/a b/c d.pkg") ==
+              "https://host/a%20b/c%20d.pkg",
+          "spaces become %20");
+
+    // Existing escapes must not be double-encoded.
+    check(sanitize_url_for_scehttp("https://host/a%20b/%5Bkeep%5D.pkg") ==
+              "https://host/a%20b/%5Bkeep%5D.pkg",
+          "existing %XX escapes are preserved");
+
+    // Brackets in the query string are equally dangerous.
+    check(sanitize_url_for_scehttp("https://host/dl?name=[a b]&x=1") ==
+              "https://host/dl?name=%5Ba%20b%5D&x=1",
+          "query characters are encoded, separators kept");
+
+    // IPv6 literals live in the authority and must NOT be escaped.
+    check(sanitize_url_for_scehttp("https://[2001:db8::1]:8443/path[1].bin") ==
+              "https://[2001:db8::1]:8443/path%5B1%5D.bin",
+          "IPv6 authority stays literal while the path is encoded");
+
+    // The remaining parser-killers.
+    check(sanitize_url_for_scehttp("https://host/a{b}c|d^e`f") ==
+              "https://host/a%7Bb%7Dc%7Cd%5Ee%60f",
+          "braces, pipe, caret and backtick are encoded");
+
+    // A stray percent would desynchronise the parser.
+    check(sanitize_url_for_scehttp("https://host/100%.pkg") == "https://host/100%25.pkg",
+          "a stray percent sign is escaped");
+
+    // Already-clean URLs are returned unchanged.
+    const std::string clean = "https://host/dir/file.pkg?token=abc&x=1";
+    check(sanitize_url_for_scehttp(clean) == clean, "clean URLs are untouched");
+
+    // Filename derivation keeps the human-readable name from the original URL,
+    // not the encoded one.
+    check(filename_from_url(bracketed) == "[SuperPSX.com]-Game.pkg",
+          "filename keeps decoded brackets for the saved file");
+    check(filename_from_url(encoded) == "[SuperPSX.com]-Game.pkg",
+          "filename also decodes correctly from a sanitized URL");
+    check(sanitize_filename(filename_from_url(bracketed)) == "[SuperPSX.com]-Game.pkg",
+          "sanitize_filename keeps brackets and dots intact");
+}
+
+void test_head_fallback_policy()
+{
+    printf("[head-policy]\n");
+
+    // The host that produced status=401 for HEAD must be probed again with GET.
+    check(head_status_requires_get_fallback(401), "401 triggers a GET fallback");
+    check(head_status_requires_get_fallback(403), "403 triggers a GET fallback");
+    check(head_status_requires_get_fallback(405), "405 triggers a GET fallback");
+    check(head_status_requires_get_fallback(501), "501 triggers a GET fallback");
+    check(!head_status_requires_get_fallback(200), "200 does not trigger a fallback");
+    check(!head_status_requires_get_fallback(404), "404 does not trigger a fallback");
+    check(!head_status_requires_get_fallback(206), "206 does not trigger a fallback");
+
+    check(http_status_hint(401).find("401") != std::string::npos &&
+              contains_ci(http_status_hint(401), "expired"),
+          "401 hint explains an expired link");
+    check(http_status_hint(403).find("403") != std::string::npos, "403 hint names the status");
+    check(http_status_hint(404).find("404") != std::string::npos, "404 hint names the status");
+    check(http_status_hint(503).find("503") != std::string::npos, "503 hint names the status");
+    check(!http_status_hint(418).empty(), "unknown statuses still get text");
+}
+
+void test_chunk_plan()
+{
+    printf("[chunks]\n");
+
+    const uint64_t big = 100ULL * 1024 * 1024 + 12345;   // not divisible by 8
+    const ChunkPlan plan = plan_chunks(big, true, 8);
+
+    check(plan.count == 8 && plan.ranged, "100 MiB file uses eight ranged chunks");
+    check(plan.start[0] == 0, "first chunk starts at zero");
+    check(plan.end[7] == big - 1, "last chunk ends at size-1");
+
+    bool contiguous = true;
+    uint64_t covered = 0;
+    for (int i = 0; i < plan.count; ++i)
+    {
+        if (plan.end[i] < plan.start[i])
+            contiguous = false;
+        if (i > 0 && plan.start[i] != plan.end[i - 1] + 1)
+            contiguous = false;
+        covered += plan.end[i] - plan.start[i] + 1;
+    }
+    check(contiguous, "chunks are contiguous with no gaps or overlaps");
+    check(covered == big, "chunks cover exactly the file size");
+    check(plan.end[7] - plan.start[7] + 1 >= plan.end[0] - plan.start[0] + 1,
+          "remainder lands in the final chunk");
+
+    const ChunkPlan no_ranges = plan_chunks(big, false, 8);
+    check(no_ranges.count == 1 && !no_ranges.ranged && no_ranges.end[0] == big - 1,
+          "server without range support falls back to one stream");
+
+    const ChunkPlan small = plan_chunks(4096, true, 8);
+    check(small.count == 1 && !small.ranged && small.end[0] == 4095,
+          "files below the 1 MiB threshold use one stream");
+
+    const ChunkPlan unknown = plan_chunks(0, true, 8);
+    check(unknown.count == 1 && !unknown.ranged && unknown.end[0] == UINT64_MAX,
+          "unknown length uses one open-ended chunk");
+
+    const ChunkPlan exactly_one_mib = plan_chunks(kMinRangedSize, true, 8);
+    check(exactly_one_mib.count == 8 && exactly_one_mib.end[7] == kMinRangedSize - 1,
+          "1 MiB boundary is split across eight chunks");
+
+    const ChunkPlan two = plan_chunks(big, true, 2);
+    check(two.count == 2 && two.end[1] == big - 1, "connection count is honoured");
+    const ChunkPlan clamped = plan_chunks(big, true, 99);
+    check(clamped.count <= kMaxConnections, "connection count is clamped to the maximum");
+}
+
+void test_download_state()
+{
+    printf("[state]\n");
+
+    DownloadState original;
+    original.url = "https://example.com/game.pkg";
+    original.filename = "game.pkg";
+    original.total = 8ULL * 1024 * 1024 * 1024;
+    original.ranged = true;
+    original.connections = 8;
+    for (int i = 0; i < 8; ++i)
+        original.chunk_done[i] = static_cast<uint64_t>(i) * 1234;
+
+    const std::string serialized = serialize_download_state(original);
+    check(serialized.find("ORIBUSDM-STATE 1") == 0, "state starts with the magic header");
+
+    DownloadState parsed;
+    std::string error;
+    check(parse_download_state(serialized, parsed, &error), "state round trip parses");
+    check(parsed.url == original.url, "state url round trip");
+    check(parsed.total == original.total, "state size round trip");
+    check(parsed.connections == 8 && parsed.ranged, "state flags round trip");
+    bool chunks_ok = true;
+    for (int i = 0; i < 8; ++i)
+        chunks_ok = chunks_ok && parsed.chunk_done[i] == original.chunk_done[i];
+    check(chunks_ok, "state chunk offsets round trip");
+
+    check(!parse_download_state("garbage", parsed, &error), "state rejects a missing magic header");
+    check(!parse_download_state("ORIBUSDM-STATE 1\nconns=8\n", parsed, &error),
+          "state rejects a file without a URL");
+    check(!parse_download_state("ORIBUSDM-STATE 1\nurl=https://x/y.pkg\nconns=99\n", parsed, &error),
+          "state rejects an invalid connection count");
+    check(!parse_download_state("ORIBUSDM-STATE 1\nurl=ftp://x/y.pkg\nconns=2\n", parsed, &error),
+          "state rejects a non-http URL");
+}
+
+void test_filesystem()
+{
+    printf("[filesystem]\n");
+    check(make_dirs("/tmp/oribus_host_test_dirs/a/b/c"), "make_dirs creates nested directories");
+    check(dir_exists("/tmp/oribus_host_test_dirs/a/b/c"), "make_dirs result visible");
+    check(write_text_file("/tmp/oribus_host_test_dirs/a/file.txt", "state\n"), "write_text_file");
+    check(read_file("/tmp/oribus_host_test_dirs/a/file.txt") == "state\n", "read_text_file round trip");
+    check(free_space("/tmp") > 0, "free_space returns a value");
+    check(rename_file("/tmp/oribus_host_test_dirs/a/file.txt", "/tmp/oribus_host_test_dirs/a/moved.txt"),
+          "rename_file");
+    check(remove_file("/tmp/oribus_host_test_dirs/a/moved.txt"), "remove_file");
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+    printf("OribusDM host validation\n\n");
+
+    test_strings();
+    test_http_helpers();
+    test_url_sanitizing();
+    test_head_fallback_policy();
+    test_chunk_plan();
+    test_download_state();
+    test_filesystem();
+
+    if (argc > 1)
+        test_extraction(argv[1]);
+    else
+        printf("[extraction] skipped (no archive supplied)\n");
+
+    printf("\n%s (%d failure%s)\n", g_failures == 0 ? "ALL CHECKS PASSED" : "FAILURES DETECTED",
+           g_failures, g_failures == 1 ? "" : "s");
+    return g_failures == 0 ? 0 : 1;
+}

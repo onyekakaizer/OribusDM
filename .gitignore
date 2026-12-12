@@ -1,0 +1,13 @@
+# Build artefacts
+build/
+pkg.gp4
+eboot.bin
+*.pkg
+*.elf
+*.oelf
+
+# Generated system metadata
+sce_sys/param.sfo
+
+# macOS
+.DS_Store

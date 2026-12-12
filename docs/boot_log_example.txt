@@ -1,0 +1,55 @@
+[t+     0ms] ==== OribusDM boot trace ====
+[t+     0ms] boot log path: /data/OribusDM_boot.log
+[t+     0ms] [1] main started (OribusDM 1.0.3, title ORBD00001)
+[t+     0ms] Application constructed
+[t+     1ms] [2] initialise() begin
+[t+     2ms] [3] log_init done (/data/pkg/oribusdm.log)
+[t+     2ms] [4] video output
+[t+     3ms] [5] sceVideoOutOpen rc=0x00000000 ok
+[t+     4ms] [6] sceKernelCreateEqueue rc=0x00000000
+[t+     4ms] [7] sceVideoOutAddFlipEvent rc=0x00000000
+[t+     5ms] [8] frame=8294400 bytes x2, direct memory request=33554432 bytes (align 0x200000)
+[t+     6ms] [9] sceKernelAllocateDirectMemory rc=0x00000000 ok
+[t+     7ms] [10] sceKernelMapDirectMemory rc=0x00000000 ok
+[t+     7ms] [11] video memory mapped at 0x2...
+[t+     7ms] [12] buffer attribute: format=0x80000000 tiling=1 1920x1080 pitch=1920
+[t+     8ms] [13] sceVideoOutRegisterBuffers rc=0x00000000 ok
+[t+     9ms] [14] sceVideoOutSetFlipRate rc=0x00000000 ok
+[t+     9ms] [15] video output ready (1920x1080, 2 buffers, pitch 1920)
+[t+     9ms] [16] video output ready
+[t+     9ms] [17] controller stack
+[t+    10ms] [18] sceUserServiceInitialize rc=0x00000000 ok
+[t+    11ms] [19] sceUserServiceGetInitialUser rc=0x00000000 ok
+[t+    11ms] [20] initial user id = 1
+[t+    12ms] [21] scePadInit rc=0x00000000 ok
+[t+    13ms] [22] scePadOpen rc=0x00000000 ok
+[t+    13ms] [23] system service
+[t+    14ms] [24] sceSysmoduleLoadModuleInternal(SYSTEM_SERVICE) rc=0x00000000
+[t+    14ms] [25] system service module -> 1
+[t+    15ms] [26] network stack
+[t+    16ms] [27] sceSysmoduleLoadModuleInternal(NET) rc=0x00000000
+[t+    17ms] [28] sceSysmoduleLoadModuleInternal(SSL) rc=0x00000000
+[t+    18ms] [29] sceSysmoduleLoadModuleInternal(HTTP) rc=0x00000000
+[t+    19ms] [30] sceNetInit rc=0x00000000
+[t+    20ms] [31] sceNetPoolCreate rc=0x00000000 ok
+[t+    21ms] [32] sceSslInit rc=0x00000000 ok
+[t+    22ms] [33] sceHttpInit rc=0x00000000 ok
+[t+    22ms] [34] HTTP stack ready (net=1 ssl=1 http=1)
+[t+    22ms] [35] HttpClient::init -> 1
+[t+    23ms] [36] download engine
+[t+    24ms] [37] IdmEngine::start -> 1
+[t+    24ms] [38] paste server
+[t+    25ms] [39] paste server listening on port 8080
+[t+    25ms] [40] WebPasteServer::start -> 1 (listening)
+[t+    26ms] [41] system keyboard deferred until first use
+[t+    27ms] [42] initialise() complete (non-fatal failures: none)
+[t+    28ms] [43] initialise() -> true
+[t+    29ms] [44] main loop entered
+[t+    30ms] [45] first dashboard frame presented
+[t+    31ms] [46] sceSystemServiceHideSplashScreen rc=0x00000000 ok
+[t+    31ms] [47] dashboard revealed (splash hide rc=0x00000000)
+[t+    50ms] [48] frame 2 completed (50.2 ms uptime)
+[t+    70ms] [49] frame 3 completed (70.4 ms uptime)
+[t+    91ms] [50] frame 4 completed (91.1 ms uptime)
+[t+   111ms] [51] frame 5 completed (111.3 ms uptime)
+[t+  3031ms] [52] system service ping: enter button assignment = 1

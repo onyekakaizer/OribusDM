@@ -1,0 +1,671 @@
+/* OribusDM - PS4 download manager
+ * http_client.cpp - HTTP/HTTPS client implemented on top of the console's
+ *                   libSceHttp / libSceSsl / libSceNet system libraries.
+ */
+#include "http_client.hpp"
+
+#include "boot_log.hpp"
+#include "http_util.hpp"
+#include "oribus.hpp"
+
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <orbis/Http.h>
+#include <orbis/Net.h>
+#include <orbis/Ssl.h>
+#include <orbis/Sysmodule.h>
+#include <orbis/libkernel.h>
+
+namespace oribus {
+namespace {
+
+// Browser-shaped agent: several file mirrors answer 401/403 to unknown
+// clients while serving the same URL to a Mozilla-style UA.
+constexpr const char *kUserAgent =
+    "Mozilla/5.0 (PLAYSTATION 4; 1.00) AppleWebKit/537.36 (KHTML, like Gecko) OribusDM/1.0.5";
+constexpr size_t kSslPoolSize  = SSL_POOLSIZE;
+constexpr size_t kHttpPoolSize = LIBHTTP_POOLSIZE;
+constexpr size_t kNetPoolSize  = 4 * 1024;
+constexpr int    kMaxRedirects = 5;
+constexpr int    kHeaderModeAdd = 0;   // ORBIS_HTTP_ADDREQ_FLAG_ADD
+
+// Sony's TLS verification flags (not exported by this toolchain's headers).
+constexpr uint32_t kHttpsFlagServerVerify   = 0x01;
+constexpr uint32_t kHttpsFlagCnCheck        = 0x02;
+constexpr uint32_t kHttpsFlagNotAfterCheck  = 0x04;
+constexpr uint32_t kHttpsFlagNotBeforeCheck = 0x08;
+constexpr uint32_t kHttpsFlagKnownCaCheck   = 0x10;
+
+constexpr uint32_t kHttpsDisableFlags = kHttpsFlagServerVerify | kHttpsFlagCnCheck |
+                                        kHttpsFlagNotAfterCheck | kHttpsFlagNotBeforeCheck |
+                                        kHttpsFlagKnownCaCheck;
+
+std::atomic<int> g_session_counter{0};
+constexpr int kVerboseSessions = 6;    // full [probe] trace for the first few
+
+// One [probe] line: always to /data/pkg/oribusdm.log, and to the boot trace for
+// the first few sessions so a hardware crash can be followed step by step.
+void probe_trace(bool verbose, const char *what, int32_t rc)
+{
+    ORIBUS_LOG_INFO("[probe] %s rc=0x%08X", what, static_cast<unsigned>(rc));
+    if (verbose)
+        boot_log("[probe] %s rc=0x%08X", what, static_cast<unsigned>(rc));
+}
+
+void probe_note(bool verbose, const char *fmt, ...)
+{
+    char message[512];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(message, sizeof(message), fmt, args);
+    va_end(args);
+
+    ORIBUS_LOG_INFO("[probe] %s", message);
+    if (verbose)
+        boot_log("[probe] %s", message);
+}
+
+std::mutex g_init_mutex;
+std::atomic<bool> g_initialized{false};
+int g_net_mem_id = 0;
+int g_ssl_ctx_id = 0;
+int g_http_ctx_id = 0;
+
+// One template for the lifetime of the process. Sony's own titles do this:
+// creating and destroying a template per request also destroys the TLS
+// configuration attached to it, and sceHttpDeleteTemplate() is then the call
+// that faults during teardown.
+int g_template_id = 0;
+
+// libSceHttp hands back a pointer into request-owned memory; we copy it and
+// never free it. Anything larger than this is treated as a malformed response.
+constexpr size_t kMaxHeaderBytes = 64 * 1024;
+
+// Accept every certificate. PlayStation titles routinely hit CDNs that use
+// chains Sony's trust store does not ship; the payload itself is verified by
+// the user from the source they pasted.
+// Returning 0 tells libSceSsl to continue the handshake even when the console
+// trust store does not know the CDN chain. Homebrew packages are routinely
+// served from hosts Sony never shipped a root for, and the alternative is a
+// fault inside the TLS handshake.
+int32_t ssl_verify_callback(int32_t /*ssl_ctx*/, uint32_t /*verify_error*/,
+                            void *const /*certs*/[], int32_t /*cert_count*/,
+                            void * /*user_arg*/)
+{
+    return 0;
+}
+
+struct Session
+{
+    // The template is owned by HttpClient for the whole process lifetime.
+    int conn = -1;
+    int req = -1;
+    bool verbose = false;
+
+    ~Session() { close(); }
+
+    // Reverse order: request first, then its connection. Every call is logged
+    // BEFORE it is made, so the trace always shows which call was in flight if
+    // the firmware faults instead of returning.
+    void close()
+    {
+        if (req > 0)
+        {
+            probe_note(verbose, "calling deleteRequest(0x%08X)", req);
+            const int32_t rc = sceHttpDeleteRequest(req);
+            probe_note(verbose, "deleteRequest rc=0x%08X", static_cast<unsigned>(rc));
+            req = -1;
+        }
+
+        if (conn > 0)
+        {
+            probe_note(verbose, "calling deleteConnection(0x%08X)", conn);
+            const int32_t rc = sceHttpDeleteConnection(conn);
+            probe_note(verbose, "deleteConnection rc=0x%08X", static_cast<unsigned>(rc));
+            conn = -1;
+        }
+    }
+};
+
+// Create connection + request for one URL, following redirects.
+bool open_request(const std::string &url,
+                  bool head_request,
+                  bool ranged,
+                  uint64_t range_start,
+                  int64_t range_end,
+                  Session &session,
+                  int &status,
+                  std::string &headers,
+                  std::string &final_url,
+                  std::string &error)
+{
+    if (!HttpClient::ready())
+    {
+        error = "HTTP stack not initialised";
+        return false;
+    }
+
+    if (g_template_id <= 0)
+    {
+        error = "HTTP template is not available";
+        return false;
+    }
+
+    std::string current = url;
+    final_url = url;
+
+    const bool verbose = (g_session_counter.fetch_add(1) < kVerboseSessions);
+    session.verbose = verbose;
+
+    for (int hop = 0; hop <= kMaxRedirects; ++hop)
+    {
+        session.verbose = verbose;
+        session.close();
+        headers.clear();
+
+        // The firmware URL parser is not hardened: raw '[' in the path is read
+        // as an IPv6 literal and crashes. Everything that reaches libSceHttp
+        // goes through the sanitiser, while `current` stays human readable for
+        // logging, redirect resolution and the saved filename.
+        const std::string request_url = sanitize_url_for_scehttp(current);
+        if (request_url != current)
+            probe_note(verbose, "url sanitized for libSceHttp (%zu -> %zu chars)",
+                       current.size(), request_url.size());
+
+        session.conn = sceHttpCreateConnectionWithURL(g_template_id, request_url.c_str(), 1);
+        probe_trace(verbose, "createConnection", session.conn);
+        if (session.conn <= 0)
+        {
+            char buffer[160];
+            snprintf(buffer, sizeof(buffer), "cannot connect to %s (0x%08X)",
+                     current.c_str(), static_cast<unsigned>(session.conn));
+            error = buffer;
+            return false;
+        }
+
+        const OrbisMethods method = head_request ? ORBIS_METHOD_HEAD : ORBIS_METHOD_GET;
+        session.req = sceHttpCreateRequestWithURL(session.conn, method, request_url.c_str(), 0);
+        probe_trace(verbose, "createRequest", session.req);
+        if (session.req <= 0)
+        {
+            char buffer[96];
+            snprintf(buffer, sizeof(buffer), "sceHttpCreateRequestWithURL failed (0x%08X)",
+                     static_cast<unsigned>(session.req));
+            error = buffer;
+            return false;
+        }
+
+        // Ask for an uncompressed, unnegotiated body: byte ranges and gzip do
+        // not mix, and we never inflate responses.
+        probe_trace(verbose, "addAcceptHeader",
+                    sceHttpAddRequestHeader(session.req, "Accept", "*/*", kHeaderModeAdd));
+        probe_trace(verbose, "addAcceptEncodingHeader",
+                    sceHttpAddRequestHeader(session.req, "Accept-Encoding", "identity", kHeaderModeAdd));
+
+        // A browser-style agent lets hosts that gate on the UA (many file
+        // mirrors answer 401/403 to unknown agents) serve the file.
+        probe_trace(verbose, "addUserAgentHeader",
+                    sceHttpAddRequestHeader(session.req, "User-Agent", kUserAgent, kHeaderModeAdd));
+
+        if (ranged)
+        {
+            char range_value[64];
+            if (range_end >= 0)
+                snprintf(range_value, sizeof(range_value), "bytes=%llu-%lld",
+                         static_cast<unsigned long long>(range_start),
+                         static_cast<long long>(range_end));
+            else
+                snprintf(range_value, sizeof(range_value), "bytes=%llu-",
+                         static_cast<unsigned long long>(range_start));
+
+            const int rc = sceHttpAddRequestHeader(session.req, "Range", range_value, kHeaderModeAdd);
+            probe_trace(verbose, "addRangeHeader", rc);
+            if (rc < 0)
+            {
+                ORIBUS_LOG_WARN("could not set Range header on %s (0x%08X)",
+                                current.c_str(), static_cast<unsigned>(rc));
+            }
+        }
+
+        const int send_rc = sceHttpSendRequest(session.req, nullptr, 0);
+        probe_trace(verbose, "sendRequest", send_rc);
+        if (send_rc < 0)
+        {
+            char buffer[128];
+            snprintf(buffer, sizeof(buffer), "request failed for %s (0x%08X)",
+                     current.c_str(), static_cast<unsigned>(send_rc));
+            error = buffer;
+            return false;
+        }
+
+        status = 0;
+        const int32_t status_rc = sceHttpGetStatusCode(session.req, &status);
+        probe_trace(verbose, "getStatusCode", status_rc);
+        if (status_rc < 0)
+        {
+            error = "sceHttpGetStatusCode failed";
+            return false;
+        }
+        probe_note(verbose, "status=%d method=%s", status, head_request ? "HEAD" : "GET");
+
+        // The header block is length-delimited and owned by libSceHttp: copy it
+        // out and never free the pointer. free()ing it corrupts the library
+        // heap and faults on the very next call (which is how the 401 trace
+        // ended).
+        char *raw_headers = nullptr;
+        size_t raw_size = 0;
+        const int32_t header_rc = sceHttpGetAllResponseHeaders(session.req, &raw_headers, &raw_size);
+        probe_note(verbose, "getAllResponseHeaders rc=0x%08X size=%zu",
+                   static_cast<unsigned>(header_rc), raw_size);
+
+        if (header_rc == 0 && raw_headers != nullptr && raw_size > 0)
+        {
+            const size_t copy_size = raw_size > kMaxHeaderBytes ? kMaxHeaderBytes : raw_size;
+            headers.assign(raw_headers, copy_size);
+            probe_note(verbose, "headers copied (%zu bytes, library-owned buffer left untouched)",
+                       copy_size);
+        }
+
+        if (is_redirect_status(status))
+        {
+            const std::string location = header_value(headers, "location");
+            const std::string next = resolve_redirect(current, location);
+            if (!next.empty() && hop < kMaxRedirects)
+            {
+                probe_note(verbose, "redirect %d -> %s", status, next.c_str());
+                current = next;
+                final_url = next;
+                continue;
+            }
+        }
+
+        final_url = current;
+        return true;
+    }
+
+    error = "too many redirects";
+    return false;
+}
+
+} // namespace
+
+bool HttpClient::init()
+{
+    std::lock_guard<std::mutex> lock(g_init_mutex);
+    if (g_initialized.load())
+        return true;
+
+    // Order matters on retail hardware: the optional system libraries must be
+    // resident before any of their entry points are called, and libSceNet must
+    // be initialised before libSceSsl / libSceHttp are opened.
+    boot_log("[net] loading libSceNet / libSceSsl / libSceHttp sysmodules");
+
+    // "Already loaded" is a normal return value here, so these are logged as
+    // notes rather than failures; the init calls below are what actually matter.
+    boot_log_note("sceSysmoduleLoadModuleInternal(NET) rc=0x%08X",
+                  static_cast<unsigned>(sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET)));
+    boot_log_note("sceSysmoduleLoadModuleInternal(SSL) rc=0x%08X",
+                  static_cast<unsigned>(sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SSL)));
+    boot_log_note("sceSysmoduleLoadModuleInternal(HTTP) rc=0x%08X",
+                  static_cast<unsigned>(sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_HTTP)));
+
+    // sceNetInit may report "already initialised" when another library brought
+    // the stack up first; that is not fatal, so log the code and keep going.
+    const int net_rc = sceNetInit();
+    boot_log_note("sceNetInit rc=0x%08X", static_cast<unsigned>(net_rc));
+
+    g_net_mem_id = sceNetPoolCreate("OribusDMNet", static_cast<int32_t>(kNetPoolSize), 0);
+    boot_log_step("sceNetPoolCreate", g_net_mem_id);
+    if (g_net_mem_id < 0)
+    {
+        ORIBUS_LOG_ERROR("sceNetPoolCreate failed (0x%08X)", static_cast<unsigned>(g_net_mem_id));
+        g_net_mem_id = 0;
+        return false;
+    }
+
+    g_ssl_ctx_id = sceSslInit(kSslPoolSize);
+    boot_log_step("sceSslInit", g_ssl_ctx_id);
+    if (g_ssl_ctx_id < 0)
+    {
+        ORIBUS_LOG_ERROR("sceSslInit failed (0x%08X)", static_cast<unsigned>(g_ssl_ctx_id));
+        g_ssl_ctx_id = 0;
+        return false;
+    }
+
+    g_http_ctx_id = sceHttpInit(g_net_mem_id, g_ssl_ctx_id, kHttpPoolSize);
+    boot_log_step("sceHttpInit", g_http_ctx_id);
+    if (g_http_ctx_id < 0)
+    {
+        ORIBUS_LOG_ERROR("sceHttpInit failed (0x%08X)", static_cast<unsigned>(g_http_ctx_id));
+        g_http_ctx_id = 0;
+        return false;
+    }
+
+    // One long-lived template, configured once with the TLS policy.
+    g_template_id = sceHttpCreateTemplate(g_http_ctx_id, kUserAgent, ORBIS_HTTP_VERSION_1_1, 1);
+    boot_log_step("sceHttpCreateTemplate (persistent)", g_template_id);
+    if (g_template_id <= 0)
+    {
+        ORIBUS_LOG_ERROR("sceHttpCreateTemplate failed (0x%08X)", static_cast<unsigned>(g_template_id));
+        g_template_id = 0;
+        return false;
+    }
+
+    boot_log_step("sceHttpsSetSslCallback",
+                  sceHttpsSetSslCallback(g_template_id, &ssl_verify_callback, nullptr));
+    boot_log_step("sceHttpsDisableOption",
+                  sceHttpsDisableOption(g_template_id, kHttpsDisableFlags));
+
+    g_initialized.store(true);
+    boot_log_note("HTTP stack ready (net=%d ssl=%d http=%d template=0x%08X)",
+                  g_net_mem_id, g_ssl_ctx_id, g_http_ctx_id, static_cast<unsigned>(g_template_id));
+    ORIBUS_LOG_INFO("HTTP stack ready (net=%d ssl=%d http=%d)", g_net_mem_id, g_ssl_ctx_id, g_http_ctx_id);
+    return true;
+}
+
+void HttpClient::shutdown()
+{
+    std::lock_guard<std::mutex> lock(g_init_mutex);
+    if (!g_initialized.load())
+        return;
+
+    if (g_template_id > 0)
+    {
+        boot_log_note("[probe] calling deleteTemplate(0x%08X)", static_cast<unsigned>(g_template_id));
+        const int32_t rc = sceHttpDeleteTemplate(g_template_id);
+        boot_log_note("[probe] deleteTemplate rc=0x%08X", static_cast<unsigned>(rc));
+        g_template_id = 0;
+    }
+
+    if (g_http_ctx_id > 0)
+        sceHttpTerm(g_http_ctx_id);
+    if (g_ssl_ctx_id > 0)
+        sceSslTerm();
+    if (g_net_mem_id > 0)
+        sceNetPoolDestroy(g_net_mem_id);
+
+    g_http_ctx_id = 0;
+    g_ssl_ctx_id = 0;
+    g_net_mem_id = 0;
+    g_initialized.store(false);
+}
+
+bool HttpClient::ready()
+{
+    return g_initialized.load();
+}
+
+bool HttpClient::probe(const std::string &url, UrlInfo &info)
+{
+    info = UrlInfo();
+    info.final_url = url;
+
+    Session session;
+    int status = 0;
+    std::string headers;
+    std::string final_url;
+    std::string error;
+
+    bool head_ok = open_request(url, true, false, 0, -1, session, status, headers, final_url, error);
+
+    // Plenty of file hosts answer HEAD with 401/403/405/501 (or reject it
+    // outright) while serving GET normally: retry with a one byte ranged GET.
+    // `stor3.zeppla.online` is exactly that case.
+    if (!head_ok || head_status_requires_get_fallback(status))
+    {
+        if (head_ok)
+            probe_note(true, "HEAD rejected with HTTP %d, retrying with GET Range: bytes=0-0", status);
+
+        session.close();
+        head_ok = open_request(url, false, true, 0, 0, session, status, headers, final_url, error);
+    }
+
+    if (!head_ok)
+    {
+        info.status = 0;
+        info.final_url = final_url;
+        info.error = error;
+        return false;
+    }
+
+    info.status = status;
+    info.final_url = final_url;
+
+    if (status < 200 || status >= 300)
+    {
+        // Surface the real reason in the UI instead of a generic failure, and
+        // treat it as a clean, non-fatal probe result.
+        info.error = http_status_hint(status);
+        ORIBUS_LOG_ERROR("probe of %s failed: %s", url.c_str(), info.error.c_str());
+        boot_log("[probe] giving up: %s", info.error.c_str());
+        return false;
+    }
+
+    info.accept_ranges = header_contains_token(headers, "accept-ranges", "bytes");
+
+    const std::string disposition = header_value(headers, "content-disposition");
+    if (!disposition.empty())
+        info.filename = filename_from_content_disposition(disposition);
+
+    info.content_type = header_value(headers, "content-type");
+
+    int length_type = 0;
+    size_t content_length = 0;
+    if (sceHttpGetResponseContentLength(session.req, &length_type, &content_length) == 0 &&
+        length_type == ORBIS_HTTP_CONTENTLEN_EXIST)
+    {
+        info.content_length = static_cast<uint64_t>(content_length);
+        info.content_length_known = true;
+    }
+
+    // A HEAD response carries no body; when the server ignored HEAD the GET
+    // response is a 1 byte range whose Content-Range knows the real size.
+    if (!info.content_length_known)
+    {
+        const std::string content_range = header_value(headers, "content-range");
+        if (!content_range.empty())
+        {
+            bool size_known = false;
+            const uint64_t total = content_range_total(content_range, size_known);
+            if (size_known)
+            {
+                info.content_length = total;
+                info.content_length_known = true;
+            }
+        }
+    }
+
+    if (status == 206)
+        info.range_verified = true;
+
+    if (!info.filename.empty())
+    {
+        // keep it
+    }
+    else
+    {
+        info.filename = filename_from_url(final_url);
+    }
+
+    // Confirm range support for servers that do not advertise it.
+    if (!info.range_verified && !info.accept_ranges && info.content_length_known &&
+        info.content_length > kMinRangedSize)
+    {
+        Session probe_session;
+        int probe_status = 0;
+        std::string probe_headers;
+        std::string probe_url;
+        std::string probe_error;
+
+        if (open_request(final_url, false, true, 0, 0, probe_session, probe_status,
+                         probe_headers, probe_url, probe_error))
+        {
+            if (probe_status == 206)
+            {
+                info.range_verified = true;
+                info.accept_ranges = true;
+            }
+        }
+    }
+
+    session.close();
+    return true;
+}
+
+bool HttpClient::fetch(const std::string &url,
+                       uint64_t range_start,
+                       int64_t range_end,
+                       const DataSink &on_data,
+                       const CancelCheck &cancelled,
+                       int *status_out,
+                       uint64_t *bytes_out,
+                       std::string *error_out)
+{
+    int status = 0;
+    uint64_t total = 0;
+    std::string error;
+
+    const bool ranged = (range_end >= 0) || (range_start > 0);
+    const bool expects_partial = ranged && (range_end >= 0 || range_start > 0);
+
+    Session session;
+    std::string headers;
+    std::string final_url;
+
+    if (!open_request(url, false, ranged, range_start, range_end, session, status, headers,
+                      final_url, error))
+    {
+        if (status_out)
+            *status_out = 0;
+        if (bytes_out)
+            *bytes_out = 0;
+        if (error_out)
+            *error_out = error;
+        return false;
+    }
+
+    if (status_out)
+        *status_out = status;
+
+    if (status < 200 || status >= 300)
+    {
+        char buffer[96];
+        snprintf(buffer, sizeof(buffer), "server returned HTTP %d", status);
+        if (error_out)
+            *error_out = buffer;
+        if (bytes_out)
+            *bytes_out = 0;
+        return false;
+    }
+
+    // A range request that came back as 200 means the server ignored it; the
+    // caller has to restart from byte zero.
+    if (expects_partial && status != 206)
+    {
+        if (error_out)
+            *error_out = "server ignored the Range request";
+        if (bytes_out)
+            *bytes_out = 0;
+        return false;
+    }
+
+    uint64_t limit = 0;
+    bool has_limit = false;
+    if (range_end >= 0 && status == 206)
+    {
+        limit = static_cast<uint64_t>(range_end) - range_start + 1;
+        has_limit = true;
+    }
+
+    std::vector<uint8_t> buffer(kReadBufferSize);
+
+    for (;;)
+    {
+        if (cancelled && cancelled())
+        {
+            if (error_out)
+                *error_out = "cancelled";
+            if (bytes_out)
+                *bytes_out = total;
+            return false;
+        }
+
+        uint32_t to_read = static_cast<uint32_t>(buffer.size());
+        if (has_limit)
+        {
+            const uint64_t remaining = limit - total;
+            if (remaining == 0)
+                break;
+            if (remaining < to_read)
+                to_read = static_cast<uint32_t>(remaining);
+        }
+
+        const int read = sceHttpReadData(session.req, buffer.data(), to_read);
+        if (read < 0)
+        {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "sceHttpReadData failed (0x%08X)", static_cast<unsigned>(read));
+            if (error_out)
+                *error_out = msg;
+            if (bytes_out)
+                *bytes_out = total;
+            return false;
+        }
+        if (read == 0)
+            break;
+
+        if (on_data && !on_data(buffer.data(), static_cast<size_t>(read)))
+        {
+            if (error_out)
+                *error_out = "sink rejected the data";
+            if (bytes_out)
+                *bytes_out = total;
+            return false;
+        }
+
+        total += static_cast<uint64_t>(read);
+    }
+
+    if (bytes_out)
+        *bytes_out = total;
+    if (error_out)
+        error_out->clear();
+
+    if (has_limit && total != limit)
+    {
+        char buffer_msg[96];
+        snprintf(buffer_msg, sizeof(buffer_msg), "short read (%llu of %llu bytes)",
+                 static_cast<unsigned long long>(total),
+                 static_cast<unsigned long long>(limit));
+        if (error_out)
+            *error_out = buffer_msg;
+        return false;
+    }
+
+    return true;
+}
+
+bool HttpClient::get_text(const std::string &url, std::string &out, size_t max_bytes)
+{
+    out.clear();
+    std::string error;
+    int status = 0;
+
+    const DataSink sink = [&out, max_bytes](const uint8_t *data, size_t length) -> bool {
+        if (out.size() + length > max_bytes)
+            return false;
+        out.append(reinterpret_cast<const char *>(data), length);
+        return true;
+    };
+
+    return fetch(url, 0, -1, sink, CancelCheck(), &status, nullptr, &error);
+}
+
+} // namespace oribus

@@ -1,0 +1,1599 @@
+/* OribusDM - PS4 download manager
+ * main.cpp - console dashboard, controller input and on-screen URL entry.
+ */
+#include "archive_extractor.hpp"
+#include "boot_log.hpp"
+#include "http_client.hpp"
+#include "idm_engine.hpp"
+#include "oribus.hpp"
+#include "system_service.hpp"
+#include "ui.hpp"
+#include "web_paste_server.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cxxabi.h>
+#include <exception>
+#include <new>
+#include <string>
+#include <typeinfo>
+#include <vector>
+
+#include <orbis/ImeDialog.h>
+#include <orbis/Pad.h>
+#include <orbis/SystemService.h>
+#include <orbis/Sysmodule.h>
+#include <orbis/UserService.h>
+#include <orbis/libkernel.h>
+
+using namespace oribus;
+
+namespace {
+
+// Demangle an Itanium ABI type name, falling back to the raw name.
+std::string pretty_type_name(const char *mangled)
+{
+    if (mangled == nullptr)
+        return "unknown";
+
+    int status = 0;
+    char *demangled = abi::__cxa_demangle(mangled, nullptr, nullptr, &status);
+    if (status == 0 && demangled != nullptr)
+    {
+        std::string result(demangled);
+        free(demangled);
+        return result;
+    }
+
+    if (demangled != nullptr)
+        free(demangled);
+
+    return mangled;
+}
+
+// ---------------------------------------------------------------------------
+// Layout constants (1080p)
+// ---------------------------------------------------------------------------
+constexpr int kHeaderHeight = 120;
+constexpr int kFooterHeight = 100;
+constexpr int kMargin = 40;
+constexpr int kLeftX = kMargin;
+constexpr int kLeftW = 1160;
+constexpr int kRightX = kLeftX + kLeftW + 40;
+constexpr int kRightW = 1920 - kRightX - kMargin;
+constexpr int kPanelY = kHeaderHeight + 20;
+constexpr int kPanelH = 1080 - kFooterHeight - kPanelY - 20;
+constexpr int kRowH = 90;
+constexpr int kMaxVisibleRows = 8;
+
+constexpr uint16_t kWebPort = 8080;
+
+// ---------------------------------------------------------------------------
+// Input state
+// ---------------------------------------------------------------------------
+enum class InputMode
+{
+    Dashboard = 0,
+    Keyboard
+};
+
+struct KeyRow
+{
+    std::vector<std::string> keys;
+};
+
+const std::vector<KeyRow> &keyboard_layout()
+{
+    static const std::vector<KeyRow> rows = {
+        {{"1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "."}},
+        {{"q", "w", "e", "r", "t", "y", "u", "i", "o", "p", ":", "/"}},
+        {{"a", "s", "d", "f", "g", "h", "j", "k", "l", "_", "?", "="}},
+        {{"z", "x", "c", "v", "b", "n", "m", "&", "%", "#", "~", "+"}},
+        {{"SPACE", "BACK", "CLEAR", "HTTPS://", "DONE"}},
+    };
+    return rows;
+}
+
+wchar_t g_ime_buffer[1024];
+
+// libSceImeDialog is an optional system library. Linking its stub makes the
+// loader resolve the import before main() runs, which fails the whole eboot on
+// consoles where the module is not resident (CE-34878-0). Instead we load the
+// module at runtime and resolve the four entry points through dlsym; if any of
+// that fails the built-in keyboard is used and nothing else is affected.
+using ImeInitFn = int32_t (*)(const OrbisImeDialogSetting *, OrbisImeSettingsExtended *);
+using ImeStatusFn = OrbisDialogStatus (*)();
+using ImeGetResultFn = int32_t (*)(OrbisDialogResult *);
+using ImeTermFn = int32_t (*)();
+
+struct ImeApi
+{
+    ImeInitFn init = nullptr;
+    ImeStatusFn status = nullptr;
+    ImeGetResultFn get_result = nullptr;
+    ImeTermFn term = nullptr;
+
+    bool ready() const { return init != nullptr && status != nullptr && get_result != nullptr && term != nullptr; }
+};
+
+ImeApi g_ime;
+
+template <typename T>
+bool resolve_symbol(int32_t handle, const char *name, T &target)
+{
+    void *symbol = nullptr;
+    if (sceKernelDlsym(handle, name, &symbol) < 0 || symbol == nullptr)
+        return false;
+    target = reinterpret_cast<T>(symbol);
+    return true;
+}
+
+bool load_ime_api()
+{
+    if (g_ime.ready())
+        return true;
+
+    // Make the library resident through the sysmodule table first.
+    const int32_t module_rc = static_cast<int32_t>(sceSysmoduleLoadModule(ORBIS_SYSMODULE_IME_DIALOG));
+    boot_log_step("sceSysmoduleLoadModule(IME_DIALOG)", module_rc);
+
+    static const char *const kCandidates[] = {
+        "libSceImeDialog.sprx",
+        "/system/common/lib/libSceImeDialog.sprx",
+        "/system/priv/lib/libSceImeDialog.sprx",
+    };
+
+    int32_t handle = -1;
+    for (const char *candidate : kCandidates)
+    {
+        const uint32_t loaded = sceKernelLoadStartModule(candidate, 0, nullptr, 0, nullptr, nullptr);
+        handle = static_cast<int32_t>(loaded);
+        boot_log_note("sceKernelLoadStartModule(%s) rc=0x%08X", candidate,
+                      static_cast<unsigned>(loaded));
+        if (handle >= 0)
+            break;
+    }
+
+    if (handle < 0)
+        return false;
+
+    const bool resolved = resolve_symbol(handle, "sceImeDialogInit", g_ime.init) &&
+                          resolve_symbol(handle, "sceImeDialogGetStatus", g_ime.status) &&
+                          resolve_symbol(handle, "sceImeDialogGetResult", g_ime.get_result) &&
+                          resolve_symbol(handle, "sceImeDialogTerm", g_ime.term);
+
+    if (!resolved)
+        boot_log_note("IME entry points unresolved; built-in keyboard only");
+
+    return resolved;
+}
+
+class Application
+{
+public:
+    bool initialise();
+    int run();
+    void run_failure_screen();
+
+private:
+    // Setup helpers.
+    void refresh_pad();
+
+    // Input.
+    void handle_input(uint32_t buttons);
+    void handle_dashboard_input(uint32_t buttons);
+    void handle_keyboard_input(uint32_t buttons);
+    bool start_ime();
+    void poll_ime();
+
+    // Actions.
+    void toggle_pause_selected();
+    void cancel_selected();
+    void extract_selected();
+    void open_url_entry();
+    void submit_url();
+
+    // Rendering.
+    void render();
+    void render_header();
+    void render_jobs();
+    void render_side_panel();
+    void render_footer();
+    void render_keyboard();
+    void render_job_row(int index, const JobInfo &job, int x, int y, int width, int height);
+    void render_stat_line(int x, int y, const std::string &label, const std::string &value);
+    void render_boot_error();
+    void render_warning_banner(int y);
+
+    // System service plumbing.
+    void reveal_dashboard();
+    void poll_system_service();
+
+    Ui ui_;
+    IdmEngine engine_;
+    WebPasteServer web_;
+
+    int pad_handle_ = -1;
+    int user_id_ = -1;
+    uint32_t pad_buttons_ = 0;
+    uint32_t pad_previous_ = 0;
+    uint64_t pad_last_probe_ = 0;
+
+    std::vector<JobInfo> jobs_;
+    uint64_t jobs_refresh_at_ = 0;
+    int selected_ = 0;
+    int scroll_ = 0;
+
+    bool use_usb_ = false;
+    bool web_running_ = false;
+    bool net_ready_ = false;
+    bool ime_ready_ = false;
+    std::string web_error_;
+    std::string activity_cache_;
+    uint64_t activity_refresh_at_ = 0;
+
+    InputMode mode_ = InputMode::Dashboard;
+    std::string typed_url_;
+    int key_row_ = 0;
+    int key_column_ = 0;
+
+    bool ime_active_ = false;
+    uint64_t ime_started_at_ = 0;
+    bool first_frame_done_ = false;
+    uint64_t frame_index_ = 0;
+    uint64_t frame_exceptions_ = 0;
+
+    bool splash_hidden_ = false;
+    int splash_attempts_ = 0;
+    uint64_t splash_retry_at_ = 0;
+    uint64_t last_system_poll_ = 0;
+    uint64_t last_service_ping_ = 0;
+    uint64_t system_events_seen_ = 0;
+    bool service_ping_logged_ = false;
+
+    uint64_t started_at_ = 0;
+    std::string status_message_;
+    uint64_t status_until_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Setup
+// ---------------------------------------------------------------------------
+bool Application::initialise()
+{
+    boot_log_note("initialise() begin");
+
+    // Secondary log (also used by the activity panel); failures here are fine.
+    log_init();
+    boot_log_note("log_init done (%s)", kLogPath);
+
+    // -----------------------------------------------------------------------
+    // 1. Video output first: it is the only fatal dependency, and bringing it
+    //    up before the network means the user always gets a visible explanation
+    //    instead of a black screen if something later fails or stalls.
+    // -----------------------------------------------------------------------
+    boot_log_note("video output");
+    if (!ui_.init())
+    {
+        boot_log_note("VIDEO INIT FAILED, cannot run the dashboard");
+        notify("OribusDM: video initialisation failed");
+        return false;
+    }
+    boot_log_note("video output ready");
+
+    // -----------------------------------------------------------------------
+    // 2. Controller stack. Every call is optional: the dashboard still runs
+    //    (and the web UI still works) without a pad.
+    // -----------------------------------------------------------------------
+    boot_log_note("controller stack");
+
+    OrbisUserServiceInitializeParams service_params;
+    memset(&service_params, 0, sizeof(service_params));
+    service_params.priority = ORBIS_KERNEL_PRIO_FIFO_LOWEST;
+
+    int32_t rc = sceUserServiceInitialize(&service_params);
+    boot_log_step("sceUserServiceInitialize", rc);
+
+    int initial_user = -1;
+    if (rc >= 0)
+    {
+        rc = sceUserServiceGetInitialUser(&initial_user);
+        boot_log_step("sceUserServiceGetInitialUser", rc);
+    }
+    else
+    {
+        boot_log_note("skipping sceUserServiceGetInitialUser (library not initialised)");
+    }
+    user_id_ = (rc >= 0 && initial_user >= 0) ? initial_user : -1;
+    boot_log_note("initial user id = %d", user_id_);
+
+    rc = scePadInit();
+    boot_log_step("scePadInit", rc);
+
+    if (rc >= 0)
+    {
+        const int open_user = user_id_ >= 0 ? user_id_ : 1;
+        pad_handle_ = scePadOpen(open_user, ORBIS_PAD_PORT_TYPE_STANDARD, 0, 0);
+        boot_log_step("scePadOpen", pad_handle_);
+        if (pad_handle_ < 0)
+            pad_handle_ = -1;
+    }
+
+    // -----------------------------------------------------------------------
+    // 2b. System service: must be resident before the splash can be dismissed
+    //     or the event queue drained (see src/system_service.cpp).
+    // -----------------------------------------------------------------------
+    boot_log_note("system service");
+    boot_log_note("system service module -> %d", system_service_ready() ? 1 : 0);
+
+    // -----------------------------------------------------------------------
+    // 3. Network stack (libSceNet -> pool -> libSceSsl -> libSceHttp), with the
+    //    sysmodules loaded first. Non-fatal: downloads are disabled and the
+    //    dashboard explains why.
+    // -----------------------------------------------------------------------
+    boot_log_note("network stack");
+    net_ready_ = HttpClient::init();
+    boot_log_note("HttpClient::init -> %d", net_ready_ ? 1 : 0);
+
+    // -----------------------------------------------------------------------
+    // 4. Download engine and paste server.
+    // -----------------------------------------------------------------------
+    boot_log_note("download engine");
+    engine_.set_auto_extract(true);
+    const bool engine_ok = engine_.start(kDataDir);
+    boot_log_note("IdmEngine::start -> %d", engine_ok ? 1 : 0);
+
+    boot_log_note("paste server");
+    web_running_ = engine_ok && web_.start(kWebPort, engine_);
+    if (!web_running_)
+        web_error_ = web_.last_error();
+    boot_log_note("WebPasteServer::start -> %d (%s)", web_running_ ? 1 : 0,
+                  web_running_ ? "listening" : (web_error_.empty() ? "skipped" : web_error_.c_str()));
+
+    // -----------------------------------------------------------------------
+    // 5. Optional system keyboard: loaded lazily on first use so it can never
+    //    affect startup stability.
+    // -----------------------------------------------------------------------
+    boot_log_note("system keyboard deferred until first use");
+
+    started_at_ = now_ms();
+    status_message_ = "Ready. Paste links from your phone or press OPTIONS to type a URL.";
+    status_until_ = started_at_ + 6000;
+
+    activity_cache_ = boot_log_tail(4);
+    activity_refresh_at_ = started_at_;
+
+    const std::string failures = boot_log_failures();
+    boot_log_note("initialise() complete (non-fatal failures: %s)",
+                  failures.empty() ? "none" : failures.c_str());
+
+    refresh_pad();
+    return true;
+}
+
+void Application::refresh_pad()
+{
+    if (pad_handle_ < 0)
+    {
+        const uint64_t now = now_ms();
+        if (now - pad_last_probe_ < 2000)
+        {
+            pad_buttons_ = 0;
+            return;
+        }
+        pad_last_probe_ = now;
+
+        pad_handle_ = scePadOpen(user_id_ < 0 ? 1 : user_id_, ORBIS_PAD_PORT_TYPE_STANDARD, 0, nullptr);
+        if (pad_handle_ < 0)
+        {
+            pad_buttons_ = 0;
+            return;
+        }
+        ORIBUS_LOG_INFO("controller reconnected (handle %d)", pad_handle_);
+    }
+
+    OrbisPadData data;
+    memset(&data, 0, sizeof(data));
+    if (scePadReadState(pad_handle_, &data) < 0)
+    {
+        pad_buttons_ = 0;
+        return;
+    }
+
+    pad_buttons_ = data.buttons;
+}
+
+// ---------------------------------------------------------------------------
+// Url entry
+// ---------------------------------------------------------------------------
+bool Application::start_ime()
+{
+    // Resolve the library lazily; if it is not usable the caller silently falls
+    // back to the built-in keyboard instead of touching an unloaded module.
+    if (!ime_ready_)
+        ime_ready_ = load_ime_api();
+
+    if (!ime_ready_ || !g_ime.ready())
+    {
+        boot_log_note("system keyboard requested but unavailable");
+        return false;
+    }
+
+    memset(g_ime_buffer, 0, sizeof(g_ime_buffer));
+    if (!typed_url_.empty())
+    {
+        size_t index = 0;
+        for (char ch : typed_url_)
+        {
+            if (index + 1 >= sizeof(g_ime_buffer) / sizeof(g_ime_buffer[0]))
+                break;
+            g_ime_buffer[index++] = static_cast<wchar_t>(static_cast<unsigned char>(ch));
+        }
+    }
+
+    OrbisImeDialogSetting setting;
+    memset(&setting, 0, sizeof(setting));
+    setting.userId = static_cast<uint32_t>(user_id_ < 0 ? 0 : user_id_);
+    setting.type = ORBIS_TYPE_TYPE_URL;
+    setting.supportedLanguages = 0;
+    setting.enterLabel = ORBIS_BUTTON_LABEL_GO;
+    setting.inputMethod = ORBIS__DEFAULT;
+    setting.option = 0;
+    setting.maxTextLength = 1023;
+    setting.inputTextBuffer = g_ime_buffer;
+    setting.posx = 0.0f;
+    setting.posy = 0.0f;
+    setting.horizontalAlignment = ORBIS_H_CENTER;
+    setting.verticalAlignment = ORBIS_V_CENTER;
+    setting.placeholder = L"https://example.com/file.pkg";
+    setting.title = L"OribusDM - download URL";
+
+    const int32_t rc = g_ime.init(&setting, nullptr);
+    boot_log_step("sceImeDialogInit", rc);
+    if (rc < 0)
+    {
+        boot_log_note("system keyboard rejected the request, using the built-in keyboard");
+        return false;
+    }
+
+    ime_active_ = true;
+    ime_started_at_ = now_ms();
+    ORIBUS_LOG_INFO("system keyboard opened");
+    return true;
+}
+
+void Application::poll_ime()
+{
+    if (!ime_active_)
+        return;
+
+    const OrbisDialogStatus status = g_ime.status();
+    if (status == ORBIS_DIALOG_STATUS_STOPPED)
+    {
+        OrbisDialogResult result;
+        memset(&result, 0, sizeof(result));
+
+        if (g_ime.get_result(&result) >= 0 && result.endstatus == ORBIS_DIALOG_OK)
+        {
+            std::string typed;
+            for (size_t i = 0; i < sizeof(g_ime_buffer) / sizeof(g_ime_buffer[0]); ++i)
+            {
+                const wchar_t ch = g_ime_buffer[i];
+                if (ch == 0)
+                    break;
+                if (ch < 127)
+                    typed.push_back(static_cast<char>(ch));
+            }
+
+            typed = trim(typed);
+            if (!typed.empty())
+            {
+                typed_url_ = typed;
+                submit_url();
+            }
+        }
+
+        g_ime.term();
+        ime_active_ = false;
+        ORIBUS_LOG_INFO("system keyboard closed");
+        return;
+    }
+
+    // Safety valve: never leave the dashboard locked behind a stuck dialog.
+    if (status == ORBIS_DIALOG_STATUS_NONE && now_ms() - ime_started_at_ > 2000)
+    {
+        ime_active_ = false;
+    }
+}
+
+void Application::open_url_entry()
+{
+    typed_url_.clear();
+    key_row_ = 0;
+    key_column_ = 0;
+
+    if (start_ime())
+    {
+        mode_ = InputMode::Dashboard;
+        return;
+    }
+
+    mode_ = InputMode::Keyboard;
+    status_message_ = "Type the download URL, then press SQUARE to confirm.";
+    status_until_ = now_ms() + 8000;
+}
+
+void Application::submit_url()
+{
+    std::string url = trim(typed_url_);
+    if (url.empty())
+        return;
+
+    if (!is_http_url(url))
+        url = "https://" + url;
+
+    const uint64_t id = engine_.enqueue(url);
+    if (id != 0)
+    {
+        status_message_ = "Queued: " + filename_from_url(url);
+        notify("OribusDM: queued " + filename_from_url(url));
+    }
+    else
+    {
+        status_message_ = "That URL could not be queued.";
+    }
+
+    status_until_ = now_ms() + 6000;
+    typed_url_.clear();
+    mode_ = InputMode::Dashboard;
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+namespace {
+JobInfo *selected_job(std::vector<JobInfo> &jobs, int index)
+{
+    if (index < 0 || index >= static_cast<int>(jobs.size()))
+        return nullptr;
+    return &jobs[static_cast<size_t>(index)];
+}
+} // namespace
+
+void Application::toggle_pause_selected()
+{
+    JobInfo *job = selected_job(jobs_, selected_);
+    if (!job)
+        return;
+
+    if (job_state_is_active(job->state))
+    {
+        engine_.pause(job->id);
+        status_message_ = "Paused " + job->filename;
+    }
+    else if (job->state == JobState::Paused || job->state == JobState::Failed)
+    {
+        engine_.resume(job->id);
+        status_message_ = "Resuming " + job->filename;
+    }
+    else if (job->state == JobState::Completed)
+    {
+        status_message_ = job->filename + " is already complete.";
+    }
+
+    status_until_ = now_ms() + 5000;
+}
+
+void Application::cancel_selected()
+{
+    JobInfo *job = selected_job(jobs_, selected_);
+    if (!job)
+        return;
+
+    engine_.cancel(job->id);
+    status_message_ = "Cancelled " + job->filename;
+    status_until_ = now_ms() + 5000;
+}
+
+void Application::extract_selected()
+{
+    JobInfo *job = selected_job(jobs_, selected_);
+    if (!job)
+        return;
+
+    if (job->state != JobState::Completed)
+    {
+        status_message_ = "Only completed downloads can be extracted.";
+        status_until_ = now_ms() + 5000;
+        return;
+    }
+
+    const ArchiveKind kind = detect_archive(job->path);
+    if (kind != ArchiveKind::Zip)
+    {
+        status_message_ = std::string("Cannot extract ") + archive_kind_name(kind) +
+                          " archives (ZIP only).";
+        status_until_ = now_ms() + 6000;
+        return;
+    }
+
+    if (engine_.extract(job->id))
+    {
+        status_message_ = "Extracting " + job->filename;
+        notify("OribusDM: extracting " + job->filename);
+    }
+    status_until_ = now_ms() + 5000;
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+void Application::handle_input(uint32_t buttons)
+{
+    if (ime_active_)
+        return;
+
+    const uint32_t pressed = buttons & ~pad_previous_;
+
+    if (mode_ == InputMode::Keyboard)
+        handle_keyboard_input(pressed);
+    else
+        handle_dashboard_input(pressed);
+
+    pad_previous_ = buttons;
+}
+
+void Application::handle_dashboard_input(uint32_t pressed)
+{
+    jobs_ = engine_.jobs();
+    jobs_refresh_at_ = now_ms();
+
+    if (pressed & ORBIS_PAD_BUTTON_DOWN)
+    {
+        if (!jobs_.empty())
+            selected_ = (selected_ + 1) % static_cast<int>(jobs_.size());
+    }
+    if (pressed & ORBIS_PAD_BUTTON_UP)
+    {
+        if (!jobs_.empty())
+            selected_ = (selected_ - 1 + static_cast<int>(jobs_.size())) % static_cast<int>(jobs_.size());
+    }
+
+    if (pressed & ORBIS_PAD_BUTTON_CROSS)
+        toggle_pause_selected();
+
+    if (pressed & ORBIS_PAD_BUTTON_CIRCLE)
+    {
+        use_usb_ = !use_usb_;
+        const std::string target = use_usb_ ? kUsbDir : kDataDir;
+        engine_.set_target(target);
+        status_message_ = "New downloads go to " + target;
+        status_until_ = now_ms() + 5000;
+    }
+
+    if (pressed & ORBIS_PAD_BUTTON_SQUARE)
+        cancel_selected();
+
+    if (pressed & ORBIS_PAD_BUTTON_TRIANGLE)
+        extract_selected();
+
+    if (pressed & ORBIS_PAD_BUTTON_L1)
+    {
+        engine_.pause_all();
+        status_message_ = "All downloads paused.";
+        status_until_ = now_ms() + 5000;
+    }
+
+    if (pressed & ORBIS_PAD_BUTTON_R1)
+    {
+        engine_.resume_all();
+        status_message_ = "Resuming downloads.";
+        status_until_ = now_ms() + 5000;
+    }
+
+    if (pressed & ORBIS_PAD_BUTTON_L2)
+    {
+        engine_.set_auto_extract(!engine_.auto_extract());
+        status_message_ = std::string("Auto-extract ") + (engine_.auto_extract() ? "enabled" : "disabled");
+        status_until_ = now_ms() + 5000;
+    }
+
+    if (pressed & ORBIS_PAD_BUTTON_R2)
+    {
+        engine_.clear_finished();
+        selected_ = 0;
+        status_message_ = "Cleared finished downloads.";
+        status_until_ = now_ms() + 5000;
+    }
+
+    if (pressed & ORBIS_PAD_BUTTON_OPTIONS)
+        open_url_entry();
+
+    if (pressed & ORBIS_PAD_BUTTON_TOUCH_PAD)
+    {
+        typed_url_.clear();
+        key_row_ = 0;
+        key_column_ = 0;
+        mode_ = InputMode::Keyboard;
+        status_message_ = "Type the download URL, then press SQUARE to confirm.";
+        status_until_ = now_ms() + 8000;
+    }
+
+    if (selected_ >= static_cast<int>(jobs_.size()))
+        selected_ = jobs_.empty() ? 0 : static_cast<int>(jobs_.size()) - 1;
+}
+
+void Application::handle_keyboard_input(uint32_t pressed)
+{
+    const std::vector<KeyRow> &rows = keyboard_layout();
+
+    if (pressed & ORBIS_PAD_BUTTON_CIRCLE)
+    {
+        mode_ = InputMode::Dashboard;
+        return;
+    }
+
+    if (pressed & ORBIS_PAD_BUTTON_OPTIONS)
+    {
+        mode_ = InputMode::Dashboard;
+        return;
+    }
+
+    if (key_row_ < 0)
+        key_row_ = 0;
+    if (key_row_ >= static_cast<int>(rows.size()))
+        key_row_ = static_cast<int>(rows.size()) - 1;
+    if (key_column_ >= static_cast<int>(rows[key_row_].keys.size()))
+        key_column_ = static_cast<int>(rows[key_row_].keys.size()) - 1;
+    if (key_column_ < 0)
+        key_column_ = 0;
+
+    if (pressed & ORBIS_PAD_BUTTON_RIGHT)
+        key_column_ = (key_column_ + 1) % static_cast<int>(rows[key_row_].keys.size());
+    if (pressed & ORBIS_PAD_BUTTON_LEFT)
+        key_column_ = (key_column_ - 1 + static_cast<int>(rows[key_row_].keys.size())) %
+                      static_cast<int>(rows[key_row_].keys.size());
+
+    if (pressed & ORBIS_PAD_BUTTON_DOWN)
+    {
+        const int previous_columns = static_cast<int>(rows[key_row_].keys.size());
+        key_row_ = (key_row_ + 1) % static_cast<int>(rows.size());
+        const int columns = static_cast<int>(rows[key_row_].keys.size());
+        if (previous_columns > 0)
+            key_column_ = key_column_ * columns / previous_columns;
+        if (key_column_ >= columns)
+            key_column_ = columns - 1;
+    }
+
+    if (pressed & ORBIS_PAD_BUTTON_UP)
+    {
+        const int previous_columns = static_cast<int>(rows[key_row_].keys.size());
+        key_row_ = (key_row_ - 1 + static_cast<int>(rows.size())) % static_cast<int>(rows.size());
+        const int columns = static_cast<int>(rows[key_row_].keys.size());
+        if (previous_columns > 0)
+            key_column_ = key_column_ * columns / previous_columns;
+        if (key_column_ >= columns)
+            key_column_ = columns - 1;
+    }
+
+    if (pressed & ORBIS_PAD_BUTTON_R1)
+    {
+        submit_url();
+        return;
+    }
+
+    if (!(pressed & ORBIS_PAD_BUTTON_CROSS))
+        return;
+
+    const std::string &key = rows[key_row_].keys[static_cast<size_t>(key_column_)];
+
+    if (key == "SPACE")
+    {
+        typed_url_.push_back(' ');
+    }
+    else if (key == "BACK")
+    {
+        if (!typed_url_.empty())
+            typed_url_.pop_back();
+    }
+    else if (key == "CLEAR")
+    {
+        typed_url_.clear();
+    }
+    else if (key == "HTTPS://")
+    {
+        if (typed_url_.compare(0, 8, "https://") != 0)
+            typed_url_ = "https://" + typed_url_;
+    }
+    else if (key == "DONE")
+    {
+        submit_url();
+    }
+    else
+    {
+        typed_url_ += key;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+void Application::render_stat_line(int x, int y, const std::string &label, const std::string &value)
+{
+    ui_.text(x, y, 1, theme::TextDim, label);
+    ui_.text_right(x + (kRightW - 48), y, 1, theme::Text, value);
+}
+
+void Application::render_header()
+{
+    ui_.rect(0, 0, 1920, kHeaderHeight, theme::Panel);
+    ui_.rect(0, kHeaderHeight - 2, 1920, 2, theme::Line);
+
+    // Logo tile.
+    ui_.rect(kMargin, 26, 68, 68, theme::Accent);
+    ui_.rect(kMargin + 6, 32, 56, 56, theme::Panel);
+    ui_.text_centered(kMargin + 34, 46, 2, theme::Accent, "OD");
+
+    ui_.text(kMargin + 88, 26, 3, theme::Text, "OribusDM");
+
+    // Non-fatal subsystem failures are surfaced here instead of aborting: the
+    // dashboard keeps running, downloads are disabled where necessary, and the
+    // boot log path is always shown.
+    std::string warning;
+    uint32_t warning_color = theme::Warning;
+
+    if (!net_ready_)
+    {
+        warning = "NETWORK STACK UNAVAILABLE - downloads disabled - see /data/OribusDM_boot.log";
+        warning_color = theme::Danger;
+    }
+    else if (!web_running_)
+    {
+        warning = "paste server offline (" + (web_error_.empty() ? std::string("port 8080 busy")
+                                                                 : web_error_) +
+                  ") - press OPTIONS to type a URL";
+    }
+    else if (boot_log_had_failure())
+    {
+        warning = "degraded: " + boot_log_failures() + " - see /data/OribusDM_boot.log";
+    }
+
+    if (warning.empty())
+    {
+        ui_.text(kMargin + 90, 82, 1, theme::TextDim,
+                 std::string("PS4 download manager  v") + kAppVersion + "  -  title " + kTitleId);
+    }
+    else
+    {
+        ui_.rect(kMargin + 88, 80, 1920 - kMargin - 88 - kMargin, 30,
+                 warning_color == theme::Danger ? theme::Danger : theme::PanelAlt);
+        ui_.text_clipped(kMargin + 96, 86, 1, 1920 - 2 * kMargin - 100, theme::White, warning);
+    }
+
+    // Right side: companion web address.
+    const std::string url = net_ready_ ? web_.display_url() : std::string();
+    if (!url.empty())
+    {
+        ui_.text_right(1920 - kMargin, 30, 1, theme::TextDim, "PASTE LINKS FROM YOUR PHONE");
+        ui_.text_right(1920 - kMargin, 52, 2, theme::Accent, url);
+        ui_.text_right(1920 - kMargin, 88, 1, theme::TextFaint,
+                       "open it on any phone or PC on this network");
+    }
+    else if (web_running_)
+    {
+        ui_.text_right(1920 - kMargin, 44, 2, theme::Warning, "web server: waiting for LAN");
+    }
+    else
+    {
+        ui_.text_right(1920 - kMargin, 30, 1, theme::TextDim, "PASTE SERVER OFFLINE");
+        ui_.text_right(1920 - kMargin, 52, 2, theme::Danger, "port 8080 busy");
+        ui_.text_right(1920 - kMargin, 88, 1, theme::TextFaint,
+                       web_error_.empty() ? "downloads continue normally" : web_error_);
+    }
+}
+
+void Application::render_job_row(int index, const JobInfo &job, int x, int y, int width, int height)
+{
+    const bool is_selected = (index == selected_);
+    const bool is_active = job_state_is_active(job.state);
+
+    ui_.rect(x, y, width, height, is_selected ? theme::PanelAlt : theme::PanelDeep);
+    if (is_selected)
+    {
+        ui_.rect(x, y, 6, height, theme::Accent);
+        ui_.border(x, y, width, height, theme::AccentDeep, 1);
+    }
+    else
+    {
+        ui_.rect(x, y + height - 1, width, 1, theme::Line);
+    }
+
+    uint32_t state_color = theme::TextDim;
+    switch (job.state)
+    {
+    case JobState::Completed:   state_color = theme::Success; break;
+    case JobState::Failed:      state_color = theme::Danger;  break;
+    case JobState::Cancelled:   state_color = theme::Danger;  break;
+    case JobState::Paused:      state_color = theme::Warning; break;
+    case JobState::Downloading: state_color = theme::Accent;  break;
+    case JobState::Probing:     state_color = theme::Accent;  break;
+    case JobState::Extracting:  state_color = theme::Accent;  break;
+    case JobState::Queued:      state_color = theme::TextDim; break;
+    }
+
+    const int text_x = x + 24;
+    ui_.text_clipped(text_x, y + 12, 2, width - 260, theme::Text, job.filename);
+    ui_.text_right(x + width - 24, y + 14, 2, state_color, job_state_name(job.state));
+
+    const double fraction = job.fraction();
+    const uint32_t bar_color = (job.state == JobState::Completed) ? theme::Success
+                              : (job.state == JobState::Failed || job.state == JobState::Cancelled)
+                                    ? theme::Danger
+                                    : (job.state == JobState::Paused) ? theme::Warning
+                                                                      : theme::Accent;
+
+    ui_.progress(text_x, y + 48, width - 48, 8, fraction, bar_color, theme::PanelAlt);
+
+    std::string details;
+    if (job.total > 0)
+        details = format_bytes(job.done) + " / " + format_bytes(job.total);
+    else
+        details = format_bytes(job.done);
+
+    if (is_active)
+    {
+        details += "   ";
+        details += format_speed(job.speed_bps);
+
+        if (job.total > 0 && job.speed_bps > 1.0)
+        {
+            const double remaining = static_cast<double>(job.total - job.done) / job.speed_bps;
+            details += "   ETA " + format_eta(remaining);
+        }
+        details += "   " + std::to_string(job.connections) + " conn";
+    }
+    else if (job.state == JobState::Completed)
+    {
+        details += "   ";
+        details += job.extracted ? "extracted" : "complete";
+    }
+    else if (!job.error.empty())
+    {
+        details += "   ";
+        details += job.error;
+    }
+
+    ui_.text_clipped(text_x, y + 66, 1, width - 48,
+                     job.state == JobState::Failed ? theme::Danger : theme::TextDim, details);
+}
+
+void Application::render_jobs()
+{
+    ui_.rect(kLeftX, kPanelY, kLeftW, kPanelH, theme::Panel);
+    ui_.border(kLeftX, kPanelY, kLeftW, kPanelH, theme::Line, 1);
+
+    const std::string heading = "DOWNLOADS  (" + std::to_string(jobs_.size()) + ")";
+    ui_.text(kLeftX + 24, kPanelY + 18, 2, theme::Text, heading);
+
+    const int active = engine_.active_count();
+    const int queued = engine_.queued_count();
+    std::string summary = std::to_string(active) + " active   " +
+                          std::to_string(queued) + " queued";
+    if (static_cast<int>(jobs_.size()) > kMaxVisibleRows)
+        summary += "   " + std::to_string(selected_ + 1) + "/" + std::to_string(jobs_.size());
+    ui_.text_right(kLeftX + kLeftW - 24, kPanelY + 22, 1, theme::TextDim, summary);
+
+    ui_.rect(kLeftX + 24, kPanelY + 56, kLeftW - 48, 1, theme::Line);
+
+    if (jobs_.empty())
+    {
+        ui_.text_centered(kLeftX + kLeftW / 2, kPanelY + 220, 2, theme::TextDim,
+                          "Nothing queued yet");
+        ui_.text_centered(kLeftX + kLeftW / 2, kPanelY + 262, 1, theme::TextFaint,
+                          "Open the address in the top right corner on your phone,");
+        ui_.text_centered(kLeftX + kLeftW / 2, kPanelY + 286, 1, theme::TextFaint,
+                          "or press OPTIONS to type a URL with the controller.");
+        return;
+    }
+
+    // Keep the selection visible.
+    if (selected_ < scroll_)
+        scroll_ = selected_;
+    if (selected_ >= scroll_ + kMaxVisibleRows)
+        scroll_ = selected_ - kMaxVisibleRows + 1;
+
+    const int first_row_y = kPanelY + 72;
+    int visible = 0;
+    for (int index = scroll_; index < static_cast<int>(jobs_.size()) && visible < kMaxVisibleRows;
+         ++index, ++visible)
+    {
+        render_job_row(visible + scroll_, jobs_[static_cast<size_t>(index)], kLeftX + 16,
+                       first_row_y + visible * kRowH, kLeftW - 32, kRowH - 8);
+    }
+
+}
+
+void Application::render_side_panel()
+{
+    ui_.rect(kRightX, kPanelY, kRightW, kPanelH, theme::Panel);
+    ui_.border(kRightX, kPanelY, kRightW, kPanelH, theme::Line, 1);
+
+    int y = kPanelY + 18;
+    const int x = kRightX + 24;
+    const int stat_width = kRightW - 48;
+
+    ui_.text(x, y, 2, theme::Text, "DOWNLOAD STATUS");
+    y += 44;
+
+    render_stat_line(x, y, "TOTAL SPEED", format_speed(engine_.total_speed_bps()));
+    y += 24;
+    render_stat_line(x, y, "ACTIVE JOBS", std::to_string(engine_.active_count()));
+    y += 24;
+    render_stat_line(x, y, "QUEUED", std::to_string(engine_.queued_count()));
+    y += 24;
+    render_stat_line(x, y, "FINISHED", std::to_string(engine_.finished_count()));
+    y += 40;
+
+    ui_.rect(x, y, stat_width, 1, theme::Line);
+    y += 18;
+
+    ui_.text(x, y, 2, theme::Text, "STORAGE");
+    y += 34;
+    ui_.text(x, y, 1, theme::TextDim, "/data/pkg");
+    ui_.text_right(x + stat_width, y, 1, theme::Text, human_free_space(kDataDir));
+    y += 20;
+    ui_.text(x, y, 1, theme::TextDim, "/mnt/usb0");
+    ui_.text_right(x + stat_width, y, 1, theme::Text,
+                   dir_exists(kUsbDir) ? human_free_space(kUsbDir) : std::string("not connected"));
+    y += 34;
+
+    ui_.text(x, y, 1, theme::TextDim, "SAVE TO");
+    ui_.text_right(x + stat_width, y, 1, theme::Accent, engine_.target());
+    y += 20;
+    ui_.text(x, y, 1, theme::TextDim, "AUTO EXTRACT ZIP");
+    ui_.text_right(x + stat_width, y, 1, engine_.auto_extract() ? theme::Success : theme::TextDim,
+                   engine_.auto_extract() ? "ON" : "OFF");
+    y += 44;
+
+    ui_.rect(x, y, stat_width, 1, theme::Line);
+    y += 18;
+
+    // Selected job detail card.
+    ui_.text(x, y, 2, theme::Text, "SELECTED");
+    y += 34;
+
+    JobInfo *job = selected_job(jobs_, selected_);
+    if (!job)
+    {
+        ui_.text(x, y, 1, theme::TextFaint, "Nothing selected.");
+        y += 20;
+    }
+    else
+    {
+        ui_.text_clipped(x, y, 1, stat_width, theme::Text, job->filename);
+        y += 20;
+        ui_.text_clipped(x, y, 1, stat_width, theme::TextFaint,
+                         job->path.empty() ? job->url : job->path);
+        y += 20;
+        std::string connection_info = job->ranged ? std::to_string(job->connections) + " parallel connections"
+                                                  : "single stream";
+        if (job->http_status > 0)
+            connection_info += "   HTTP " + std::to_string(job->http_status);
+        ui_.text_clipped(x, y, 1, stat_width, theme::TextDim, connection_info);
+        y += 20;
+        if (!job->error.empty())
+        {
+            ui_.text_clipped(x, y, 1, stat_width, theme::Danger, job->error);
+            y += 20;
+        }
+    }
+
+    // Activity log, pinned to the bottom of the panel.
+    y = kPanelY + kPanelH - 196;
+    ui_.rect(x, y, stat_width, 1, theme::Line);
+    y += 14;
+    ui_.text(x, y, 1, theme::TextDim, "ACTIVITY");
+    y += 22;
+
+    if (now_ms() - activity_refresh_at_ > 1000)
+    {
+        std::string tail = boot_log_tail(4);
+        if (tail.empty())
+            tail = log_tail(4);
+        activity_cache_ = tail;
+        activity_refresh_at_ = now_ms();
+    }
+
+    const std::vector<std::string> lines = split(activity_cache_, '\n');
+    int logged = 0;
+    for (const std::string &line : lines)
+    {
+        if (line.empty() || logged >= 4)
+            continue;
+        ui_.text_clipped(x, y + logged * 18, 1, stat_width, theme::TextFaint, line);
+        ++logged;
+    }
+
+    if (!status_message_.empty() && now_ms() < status_until_)
+        ui_.text_clipped(x, kPanelY + kPanelH - 40, 1, stat_width, theme::Accent, status_message_);
+
+    (void)started_at_;
+}
+
+void Application::reveal_dashboard()
+{
+    if (splash_hidden_)
+        return;
+
+    if (splash_attempts_ > 0 && now_ms() < splash_retry_at_)
+        return;
+
+    // The compositor keeps sce_sys/pic1.png on screen until this call, so it is
+    // issued immediately after the first frame has actually been flipped onto
+    // the display (never before, or the user would see a black frame).
+    const int32_t rc = hide_boot_splash();
+    ++splash_attempts_;
+
+    if (rc >= 0)
+    {
+        splash_hidden_ = true;
+        boot_log_note("dashboard revealed after %d attempt(s)", splash_attempts_);
+        return;
+    }
+
+    if (splash_attempts_ >= 5)
+    {
+        splash_hidden_ = true;
+        boot_log_note("splash screen could not be hidden (0x%08X); giving up",
+                      static_cast<unsigned>(rc));
+        return;
+    }
+
+    splash_retry_at_ = now_ms() + 1000;
+}
+
+void Application::poll_system_service()
+{
+    const uint64_t now = now_ms();
+
+    // Drain at most one queued lifecycle event every 250 ms.
+    if (now - last_system_poll_ >= 250)
+    {
+        last_system_poll_ = now;
+
+        SystemServiceEvent event;
+        if (poll_system_event(event))
+        {
+            ++system_events_seen_;
+            if (system_events_seen_ <= 10)
+                boot_log_note("system event type=0x%08X reason=0x%08X",
+                              static_cast<unsigned>(event.type),
+                              static_cast<unsigned>(event.reason));
+        }
+    }
+
+    // A cheap, typed round-trip proves the system service is still answering;
+    // it also confirms the console's confirm-button assignment is readable.
+    if (now - last_service_ping_ >= 3000)
+    {
+        last_service_ping_ = now;
+
+        const int32_t enter_button = system_service_ping();
+        if (!service_ping_logged_)
+        {
+            service_ping_logged_ = true;
+            boot_log_note("system service ping: enter button assignment = %d", enter_button);
+        }
+    }
+}
+
+void Application::render_boot_error()
+{
+    ui_.begin(theme::Background);
+    ui_.rect(0, 0, 1920, 1080, theme::Background);
+
+    ui_.rect(kMargin, 120, 1920 - 2 * kMargin, 700, theme::Panel);
+    ui_.border(kMargin, 120, 1920 - 2 * kMargin, 700, theme::Danger, 3);
+
+    ui_.text(kMargin + 40, 170, 3, theme::Danger, "ORIBUS DM COULD NOT START");
+    ui_.text(kMargin + 42, 240, 2, theme::Text,
+             "A required subsystem failed during initialisation.");
+
+    int y = 310;
+    ui_.text(kMargin + 42, y, 1, theme::TextDim, "FAILED CALLS");
+    y += 30;
+
+    const std::string failures = boot_log_failures();
+    if (failures.empty())
+    {
+        ui_.text(kMargin + 42, y, 1, theme::Text, "none recorded");
+        y += 22;
+    }
+    else
+    {
+        for (const std::string &line : split(failures, ';'))
+        {
+            ui_.text_clipped(kMargin + 42, y, 1, 1800, theme::Danger, trim(line));
+            y += 22;
+        }
+    }
+
+    y += 24;
+    ui_.text(kMargin + 42, y, 1, theme::TextDim, "BOOT TRACE");
+    y += 26;
+
+    for (const std::string &line : split(boot_log_tail(16), '\n'))
+    {
+        if (line.empty())
+            continue;
+        ui_.text_clipped(kMargin + 42, y, 1, 1800, theme::TextFaint, line);
+        y += 18;
+        if (y > 780)
+            break;
+    }
+
+    ui_.text(kMargin + 42, 860, 1, theme::Accent,
+             "Boot log written to /data/OribusDM_boot.log - copy it with FTP for support.");
+    ui_.text(kMargin + 42, 890, 1, theme::TextDim,
+             "The application is still running so the log can be read; press the PS button to close it.");
+
+    ui_.present();
+}
+
+void Application::run_failure_screen()
+{
+    // Even on a failed boot the splash must go, otherwise the error screen we
+    // render would never be visible.
+    reveal_dashboard();
+
+    if (!ui_.ready())
+    {
+        boot_log_note("no video output, idling so the boot log can be collected");
+        for (;;)
+            sceKernelUsleep(1000 * 1000);
+    }
+
+    for (;;)
+    {
+        refresh_pad();
+        if (pad_handle_ >= 0)
+        {
+            OrbisPadData data;
+            memset(&data, 0, sizeof(data));
+            if (scePadReadState(pad_handle_, &data) >= 0)
+            {
+                const uint32_t pressed = data.buttons & ~pad_previous_;
+                pad_previous_ = data.buttons;
+                // CIRCLE exits to the PS4 dashboard.
+                if (pressed & ORBIS_PAD_BUTTON_CIRCLE)
+                    exit(0);
+            }
+        }
+
+        render_boot_error();
+        sceKernelUsleep(33 * 1000);
+    }
+}
+
+void Application::render_footer()
+{
+    const int y = 1080 - kFooterHeight;
+    ui_.rect(0, y, 1920, kFooterHeight, theme::Panel);
+    ui_.rect(0, y, 1920, 2, theme::Line);
+
+    ui_.text(kMargin, y + 22, 1, theme::TextDim,
+             "[D-PAD] select    [CROSS] pause / resume    [CIRCLE] cancel    [SQUARE] extract ZIP");
+    ui_.text(kMargin, y + 46, 1, theme::TextDim,
+             "[TRIANGLE] switch save location    [L1] pause all    [R1] resume all    [R2] clear finished");
+    ui_.text(kMargin, y + 70, 1, theme::Accent,
+             "[OPTIONS] type a URL with the system keyboard    [TOUCHPAD] built-in on-screen keyboard");
+
+    const std::string clock = std::to_string(static_cast<unsigned long long>(
+        (now_ms() - started_at_) / 1000)) + "s";
+    (void)clock;
+}
+
+void Application::render_keyboard()
+{
+    // Dim panel over the dashboard.
+    ui_.rect(0, 0, 1920, 1080, theme::Background);
+
+    const int panel_x = 220;
+    const int panel_y = 150;
+    const int panel_w = 1480;
+    const int panel_h = 780;
+
+    ui_.rect(panel_x, panel_y, panel_w, panel_h, theme::Panel);
+    ui_.border(panel_x, panel_y, panel_w, panel_h, theme::Line, 2);
+
+    ui_.text(panel_x + 32, panel_y + 26, 3, theme::Text, "DOWNLOAD URL");
+    ui_.text(panel_x + 34, panel_y + 84, 1, theme::TextDim,
+             "Type the direct link, then press SQUARE to queue it on this console.");
+
+    // Input field.
+    const int field_x = panel_x + 32;
+    const int field_y = panel_y + 118;
+    const int field_w = panel_w - 64;
+    const int field_h = 74;
+
+    ui_.rect(field_x, field_y, field_w, field_h, theme::PanelDeep);
+    ui_.border(field_x, field_y, field_w, field_h, theme::AccentDeep, 2);
+
+    const std::string shown = typed_url_.empty() ? "https://" : typed_url_;
+    ui_.text_clipped(field_x + 20, field_y + 22, 2, field_w - 40,
+                     typed_url_.empty() ? theme::TextFaint : theme::Text, shown);
+
+    // Keyboard grid.
+    const std::vector<KeyRow> &rows = keyboard_layout();
+    const int grid_x = panel_x + 32;
+    int grid_y = panel_y + 220;
+    const int key_gap = 10;
+
+    for (int row = 0; row < static_cast<int>(rows.size()); ++row)
+    {
+        const int key_count = static_cast<int>(rows[static_cast<size_t>(row)].keys.size());
+        const int total_width = field_w;
+        const int key_width = (total_width - key_gap * (key_count - 1)) / (key_count > 0 ? key_count : 1);
+        const int key_height = 92;
+
+        for (int column = 0; column < key_count; ++column)
+        {
+            const bool is_selected = (row == key_row_ && column == key_column_);
+            const int key_x = grid_x + column * (key_width + key_gap);
+            const std::string &label = rows[static_cast<size_t>(row)].keys[static_cast<size_t>(column)];
+
+            ui_.rect(key_x, grid_y, key_width, key_height,
+                     is_selected ? theme::Accent : theme::PanelAlt);
+            if (is_selected)
+                ui_.border(key_x, grid_y, key_width, key_height, theme::White, 2);
+
+            const int label_scale = label.size() > 4 ? 1 : 2;
+            ui_.text_centered(key_x + key_width / 2, grid_y + (key_height - ui_.line_height(label_scale)) / 2,
+                              label_scale, is_selected ? theme::White : theme::Text, label);
+        }
+
+        grid_y += key_height + key_gap;
+    }
+
+    ui_.text(panel_x + 32, panel_y + panel_h - 52, 1, theme::TextDim,
+             "[D-PAD] move    [CROSS] type    [CIRCLE] backspace    [R1] queue download    [OPTIONS] close");
+}
+
+void Application::render()
+{
+    ui_.begin(theme::Background);
+
+    if (mode_ == InputMode::Keyboard)
+    {
+        render_keyboard();
+        ui_.present();
+        return;
+    }
+
+    render_header();
+    render_jobs();
+    render_side_panel();
+    render_footer();
+    ui_.present();
+}
+
+// ---------------------------------------------------------------------------
+// Main loop
+// ---------------------------------------------------------------------------
+int Application::run()
+{
+    uint64_t last_frame = 0;
+
+    boot_log_note("main loop entered");
+
+    for (;;)
+    {
+        ++frame_index_;
+
+        try
+        {
+            refresh_pad();
+            handle_input(pad_buttons_);
+
+            poll_ime();
+            poll_system_service();
+
+            // Cheap no-op once the splash is gone; retries after a transient
+            // HideSplashScreen failure otherwise.
+            reveal_dashboard();
+
+            if (now_ms() - jobs_refresh_at_ > 120)
+            {
+                jobs_ = engine_.jobs();
+                jobs_refresh_at_ = now_ms();
+                if (selected_ >= static_cast<int>(jobs_.size()))
+                    selected_ = jobs_.empty() ? 0 : static_cast<int>(jobs_.size()) - 1;
+            }
+
+            render();
+
+            if (!first_frame_done_)
+            {
+                first_frame_done_ = true;
+                boot_log_note("first dashboard frame presented");
+
+                // The frame is on screen now, so dismiss the boot splash.
+                reveal_dashboard();
+            }
+            else if (frame_index_ <= 12)
+            {
+                // Frame-by-frame trace for the first ~250 ms: enough to tell a
+                // rendering fault apart from a background-thread fault.
+                boot_log_note("frame %d completed (%.1f ms uptime)", static_cast<int>(frame_index_),
+                              static_cast<double>(now_ms() - started_at_));
+            }
+            else if (frame_index_ == 60 || frame_index_ == 300 ||
+                     (frame_index_ % 18000) == 0)
+            {
+                // Milestones rather than every frame: ~1 s, ~6 s, then roughly
+                // every six minutes, so the boot trace grows slowly and flash
+                // writes stay rare.
+                boot_log_note("frame %d completed (%llu s uptime)",
+                              static_cast<int>(frame_index_),
+                              static_cast<unsigned long long>((now_ms() - started_at_) / 1000));
+            }
+        }
+        catch (const std::exception &error)
+        {
+            ++frame_exceptions_;
+            if (frame_exceptions_ <= 5)
+                boot_log("[!] frame %d threw %s: %s", static_cast<int>(frame_index_),
+                         pretty_type_name(typeid(error).name()).c_str(), error.what());
+
+            // Keep the dashboard alive: a bad frame must not kill the app.
+            sceKernelUsleep(100 * 1000);
+        }
+        catch (...)
+        {
+            ++frame_exceptions_;
+            if (frame_exceptions_ <= 5)
+                boot_log("[!] frame %d threw an unknown exception", static_cast<int>(frame_index_));
+
+            sceKernelUsleep(100 * 1000);
+        }
+
+        // ~50 fps is plenty for a dashboard and keeps CPU fan noise down.
+        const uint64_t frame_start = now_ms();
+        const uint64_t elapsed = frame_start - last_frame;
+        if (elapsed < 20)
+            sceKernelUsleep(static_cast<unsigned>(20 - elapsed) * 1000);
+        last_frame = now_ms();
+    }
+
+    return 0;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+namespace {
+
+// If anything throws where it should not (thread creation, allocation, a
+// library wrapper), the console would otherwise abort with CE-34878-0 and no
+// explanation. Record the concrete exception type and message first, then let
+// the runtime do what it must.
+void oribus_terminate_handler()
+{
+    boot_log("[!] std::terminate invoked");
+
+    // The MaskRay/cxxabi hook reports the type even when the exception is not a
+    // std::exception subclass.
+    const std::type_info *active = abi::__cxa_current_exception_type();
+    if (active != nullptr)
+        boot_log("[!] active exception type: %s", pretty_type_name(active->name()).c_str());
+
+    const std::exception_ptr current = std::current_exception();
+
+    if (current)
+    {
+        try
+        {
+            std::rethrow_exception(current);
+        }
+        catch (const std::exception &error)
+        {
+            boot_log("[!] exception class: %s", pretty_type_name(typeid(error).name()).c_str());
+            boot_log("[!] exception what(): %s", error.what());
+        }
+        catch (const std::string &text)
+        {
+            boot_log("[!] thrown std::string: %s", text.c_str());
+        }
+        catch (const char *text)
+        {
+            boot_log("[!] thrown C string: %s", text != nullptr ? text : "(null)");
+        }
+        catch (...)
+        {
+            boot_log("[!] thrown non-std exception (see active exception type above)");
+        }
+    }
+    else
+    {
+        // Typical causes: a noexcept violation, a joinable thread being
+        // destroyed, or an explicit std::terminate() from a library.
+        boot_log("[!] no active exception: noexcept violation, joinable thread destroyed, "
+                 "or an explicit terminate() inside libc/libc++");
+    }
+
+    boot_log_close();
+    abort();
+}
+
+} // namespace
+
+int main(void)
+{
+    // First instruction: open the boot trace. Everything after this point is
+    // recorded, so a hardware hang identifies the exact call that killed the
+    // process (the file survives because it is flushed after every line).
+    // Unbuffered stdio before anything writes to the stream (C99 forbids
+    // setvbuf() after the first I/O operation on it).
+    setvbuf(stdout, nullptr, _IONBF, 0);
+
+    boot_log_open();
+    boot_log_note("main started (OribusDM %s, title %s)", kAppVersion, kTitleId);
+
+    std::set_terminate(&oribus_terminate_handler);
+
+    // Heap allocation keeps the main thread stack free for the libc++/firmware
+    // call chain; a failed allocation is reported instead of throwing.
+    Application *app = new (std::nothrow) Application();
+    if (app == nullptr)
+    {
+        boot_log("[1] Application allocation failed, aborting");
+        boot_log_close();
+        return 1;
+    }
+    boot_log("Application constructed");
+
+    bool ok = false;
+    try
+    {
+        ok = app->initialise();
+    }
+    catch (const std::exception &error)
+    {
+        boot_log("[!] exception during initialise(): %s", error.what());
+        ok = false;
+    }
+    catch (...)
+    {
+        boot_log("[!] unknown exception during initialise()");
+        ok = false;
+    }
+
+    boot_log_note("initialise() -> %s", ok ? "true" : "false");
+
+    if (!ok)
+    {
+        boot_log("[!] entering failure screen");
+        app->run_failure_screen();
+        return 1;
+    }
+
+    boot_log_note("entering main loop");
+    try
+    {
+        return app->run();
+    }
+    catch (const std::exception &error)
+    {
+        boot_log("[!] exception in the main loop: %s", error.what());
+    }
+    catch (...)
+    {
+        boot_log("[!] unknown exception in the main loop");
+    }
+
+    app->run_failure_screen();
+    return 1;
+}

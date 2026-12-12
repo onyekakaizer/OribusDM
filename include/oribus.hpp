@@ -1,0 +1,116 @@
+/* OribusDM - PS4 download manager
+ * oribus.hpp - shared utilities: string helpers, filesystem helpers, logging,
+ *              storage queries and PS4 system notifications.
+ */
+#ifndef ORIBUS_ORIBUS_HPP
+#define ORIBUS_ORIBUS_HPP
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace oribus {
+
+// ---------------------------------------------------------------------------
+// Application metadata
+// ---------------------------------------------------------------------------
+constexpr const char *kAppName    = "OribusDM";
+constexpr const char *kAppVersion = "1.0.5";
+constexpr const char *kTitleId    = "ORBD00001";
+
+// Default destinations.
+constexpr const char *kDataDir = "/data/pkg/";
+constexpr const char *kUsbDir  = "/mnt/usb0/";
+constexpr const char *kLogPath = "/data/pkg/oribusdm.log";
+
+// IDM engine tuning.
+constexpr int    kMaxConnections   = 8;
+constexpr uint64_t kMinRangedSize  = 1 * 1024 * 1024;   // below 1 MiB: single stream
+constexpr uint32_t kReadBufferSize = 128 * 1024;
+
+// ---------------------------------------------------------------------------
+// String helpers
+// ---------------------------------------------------------------------------
+std::string to_lower(std::string value);
+std::string trim(const std::string &value);
+bool starts_with(const std::string &value, const std::string &prefix);
+bool starts_with_ci(const std::string &value, const std::string &prefix);
+bool ends_with_ci(const std::string &value, const std::string &suffix);
+bool contains_ci(const std::string &value, const std::string &needle);
+std::vector<std::string> split(const std::string &value, char separator);
+
+// Escape a string for embedding inside a JSON document (quotes included).
+std::string json_escape(const std::string &value);
+
+// True when the URL is a syntactically usable http:// or https:// link.
+bool is_http_url(const std::string &url);
+
+// Extract a filename from a URL, percent-decoding and sanitising it.
+std::string filename_from_url(const std::string &url, const std::string &fallback = "download.bin");
+
+// Percent-decode (%XX) a string; '+' is left untouched.
+std::string url_decode(const std::string &value);
+
+// Make a string safe to use as a single path component.
+std::string sanitize_filename(const std::string &name);
+
+// Strip the query string / fragment from a URL.
+std::string strip_url_query(const std::string &url);
+
+// Last path component of a filesystem path.
+std::string path_basename(const std::string &path);
+std::string path_dirname(const std::string &path);
+std::string path_join(const std::string &dir, const std::string &name);
+
+// ---------------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------------
+std::string format_bytes(uint64_t bytes);          // "1.4 GB"
+std::string format_speed(double bytes_per_sec);    // "12.4 MB/s"
+std::string format_eta(double seconds);            // "00:04:12" / "--:--"
+std::string format_percent(double fraction);       // " 42.7%"
+
+// ---------------------------------------------------------------------------
+// Filesystem helpers
+// ---------------------------------------------------------------------------
+bool file_exists(const std::string &path);
+bool dir_exists(const std::string &path);
+bool make_dirs(const std::string &path);           // recursive mkdir -p
+uint64_t file_size(const std::string &path);       // 0 when missing
+uint64_t free_space(const std::string &path);      // 0 when unavailable
+std::string human_free_space(const std::string &path);
+bool remove_file(const std::string &path);
+bool rename_file(const std::string &from, const std::string &to);
+
+// Read a whole (small) text file. Returns false when it cannot be opened.
+bool read_text_file(const std::string &path, std::string &out);
+bool write_text_file(const std::string &path, const std::string &data);
+
+// ---------------------------------------------------------------------------
+// Logging - appended to /data/pkg/oribusdm.log when the volume is writable,
+// always mirrored to stdout so it shows up in the remote-play debug console.
+// ---------------------------------------------------------------------------
+void log_init();
+void log_shutdown();
+void log_msg(const char *level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+std::string log_tail(size_t max_lines);
+
+#define ORIBUS_LOG_INFO(...)  ::oribus::log_msg("INFO", __VA_ARGS__)
+#define ORIBUS_LOG_WARN(...)  ::oribus::log_msg("WARN", __VA_ARGS__)
+#define ORIBUS_LOG_ERROR(...) ::oribus::log_msg("ERROR", __VA_ARGS__)
+
+// ---------------------------------------------------------------------------
+// PS4 system integration
+// ---------------------------------------------------------------------------
+// Retrieve the console LAN address ("" when offline).
+std::string local_ip_address();
+
+// Show a system toast notification. Safe to call from any thread.
+void notify(const std::string &message);
+
+// Monotonic milliseconds since process start.
+uint64_t now_ms();
+
+} // namespace oribus
+
+#endif // ORIBUS_ORIBUS_HPP

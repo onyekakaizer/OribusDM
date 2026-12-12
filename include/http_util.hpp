@@ -1,0 +1,367 @@
+/* OribusDM - PS4 download manager
+ * http_util.hpp - pure HTTP response helpers (headers, redirects, filenames).
+ *
+ * Kept header-only and free of console dependencies so the same code can be
+ * exercised by tools/host_test.cpp on macOS/Linux.
+ */
+#ifndef ORIBUS_HTTP_UTIL_HPP
+#define ORIBUS_HTTP_UTIL_HPP
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include "oribus.hpp"
+
+namespace oribus {
+
+// Return the value of the first header with the given lowercase name.
+inline std::string header_value(const std::string &headers, const std::string &lower_name)
+{
+    const std::string lowered = to_lower(headers);
+    const std::string needle = lower_name + ":";
+    size_t pos = 0;
+
+    while ((pos = lowered.find(needle, pos)) != std::string::npos)
+    {
+        if (pos != 0 && lowered[pos - 1] != '\n')
+        {
+            pos += needle.size();
+            continue;
+        }
+
+        size_t value_start = pos + needle.size();
+        while (value_start < headers.size() &&
+               (headers[value_start] == ' ' || headers[value_start] == '\t'))
+            ++value_start;
+
+        size_t value_end = headers.find('\r', value_start);
+        if (value_end == std::string::npos)
+            value_end = headers.find('\n', value_start);
+        if (value_end == std::string::npos)
+            value_end = headers.size();
+
+        return trim(headers.substr(value_start, value_end - value_start));
+    }
+    return std::string();
+}
+
+inline bool header_contains_token(const std::string &headers, const std::string &lower_name,
+                                  const std::string &token)
+{
+    return to_lower(header_value(headers, lower_name)).find(to_lower(token)) != std::string::npos;
+}
+
+// Parse "Content-Disposition" (RFC 6266 / 5987) into a safe filename.
+inline std::string filename_from_content_disposition(const std::string &disposition)
+{
+    if (disposition.empty())
+        return std::string();
+
+    const std::string lowered = to_lower(disposition);
+
+    size_t star = lowered.find("filename*=");
+    if (star != std::string::npos)
+    {
+        std::string value = disposition.substr(star + 10);
+        const size_t semicolon = value.find(';');
+        if (semicolon != std::string::npos)
+            value = value.substr(0, semicolon);
+        value = trim(value);
+
+        const size_t quote = value.find("''");
+        if (quote != std::string::npos)
+            value = value.substr(quote + 2);
+
+        value = sanitize_filename(url_decode(value));
+        if (!value.empty() && value != "download.bin")
+            return value;
+    }
+
+    size_t plain = lowered.find("filename=");
+    if (plain != std::string::npos)
+    {
+        std::string value = disposition.substr(plain + 9);
+        const size_t semicolon = value.find(';');
+        if (semicolon != std::string::npos)
+            value = value.substr(0, semicolon);
+        value = trim(value);
+        if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
+            value = value.substr(1, value.size() - 2);
+
+        value = sanitize_filename(value);
+        if (!value.empty() && value != "download.bin")
+            return value;
+    }
+
+    return std::string();
+}
+
+// Resolve a Location header against the URL that produced it.
+inline std::string resolve_redirect(const std::string &base_url, const std::string &location)
+{
+    if (location.empty())
+        return std::string();
+    if (is_http_url(location))
+        return location;
+
+    const size_t scheme_end = base_url.find("://");
+    if (scheme_end == std::string::npos)
+        return std::string();
+
+    const std::string scheme = base_url.substr(0, scheme_end + 3);
+    const std::string rest = base_url.substr(scheme_end + 3);
+
+    if (starts_with(location, "//"))
+    {
+        // "https://" -> "https:" + "//cdn..."
+        const std::string bare_scheme = scheme.substr(0, scheme.size() - 2);
+        return bare_scheme + location;
+    }
+
+    if (location[0] == '/')
+    {
+        const size_t slash = rest.find('/');
+        const std::string host = slash == std::string::npos ? rest : rest.substr(0, slash);
+        return scheme + host + location;
+    }
+
+    std::string path = rest;
+    const size_t query = path.find_first_of("?#");
+    if (query != std::string::npos)
+        path = path.substr(0, query);
+
+    const size_t last_slash = path.find_last_of('/');
+    const std::string dir = (last_slash == std::string::npos) ? path + "/" : path.substr(0, last_slash + 1);
+
+    return scheme + dir + location;
+}
+
+// Extract the total size from "Content-Range: bytes 0-0/12345".
+inline uint64_t content_range_total(const std::string &content_range, bool &known)
+{
+    known = false;
+    const size_t slash = content_range.find('/');
+    if (slash == std::string::npos)
+        return 0;
+
+    const std::string total = trim(content_range.substr(slash + 1));
+    if (total.empty() || total == "*")
+        return 0;
+
+    char *end = nullptr;
+    const unsigned long long parsed = strtoull(total.c_str(), &end, 10);
+    if (end == nullptr || *end != '\0' || parsed == 0)
+        return 0;
+
+    known = true;
+    return static_cast<uint64_t>(parsed);
+}
+
+// ---------------------------------------------------------------------------
+// URL hardening for Sony's libSceHttp
+// ---------------------------------------------------------------------------
+inline bool is_hex_digit(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+// Percent-encode one byte as %XX.
+inline std::string encode_byte(unsigned char value)
+{
+    char buffer[8];
+    snprintf(buffer, sizeof(buffer), "%%%02X", static_cast<unsigned>(value));
+    return std::string(buffer);
+}
+
+// libSceHttp parses the URL with an IPv6-aware tokeniser: a raw '[' in the path
+// is read as the start of a bracketed host literal and dereferences a null
+// pointer, which is an instant CE-34878-0 in sceHttpCreateConnectionWithURL().
+// This normalises the path/query/fragment while leaving the scheme, authority,
+// port and every existing %XX escape untouched, so the request that reaches the
+// firmware is always well formed.
+inline std::string sanitize_url_for_scehttp(const std::string &url)
+{
+    if (url.empty())
+        return url;
+
+    const size_t scheme_end = url.find("://");
+    const size_t authority_start = (scheme_end == std::string::npos) ? 0 : scheme_end + 3;
+
+    size_t authority_end = url.find_first_of("/?#", authority_start);
+    if (authority_end == std::string::npos)
+        authority_end = url.size();
+
+    std::string out;
+    out.reserve(url.size() + 24);
+
+    // scheme://[userinfo@]host[:port] is copied verbatim: bracketed IPv6
+    // literals legitimately live here and must not be escaped.
+    out.append(url, 0, authority_end);
+
+    for (size_t i = authority_end; i < url.size(); ++i)
+    {
+        const unsigned char c = static_cast<unsigned char>(url[i]);
+
+        if (c == '%')
+        {
+            if (i + 2 < url.size() && is_hex_digit(url[i + 1]) && is_hex_digit(url[i + 2]))
+            {
+                out.append(url, i, 3);   // keep an existing escape exactly as is
+                i += 2;
+            }
+            else
+            {
+                out += "%25";            // stray '%' would desynchronise the parser
+            }
+            continue;
+        }
+
+        switch (c)
+        {
+        case '[':  out += "%5B"; break;
+        case ']':  out += "%5D"; break;
+        case ' ':  out += "%20"; break;
+        case '{':  out += "%7B"; break;
+        case '}':  out += "%7D"; break;
+        case '|':  out += "%7C"; break;
+        case '^':  out += "%5E"; break;
+        case '`':  out += "%60"; break;
+        case '"':  out += "%22"; break;
+        case '<':  out += "%3C"; break;
+        case '>':  out += "%3E"; break;
+        case '\\': out += "%5C"; break;
+        default:
+            if (c < 0x20 || c == 0x7f)
+                out += encode_byte(c);
+            else
+                out += static_cast<char>(c);
+            break;
+        }
+    }
+
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// HEAD probing policy
+// ---------------------------------------------------------------------------
+// Many file hosts answer HEAD with an auth/permission error while serving GET
+// normally, so these statuses must trigger a ranged GET probe instead of being
+// reported as a hard failure.
+inline bool head_status_requires_get_fallback(int status)
+{
+    return status == 400 || status == 401 || status == 403 || status == 405 || status == 501;
+}
+
+// Human-readable failure text for the UI / job error field.
+inline std::string http_status_hint(int status)
+{
+    switch (status)
+    {
+    case 401:
+        return "HTTP 401 Unauthorized - the link expired or needs a login token";
+    case 403:
+        return "HTTP 403 Forbidden - the host rejected this client";
+    case 404:
+        return "HTTP 404 Not Found - the file is gone";
+    case 405:
+        return "HTTP 405 Method Not Allowed";
+    case 416:
+        return "HTTP 416 Range Not Satisfiable";
+    case 429:
+        return "HTTP 429 Too Many Requests - rate limited";
+    case 500:
+        return "HTTP 500 Internal Server Error";
+    case 502:
+    case 503:
+    case 504:
+        return "HTTP " + std::to_string(status) + " - the CDN is unavailable";
+    default:
+        if (status >= 300 && status < 400)
+            return "HTTP " + std::to_string(status) + " - redirect without a usable Location";
+        return "HTTP " + std::to_string(status);
+    }
+}
+
+// Extract every http(s) URL from a request body. Handles JSON payloads,
+// urlencoded forms (split on '&' before decoding) and plain text pastes.
+inline std::vector<std::string> extract_http_urls(const std::string &body)
+{
+    std::vector<std::string> urls;
+
+    // Form bodies separate fields with '&'; literal ampersands are %26 by then.
+    std::vector<std::string> fields;
+    const bool looks_like_form = body.find("url=") != std::string::npos ||
+                                 body.find("%3A") != std::string::npos ||
+                                 body.find("%3a") != std::string::npos;
+    fields = looks_like_form ? split(body, '&') : std::vector<std::string>{body};
+
+    for (const std::string &field : fields)
+    {
+        std::string text = url_decode(field);
+
+        // Undo HTML entities that show up when links are copied out of a page.
+        size_t entity = 0;
+        while ((entity = text.find("&amp;", entity)) != std::string::npos)
+            text.replace(entity, 5, "&");
+
+        size_t pos = 0;
+        while (pos < text.size())
+        {
+            const size_t http = text.find("http", pos);
+            if (http == std::string::npos)
+                break;
+
+            const bool https = text.compare(http, 8, "https://") == 0;
+            const bool http_plain = text.compare(http, 7, "http://") == 0;
+            if (!https && !http_plain)
+            {
+                pos = http + 4;
+                continue;
+            }
+
+            size_t end = http;
+            while (end < text.size())
+            {
+                const char c = text[end];
+                if (c == '"' || c == '\'' || c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+                    c == '<' || c == '>' || c == '\\' || c == ')' || c == ']' || c == '}' ||
+                    c == ',' || c == ';' || c == '|')
+                    break;
+                ++end;
+            }
+
+            std::string url = text.substr(http, end - http);
+
+            // Trim trailing punctuation that belongs to prose rather than the URL.
+            while (!url.empty())
+            {
+                const char last = url.back();
+                if (last == '.' || last == ',' || last == ';' || last == ':' || last == '!' ||
+                    last == '?' || last == ')')
+                    url.pop_back();
+                else
+                    break;
+            }
+
+            if (is_http_url(url) && url.size() > 10)
+                urls.push_back(url);
+
+            pos = end > http ? end : http + 4;
+        }
+    }
+
+    return urls;
+}
+
+inline bool is_redirect_status(int status)
+{
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+}
+
+} // namespace oribus
+
+#endif // ORIBUS_HTTP_UTIL_HPP

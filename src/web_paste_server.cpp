@@ -1,0 +1,698 @@
+/* OribusDM - PS4 download manager
+ * web_paste_server.cpp - POSIX socket HTTP server + mobile "paste link" UI.
+ */
+#include "web_paste_server.hpp"
+
+#include "boot_log.hpp"
+#include "http_util.hpp"
+#include "idm_engine.hpp"
+#include "oribus.hpp"
+#include "thread_util.hpp"
+
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <exception>
+#include <vector>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <orbis/libkernel.h>
+
+namespace oribus {
+
+namespace {
+
+constexpr size_t kMaxRequestBytes = 32 * 1024;
+constexpr int kClientTimeoutSeconds = 8;
+constexpr int kListenBacklog = 16;
+
+const char *kPageHtml = R"HTML(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0f16">
+<title>OribusDM &middot; Send to PS4</title>
+<style>
+  :root {
+    --bg: #0b0f16;
+    --panel: #141b26;
+    --panel-2: #1b2534;
+    --line: #263242;
+    --text: #e8eef7;
+    --muted: #8a9bb2;
+    --accent: #4c8dff;
+    --accent-2: #22c78a;
+    --danger: #ff5f6d;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; padding: 22px 16px 48px;
+    background: radial-gradient(1200px 600px at 50% -10%, #16243a 0%, var(--bg) 55%) fixed;
+    color: var(--text);
+    font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  .wrap { max-width: 720px; margin: 0 auto; }
+  header { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
+  .logo {
+    width: 44px; height: 44px; border-radius: 12px; flex: 0 0 auto;
+    background: linear-gradient(145deg, var(--accent), #7a5cff);
+    display: grid; place-items: center; font-weight: 800; font-size: 18px; letter-spacing: .5px;
+    color: #fff; box-shadow: 0 8px 24px rgba(76,141,255,.35);
+  }
+  h1 { font-size: 20px; margin: 0; letter-spacing: .2px; }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+  .card {
+    background: linear-gradient(180deg, var(--panel) 0%, var(--panel-2) 100%);
+    border: 1px solid var(--line); border-radius: 16px; padding: 16px;
+    box-shadow: 0 12px 32px rgba(0,0,0,.35);
+  }
+  label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 8px; text-transform: uppercase; letter-spacing: .08em; }
+  textarea {
+    width: 100%; min-height: 128px; resize: vertical; padding: 14px;
+    border-radius: 12px; border: 1px solid var(--line);
+    background: #0e141d; color: var(--text); font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+    outline: none;
+  }
+  textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(76,141,255,.18); }
+  .row { display: flex; gap: 10px; margin-top: 12px; }
+  button {
+    appearance: none; border: 0; border-radius: 12px; padding: 14px 18px;
+    font-size: 16px; font-weight: 700; color: #fff; cursor: pointer;
+    background: linear-gradient(145deg, #4c8dff, #2f6fe0);
+    box-shadow: 0 8px 20px rgba(76,141,255,.32); flex: 1;
+    transition: transform .06s ease, filter .15s ease;
+  }
+  button:active { transform: translateY(1px); filter: brightness(.95); }
+  button.ghost { background: #1e2938; color: var(--muted); box-shadow: none; flex: 0 0 auto; }
+  .hint { color: var(--muted); font-size: 13px; margin-top: 10px; }
+  .status { margin-top: 18px; }
+  .status h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0 0 10px; }
+  .job {
+    border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px;
+    margin-bottom: 10px; background: #101823;
+  }
+  .job .name { font-size: 14px; font-weight: 600; word-break: break-all; }
+  .job .meta { display: flex; justify-content: space-between; gap: 10px; color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .bar { height: 8px; border-radius: 99px; background: #1d2836; overflow: hidden; margin-top: 10px; }
+  .bar > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .35s ease; }
+  .state-Completed { color: var(--accent-2); }
+  .state-Failed, .state-Cancelled { color: var(--danger); }
+  .toast {
+    position: fixed; left: 50%; bottom: 26px; transform: translate(-50%, 20px);
+    background: #16324f; border: 1px solid #27507a; color: #dbe9ff;
+    padding: 12px 18px; border-radius: 12px; font-size: 14px;
+    opacity: 0; pointer-events: none; transition: all .25s ease; max-width: 90vw;
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  footer { text-align: center; color: #5d6c80; font-size: 12px; margin-top: 26px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo">OD</div>
+    <div>
+      <h1>OribusDM</h1>
+      <div class="sub">Paste direct links &middot; they download on your PS4</div>
+    </div>
+  </header>
+
+  <div class="card">
+    <label for="urls">Download links (one per line)</label>
+    <textarea id="urls" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false"
+      placeholder="https://example.com/game.pkg&#10;https://example.com/pack.zip"></textarea>
+    <div class="row">
+      <button id="send">Download on PS4</button>
+      <button id="paste" class="ghost" type="button">Paste</button>
+    </div>
+    <div class="hint" id="hint">Direct http(s) links only. Saves to __TARGET__</div>
+  </div>
+
+  <div class="status">
+    <h2>Console queue</h2>
+    <div id="jobs"><div class="job"><div class="name">Loading…</div></div></div>
+  </div>
+
+  <footer>OribusDM 1.0.0 &middot; Title ID ORBD00001 &middot; writing to __TARGET__</footer>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  var textarea = document.getElementById('urls');
+  var send = document.getElementById('send');
+  var paste = document.getElementById('paste');
+  var toast = document.getElementById('toast');
+
+  function flash(text, bad) {
+    toast.textContent = text;
+    toast.style.background = bad ? '#3a1a1f' : '#16324f';
+    toast.style.borderColor = bad ? '#6b2b33' : '#27507a';
+    toast.classList.add('show');
+    clearTimeout(flash._t);
+    flash._t = setTimeout(function () { toast.classList.remove('show'); }, 2600);
+  }
+
+  function fmtBytes(n) {
+    if (!n) return '0 B';
+    var units = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0, v = n;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return (i === 0 ? v.toFixed(0) : v.toFixed(1)) + ' ' + units[i];
+  }
+
+  function fmtSpeed(n) {
+    if (!n) return '';
+    return fmtBytes(n) + '/s';
+  }
+
+  function render(jobs) {
+    var host = document.getElementById('jobs');
+    if (!jobs.length) {
+      host.innerHTML = '<div class="job"><div class="name">Nothing queued yet.</div>' +
+        '<div class="meta"><span>Paste a link above to begin</span></div></div>';
+      return;
+    }
+    var html = '';
+    for (var i = 0; i < jobs.length; i++) {
+      var j = jobs[i];
+      var pct = j.total > 0 ? Math.min(100, (j.done / j.total) * 100) : 0;
+      var meta = j.total > 0
+        ? fmtBytes(j.done) + ' / ' + fmtBytes(j.total)
+        : fmtBytes(j.done);
+      var speed = j.speed > 0 ? fmtSpeed(j.speed) : '';
+      html += '<div class="job">' +
+        '<div class="name">' + j.name + '</div>' +
+        '<div class="bar"><i style="width:' + pct.toFixed(1) + '%"></i></div>' +
+        '<div class="meta"><span class="state-' + j.state + '">' + j.state + (speed ? ' · ' + speed : '') + '</span>' +
+        '<span>' + meta + '</span></div>' +
+        (j.error ? '<div class="meta"><span style="color:#ff5f6d">' + j.error + '</span></div>' : '') +
+        '</div>';
+    }
+    host.innerHTML = html;
+  }
+
+  function refresh() {
+    fetch('api/status', { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (data) { render(data.jobs || []); })
+      .catch(function () {});
+  }
+
+  function submit() {
+    var raw = textarea.value || '';
+    var urls = raw.split(/[\s,]+/).filter(function (u) { return /^https?:\/\//i.test(u); });
+    if (!urls.length) { flash('Paste at least one http(s) link', true); return; }
+    send.disabled = true;
+    fetch('api/add', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ urls: urls })
+    }).then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (data.queued > 0) {
+          flash('Queued ' + data.queued + ' download' + (data.queued === 1 ? '' : 's') + ' on the PS4');
+          textarea.value = '';
+        } else {
+          flash('Nothing was queued', true);
+        }
+        refresh();
+      })
+      .catch(function () { flash('Could not reach the PS4', true); })
+      .then(function () { send.disabled = false; });
+  }
+
+  send.addEventListener('click', submit);
+  paste.addEventListener('click', function () {
+    if (navigator.clipboard && navigator.clipboard.readText) {
+      navigator.clipboard.readText().then(function (text) {
+        textarea.value = textarea.value ? textarea.value + '\n' + text : text;
+      }).catch(function () { flash('Clipboard blocked — paste manually', true); });
+    } else {
+      flash('Use the keyboard paste menu', true);
+    }
+  });
+
+  textarea.addEventListener('keydown', function (e) {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') submit();
+  });
+
+  refresh();
+  setInterval(refresh, 2000);
+})();
+</script>
+</body>
+</html>
+)HTML";
+
+std::string replace_all(std::string value, const std::string &needle, const std::string &replacement)
+{
+    if (needle.empty())
+        return value;
+    size_t pos = 0;
+    while ((pos = value.find(needle, pos)) != std::string::npos)
+    {
+        value.replace(pos, needle.size(), replacement);
+        pos += replacement.size();
+    }
+    return value;
+}
+
+struct HttpRequest
+{
+    std::string method;
+    std::string path;
+    std::string body;
+};
+
+bool send_all(int fd, const void *data, size_t length)
+{
+    const char *bytes = static_cast<const char *>(data);
+    size_t sent = 0;
+    while (sent < length)
+    {
+        const ssize_t rc = send(fd, bytes + sent, length - sent, 0);
+        if (rc <= 0)
+        {
+            if (rc < 0 && errno == EINTR)
+                continue;
+            return false;
+        }
+        sent += static_cast<size_t>(rc);
+    }
+    return true;
+}
+
+void send_response(int fd, int status, const char *status_text, const char *content_type,
+                   const std::string &body)
+{
+    char header[512];
+    const int length = snprintf(header, sizeof(header),
+                                "HTTP/1.1 %d %s\r\n"
+                                "Content-Type: %s\r\n"
+                                "Content-Length: %zu\r\n"
+                                "Cache-Control: no-store\r\n"
+                                "Access-Control-Allow-Origin: *\r\n"
+                                "Connection: close\r\n"
+                                "\r\n",
+                                status, status_text, content_type, body.size());
+    if (length <= 0)
+        return;
+
+    if (!send_all(fd, header, static_cast<size_t>(length)))
+        return;
+    if (!body.empty())
+        send_all(fd, body.data(), body.size());
+}
+
+void send_json(int fd, int status, const char *status_text, const std::string &json)
+{
+    send_response(fd, status, status_text, "application/json; charset=utf-8", json);
+}
+
+bool parse_request(const std::string &raw, HttpRequest &request)
+{
+    const size_t line_end = raw.find("\r\n");
+    if (line_end == std::string::npos)
+        return false;
+
+    const std::string request_line = raw.substr(0, line_end);
+    const size_t first_space = request_line.find(' ');
+    if (first_space == std::string::npos)
+        return false;
+    const size_t second_space = request_line.find(' ', first_space + 1);
+    if (second_space == std::string::npos)
+        return false;
+
+    request.method = request_line.substr(0, first_space);
+    request.path = request_line.substr(first_space + 1, second_space - first_space - 1);
+    request.body.clear();
+
+    const std::string lowered = to_lower(raw);
+    const size_t body_start = raw.find("\r\n\r\n");
+    if (body_start != std::string::npos)
+        request.body = raw.substr(body_start + 4);
+
+    size_t content_length = 0;
+    const size_t length_pos = lowered.find("content-length:");
+    if (length_pos != std::string::npos)
+    {
+        const size_t value_start = length_pos + 15;
+        content_length = static_cast<size_t>(strtoull(raw.c_str() + value_start, nullptr, 10));
+        if (content_length > kMaxRequestBytes)
+            content_length = kMaxRequestBytes;
+        if (request.body.size() > content_length)
+            request.body.resize(content_length);
+    }
+
+    return true;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Impl
+// ---------------------------------------------------------------------------
+struct WebPasteServer::Impl
+{
+    int listen_fd = -1;
+    uint16_t port = 8080;
+    IdmEngine *engine = nullptr;
+    oribus::Thread acceptor;
+    std::atomic<bool> running{false};
+    std::atomic<uint64_t> accepted{0};
+    mutable std::mutex error_mutex;
+    std::string error;
+
+    void set_error(const std::string &value)
+    {
+        std::lock_guard<std::mutex> lock(error_mutex);
+        error = value;
+    }
+
+    std::string get_error() const
+    {
+        std::lock_guard<std::mutex> lock(error_mutex);
+        return error;
+    }
+
+    std::string jobs_json() const
+    {
+        std::string json = "{\"jobs\":[";
+        if (!engine)
+        {
+            json += "]}";
+            return json;
+        }
+
+        const std::vector<JobInfo> jobs = engine->jobs();
+        bool first = true;
+        for (const auto &job : jobs)
+        {
+            if (!first)
+                json += ',';
+            first = false;
+
+            json += "{\"id\":" + std::to_string(job.id);
+            json += ",\"name\":\"" + json_escape(job.filename) + "\"";
+            json += ",\"state\":\"" + std::string(job_state_name(job.state)) + "\"";
+            json += ",\"done\":" + std::to_string(job.done);
+            json += ",\"total\":" + std::to_string(job.total);
+            json += ",\"speed\":" + std::to_string(static_cast<long long>(job.speed_bps));
+            json += ",\"connections\":" + std::to_string(job.connections);
+            json += ",\"error\":\"" + json_escape(job.error) + "\"";
+            json += "}";
+        }
+        json += "]}";
+        return json;
+    }
+
+    void handle_client(int fd)
+    {
+        timeval timeout;
+        timeout.tv_sec = kClientTimeoutSeconds;
+        timeout.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+        std::string raw;
+        raw.reserve(4096);
+
+        char buffer[2048];
+        size_t expected = 0;
+
+        while (raw.size() < kMaxRequestBytes)
+        {
+            const ssize_t read_bytes = recv(fd, buffer, sizeof(buffer), 0);
+            if (read_bytes <= 0)
+                break;
+            raw.append(buffer, static_cast<size_t>(read_bytes));
+
+            const size_t header_end = raw.find("\r\n\r\n");
+            if (header_end == std::string::npos)
+                continue;
+
+            if (expected == 0)
+            {
+                const std::string lowered = to_lower(raw.substr(0, header_end));
+                const size_t pos = lowered.find("content-length:");
+                if (pos != std::string::npos)
+                    expected = static_cast<size_t>(strtoull(raw.c_str() + pos + 15, nullptr, 10));
+                else
+                    expected = 0;
+                if (expected > kMaxRequestBytes)
+                    expected = kMaxRequestBytes;
+            }
+
+            if (raw.size() >= header_end + 4 + expected)
+                break;
+        }
+
+        HttpRequest request;
+        if (!parse_request(raw, request))
+        {
+            close(fd);
+            return;
+        }
+
+        std::string path = request.path;
+        const size_t query = path.find('?');
+        if (query != std::string::npos)
+            path = path.substr(0, query);
+
+        if (request.method == "GET" && (path == "/" || path == "/index.html"))
+        {
+            std::string page = kPageHtml;
+            std::string target = engine ? engine->target() : std::string(kDataDir);
+            page = replace_all(page, "__TARGET__", target);
+            send_response(fd, 200, "OK", "text/html; charset=utf-8", page);
+        }
+        else if (request.method == "GET" && path == "/api/status")
+        {
+            send_json(fd, 200, "OK", jobs_json());
+        }
+        else if (request.method == "GET" && path == "/api/health")
+        {
+            send_json(fd, 200, "OK", "{\"ok\":true,\"app\":\"OribusDM\",\"version\":\"" + std::string(kAppVersion) + "\"}");
+        }
+        else if (request.method == "POST" && path == "/api/add")
+        {
+            const std::vector<std::string> urls = extract_http_urls(request.body);
+            int queued = 0;
+            int rejected = 0;
+
+            for (const std::string &url : urls)
+            {
+                if (engine && engine->enqueue(url) != 0)
+                    ++queued;
+                else
+                    ++rejected;
+            }
+
+            std::string json = "{\"ok\":";
+            json += queued > 0 ? "true" : "false";
+            json += ",\"queued\":" + std::to_string(queued);
+            json += ",\"rejected\":" + std::to_string(rejected) + "}";
+
+            if (queued > 0 && engine)
+                notify("OribusDM: " + std::to_string(queued) + " link(s) queued from the web");
+
+            send_json(fd, 200, "OK", json);
+        }
+        else if (request.method == "OPTIONS")
+        {
+            send_response(fd, 204, "No Content", "text/plain", "");
+        }
+        else if (path == "/favicon.ico")
+        {
+            send_response(fd, 204, "No Content", "text/plain", "");
+        }
+        else
+        {
+            send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not found\"}");
+        }
+
+        shutdown(fd, SHUT_WR);
+        close(fd);
+        accepted.fetch_add(1);
+    }
+
+    void accept_loop()
+    {
+        while (running.load())
+        {
+            fd_set read_set;
+            FD_ZERO(&read_set);
+            FD_SET(listen_fd, &read_set);
+
+            timeval timeout;
+            timeout.tv_sec = 0;
+            timeout.tv_usec = 250 * 1000;
+
+            const int ready = select(listen_fd + 1, &read_set, nullptr, nullptr, &timeout);
+            if (!running.load())
+                break;
+            if (ready <= 0)
+                continue;
+
+            sockaddr_in client;
+            socklen_t client_length = sizeof(client);
+            const int client_fd = accept(listen_fd, reinterpret_cast<sockaddr *>(&client), &client_length);
+            if (client_fd < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                sceKernelUsleep(100 * 1000);
+                continue;
+            }
+
+            handle_client(client_fd);
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// WebPasteServer
+// ---------------------------------------------------------------------------
+WebPasteServer::WebPasteServer() : impl_(new Impl()) {}
+
+WebPasteServer::~WebPasteServer()
+{
+    stop();
+    delete impl_;
+}
+
+bool WebPasteServer::start(uint16_t port, IdmEngine &engine)
+{
+    if (impl_->running.load())
+        return true;
+
+    impl_->engine = &engine;
+    impl_->port = port;
+    impl_->set_error("");
+
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+    {
+        impl_->set_error("socket() failed");
+        return false;
+    }
+
+    int reuse = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+    sockaddr_in address;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons(port);
+
+    if (bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0)
+    {
+        char message[128];
+        snprintf(message, sizeof(message), "port %u is unavailable (errno %d)",
+                 static_cast<unsigned>(port), errno);
+        boot_log_note("WebPasteServer bind failed: %s", message);
+        impl_->set_error(message);
+        close(fd);
+        return false;
+    }
+
+    if (listen(fd, kListenBacklog) != 0)
+    {
+        boot_log_note("WebPasteServer listen failed (errno %d)", errno);
+        impl_->set_error("listen() failed");
+        close(fd);
+        return false;
+    }
+
+    impl_->listen_fd = fd;
+    impl_->running.store(true);
+    const bool started = impl_->acceptor.start("oribus-web", [this]() {
+        try
+        {
+            impl_->accept_loop();
+        }
+        catch (const std::exception &error)
+        {
+            boot_log_note("paste server thread aborted: %s", error.what());
+            impl_->set_error(std::string("server thread aborted: ") + error.what());
+        }
+    });
+
+    if (!started)
+    {
+        impl_->running.store(false);
+        close(fd);
+        impl_->listen_fd = -1;
+        impl_->set_error("could not start the server thread");
+        return false;
+    }
+
+    boot_log_note("paste server listening on port %u", static_cast<unsigned>(port));
+    ORIBUS_LOG_INFO("paste server listening on http://%s:%u",
+                    local_ip_address().empty() ? "0.0.0.0" : local_ip_address().c_str(),
+                    static_cast<unsigned>(port));
+    return true;
+}
+
+void WebPasteServer::stop()
+{
+    if (!impl_ || !impl_->running.load())
+        return;
+
+    impl_->running.store(false);
+
+    impl_->acceptor.join();
+
+    if (impl_->listen_fd >= 0)
+    {
+        close(impl_->listen_fd);
+        impl_->listen_fd = -1;
+    }
+}
+
+bool WebPasteServer::running() const
+{
+    return impl_ && impl_->running.load();
+}
+
+uint16_t WebPasteServer::port() const
+{
+    return impl_ ? impl_->port : 0;
+}
+
+std::string WebPasteServer::last_error() const
+{
+    return impl_ ? impl_->get_error() : std::string();
+}
+
+uint64_t WebPasteServer::accepted_count() const
+{
+    return impl_ ? impl_->accepted.load() : 0;
+}
+
+std::string WebPasteServer::display_url() const
+{
+    if (!impl_ || !impl_->running.load())
+        return std::string();
+
+    const std::string ip = local_ip_address();
+    if (ip.empty())
+        return std::string();
+
+    char buffer[64];
+    snprintf(buffer, sizeof(buffer), "http://%s:%u", ip.c_str(),
+             static_cast<unsigned>(impl_->port));
+    return buffer;
+}
+
+} // namespace oribus
