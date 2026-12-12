@@ -102,6 +102,24 @@ inline bool parse_u64_dec(const std::string &text, uint64_t &value)
     return true;
 }
 
+// Refresh an expired session URL: the URL (and optionally the browser headers)
+// change, every completed byte range stays exactly where it was.
+inline DownloadState with_refreshed_url(const DownloadState &state,
+                                        const std::string &url,
+                                        const std::string &referer,
+                                        const std::string &cookie)
+{
+    DownloadState updated = state;
+    updated.url = url;
+
+    if (!referer.empty())
+        updated.referer = referer;
+    if (!cookie.empty())
+        updated.cookie = cookie;
+
+    return updated;
+}
+
 inline std::string serialize_download_state(const DownloadState &state)
 {
     std::string data;

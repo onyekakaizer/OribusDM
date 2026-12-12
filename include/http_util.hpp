@@ -402,6 +402,32 @@ inline std::string extract_json_string(const std::string &body, const std::strin
     return trim(out);
 }
 
+// Read an integer JSON field (used by the /api/refresh body).
+inline long long extract_json_number(const std::string &body, const std::string &key,
+                                     long long fallback = -1)
+{
+    const std::string needle = "\"" + key + "\"";
+    size_t pos = body.find(needle);
+    if (pos == std::string::npos)
+        return fallback;
+
+    pos += needle.size();
+    while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\n' || body[pos] == '\r'))
+        ++pos;
+    if (pos >= body.size() || body[pos] != ':')
+        return fallback;
+    ++pos;
+    while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\n' || body[pos] == '\r'))
+        ++pos;
+
+    char *end = nullptr;
+    const long long value = strtoll(body.c_str() + pos, &end, 10);
+    if (end == body.c_str() + pos)
+        return fallback;
+
+    return value;
+}
+
 // Extract every http(s) URL from a request body. Handles JSON payloads,
 // urlencoded forms (split on '&' before decoding) and plain text pastes.
 inline std::vector<std::string> extract_http_urls(const std::string &body)

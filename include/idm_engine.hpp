@@ -85,6 +85,13 @@ public:
                      const std::string &referer = std::string(),
                      const std::string &cookie = std::string());
 
+    // Replace an expired session URL (and optionally the Referer/Cookie) on a
+    // paused or failed job. Completed byte ranges on disk are preserved and the
+    // job is queued again, resuming exactly where it stopped.
+    bool refresh_url(uint64_t id, const std::string &new_url,
+                     const std::string &referer = std::string(),
+                     const std::string &cookie = std::string());
+
     void pause(uint64_t id);
     void resume(uint64_t id);
     void cancel(uint64_t id);

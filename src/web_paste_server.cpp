@@ -126,6 +126,25 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
   .bar > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .35s ease; }
   .state-Completed { color: var(--accent-2); }
   .state-Failed, .state-Cancelled { color: var(--danger); }
+  .job-actions { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; }
+  button.mini {
+    flex: 0 0 auto; padding: 8px 12px; font-size: 13px; border-radius: 10px;
+    background: #24344a; color: #cfe0ff; box-shadow: none; font-weight: 600;
+  }
+  button.mini.primary { background: linear-gradient(145deg, #4c8dff, #2f6fe0); color: #fff; }
+  .refresh {
+    margin-top: 10px; padding: 12px; border: 1px dashed var(--line);
+    border-radius: 12px; background: #0d1420;
+  }
+  .refresh input {
+    width: 100%; margin-bottom: 8px; padding: 10px 12px; border-radius: 10px;
+    border: 1px solid var(--line); background: #0e141d; color: var(--text);
+    font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; outline: none;
+  }
+  .refresh input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(76,141,255,.18); }
+  .refresh .row2 { display: flex; gap: 8px; }
+  .refresh .row2 input { flex: 1 1 0; }
+  .refresh .hintline { color: var(--muted); font-size: 12px; margin: 2px 0 10px; }
   .toast {
     position: fixed; left: 50%; bottom: 26px; transform: translate(-50%, 20px);
     background: #16324f; border: 1px solid #27507a; color: #dbe9ff;
@@ -215,7 +234,14 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
     return fmtBytes(n) + '/s';
   }
 
+  function esc(value) {
+    return String(value === undefined || value === null ? '' : value)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
   function render(jobs) {
+    lastJobs = jobs;
     var host = document.getElementById('jobs');
     if (!jobs.length) {
       host.innerHTML = '<div class="job"><div class="name">Nothing queued yet.</div>' +
@@ -230,13 +256,42 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
         ? fmtBytes(j.done) + ' / ' + fmtBytes(j.total)
         : fmtBytes(j.done);
       var speed = j.speed > 0 ? fmtSpeed(j.speed) : '';
+      var refreshable = (j.state === 'Paused' || j.state === 'Failed');
+
       html += '<div class="job">' +
-        '<div class="name">' + j.name + '</div>' +
+        '<div class="name">' + esc(j.name) + '</div>' +
         '<div class="bar"><i style="width:' + pct.toFixed(1) + '%"></i></div>' +
-        '<div class="meta"><span class="state-' + j.state + '">' + j.state + (speed ? ' · ' + speed : '') + '</span>' +
-        '<span>' + meta + '</span></div>' +
-        (j.error ? '<div class="meta"><span style="color:#ff5f6d">' + j.error + '</span></div>' : '') +
-        '</div>';
+        '<div class="meta"><span class="state-' + esc(j.state) + '">' + esc(j.state) +
+        (speed ? ' · ' + speed : '') + '</span>' +
+        '<span>' + esc(meta) + '</span></div>' +
+        (j.error ? '<div class="meta"><span style="color:#ff5f6d">' + esc(j.error) + '</span></div>' : '');
+
+      if (refreshable) {
+        var open = !!refreshOpen[j.id];
+        var draft = refreshDraft[j.id] || {};
+        html += '<div class="job-actions">' +
+          '<button class="mini" type="button" data-refresh="' + j.id + '">' +
+          (open ? 'Close' : 'Refresh link') + '</button></div>';
+
+        if (open) {
+          html += '<div class="refresh" data-form="' + j.id + '">' +
+            '<input class="r-url" data-draft="' + j.id + '" autocapitalize="off" spellcheck="false" ' +
+            'placeholder="Fresh download URL (https://…)" value="' + esc(draft.url || '') + '">' +
+            '<div class="row2">' +
+            '<input class="r-ref" data-draft="' + j.id + '" autocapitalize="off" spellcheck="false" ' +
+            'placeholder="Referer (optional)" value="' + esc(draft.referer || '') + '">' +
+            '<input class="r-cookie" data-draft="' + j.id + '" autocapitalize="off" spellcheck="false" ' +
+            'placeholder="Cookie (optional)" value="' + esc(draft.cookie || '') + '">' +
+            '</div>' +
+            '<div class="hintline">Session links expire: open the download page again, copy the new ' +
+            'link, and the PS4 resumes from the bytes it already has.</div>' +
+            '<button class="mini primary" type="button" data-send="' + j.id + '">' +
+            'Resume with new link</button>' +
+            '</div>';
+        }
+      }
+
+      html += '</div>';
     }
     host.innerHTML = html;
   }
@@ -244,13 +299,86 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
   function refresh() {
     fetch('api/status', { cache: 'no-store' })
       .then(function (r) { return r.json(); })
-      .then(function (data) { render(data.jobs || []); })
+      .then(function (data) {
+        // Do not repaint while a refresh form is open: it would steal focus
+        // mid-typing. The next poll after it closes catches up.
+        if (!anyRefreshOpen()) render(data.jobs || []);
+        else lastJobs = data.jobs || [];
+      })
       .catch(function () {});
   }
+
+  function submitRefresh(id, form) {
+    var url = (form.querySelector('.r-url').value || '').trim();
+    if (!/^https?:\/\//i.test(url)) { flash('Paste the fresh http(s) URL', true); return; }
+
+    var payload = {
+      id: Number(id),
+      url: url,
+      referer: (form.querySelector('.r-ref').value || '').trim(),
+      cookie: (form.querySelector('.r-cookie').value || '').trim()
+    };
+
+    fetch('api/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (data.ok) {
+          flash('Link refreshed — resuming from the saved bytes');
+          delete refreshOpen[id];
+          delete refreshDraft[id];
+          refresh();
+        } else {
+          flash(data.error || 'Refresh failed', true);
+        }
+      })
+      .catch(function () { flash('Could not reach the PS4', true); });
+  }
+
+  jobsHost.addEventListener('click', function (event) {
+    var toggle = event.target.closest('[data-refresh]');
+    var send = event.target.closest('[data-send]');
+
+    if (toggle) {
+      var id = toggle.getAttribute('data-refresh');
+      refreshOpen[id] = !refreshOpen[id];
+      if (!refreshDraft[id]) refreshDraft[id] = {};
+      render(lastJobs);
+      return;
+    }
+
+    if (send) {
+      submitRefresh(send.getAttribute('data-send'), send.closest('.refresh'));
+    }
+  });
+
+  jobsHost.addEventListener('input', function (event) {
+    var id = event.target.getAttribute('data-draft');
+    if (!id) return;
+    var draft = refreshDraft[id] || (refreshDraft[id] = {});
+    if (event.target.classList.contains('r-url')) draft.url = event.target.value;
+    else if (event.target.classList.contains('r-ref')) draft.referer = event.target.value;
+    else if (event.target.classList.contains('r-cookie')) draft.cookie = event.target.value;
+  });
 
   var refererInput = document.getElementById('referer');
   var cookieInput = document.getElementById('cookie');
   var advanced = document.getElementById('advanced');
+  var jobsHost = document.getElementById('jobs');
+
+  // Refresh-link state, kept outside the DOM because the queue re-renders.
+  var lastJobs = [];
+  var refreshOpen = {};
+  var refreshDraft = {};
+
+  function anyRefreshOpen() {
+    for (var key in refreshOpen) {
+      if (refreshOpen[key]) return true;
+    }
+    return false;
+  }
 
   function submit() {
     var raw = textarea.value || '';
@@ -569,6 +697,38 @@ struct WebPasteServer::Impl
             if (queued > 0 && engine)
                 notify("OribusDM: " + std::to_string(queued) + " link(s) queued from the web");
 
+            send_json(fd, 200, "OK", json);
+        }
+        else if (request.method == "POST" && path == "/api/refresh")
+        {
+            const long long job_id = extract_json_number(request.body, "id", -1);
+            const std::string new_url = extract_json_string(request.body, "url");
+            const std::string referer = extract_json_string(request.body, "referer");
+            const std::string cookie = extract_json_string(request.body, "cookie");
+
+            bool ok = false;
+            std::string error;
+
+            if (job_id <= 0)
+                error = "missing job id";
+            else if (new_url.empty())
+                error = "missing url";
+            else if (!engine)
+                error = "engine unavailable";
+            else
+                ok = engine->refresh_url(static_cast<uint64_t>(job_id), new_url, referer, cookie);
+
+            if (!ok && error.empty())
+                error = "job is not paused or failed";
+
+            if (ok)
+                notify("OribusDM: link refreshed, resuming download");
+
+            std::string json = "{\"ok\":";
+            json += ok ? "true" : "false";
+            if (!ok)
+                json += ",\"error\":\"" + json_escape(error) + "\"";
+            json += "}";
             send_json(fd, 200, "OK", json);
         }
         else if (request.method == "OPTIONS")

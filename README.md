@@ -421,6 +421,23 @@ If even the plain GET fails, the job becomes `Failed` with a specific message su
 as *HTTP 401 Unauthorized - the link expired or needs a login token*, and the
 dashboard keeps running.
 
+### Refreshing an expired link (IDM-style)
+
+Session URLs (`?token=…&expires=…`, AkiraBox-style `/download/e1/…` links) expire
+while a large download is paused. Instead of starting over, the queue offers
+**Refresh link** on every **Paused** or **Failed** job:
+
+* the fresh URL (plus optional Referer/Cookie) is sent to `POST /api/refresh`
+  as `{"id": <job>, "url": "<new>", "referer": "…", "cookie": "…"}`;
+* the engine rewrites the URL and session headers in memory **and** in the
+  `.state` sidecar, keeping every recorded chunk offset;
+* the partial file is never truncated, and the job returns to the queue and
+  resumes from the byte it stopped at (e.g. 584.5 MB of 10.1 GB).
+
+Omitting the headers leaves the previously stored session intact, so a plain URL
+refresh keeps the browser context that was already working. The byte-range
+guarantee is covered by host tests (`test_refresh_preserves_state`).
+
 ### Session headers (Referer / Cookie)
 
 The paste page at `http://<ps4-ip>:8080` has an optional **Referer URL** and

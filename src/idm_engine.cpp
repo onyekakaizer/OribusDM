@@ -182,6 +182,23 @@ struct IdmEngine::Impl
 // ---------------------------------------------------------------------------
 namespace {
 
+// Header values must never contain CR/LF: they come from the web UI and would
+// otherwise be able to inject extra header lines.
+std::string clean_header_value(const std::string &value)
+{
+    std::string out;
+    out.reserve(value.size());
+
+    for (char c : value)
+    {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc >= 0x20 && uc != 0x7f)
+            out.push_back(c);
+    }
+
+    return trim(out);
+}
+
 void save_job_state(IdmEngine::Job &job)
 {
     if (job.state_path.empty())
@@ -509,22 +526,8 @@ uint64_t IdmEngine::enqueue(const std::string &url, const std::string &dir,
     job->url = trimmed;
     job->filename = filename_from_url(trimmed);
 
-    // Header values must never contain CR/LF: they come from the web UI and
-    // would otherwise be able to inject extra header lines.
-    auto clean_header = [](const std::string &value) {
-        std::string out;
-        out.reserve(value.size());
-        for (char c : value)
-        {
-            const unsigned char uc = static_cast<unsigned char>(c);
-            if (uc >= 0x20 && uc != 0x7f)
-                out.push_back(c);
-        }
-        return trim(out);
-    };
-
-    job->referer = clean_header(referer);
-    job->cookie = clean_header(cookie);
+    job->referer = clean_header_value(referer);
+    job->cookie = clean_header_value(cookie);
 
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -538,6 +541,95 @@ uint64_t IdmEngine::enqueue(const std::string &url, const std::string &dir,
                     (!job->referer.empty() || !job->cookie.empty()) ? "  [with session headers]" : "");
     impl_->wake();
     return job->id;
+}
+
+bool IdmEngine::refresh_url(uint64_t id, const std::string &new_url,
+                            const std::string &referer, const std::string &cookie)
+{
+    const std::string trimmed = trim(new_url);
+    if (!is_http_url(trimmed))
+    {
+        ORIBUS_LOG_WARN("refresh_url rejected a non-HTTP URL: %s", trimmed.c_str());
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto job = impl_->find_locked(id);
+    if (!job)
+    {
+        ORIBUS_LOG_WARN("refresh_url: job %llu does not exist", static_cast<unsigned long long>(id));
+        return false;
+    }
+
+    const JobState state = job->get_state();
+
+    // Only settled jobs can be refreshed safely: rewriting the URL while eight
+    // workers are reading it would be a data race.
+    if (job_state_is_active(state))
+    {
+        ORIBUS_LOG_WARN("refresh_url: job %llu is still running, pause it first",
+                        static_cast<unsigned long long>(id));
+        return false;
+    }
+
+    if (state == JobState::Completed)
+    {
+        ORIBUS_LOG_WARN("refresh_url: job %llu is already complete",
+                        static_cast<unsigned long long>(id));
+        return false;
+    }
+
+    const std::string previous_url = job->url;
+
+    job->url = trimmed;
+    if (!referer.empty())
+        job->referer = clean_header_value(referer);
+    if (!cookie.empty())
+        job->cookie = clean_header_value(cookie);
+
+    // Rewrite the sidecar so the resume loads against the fresh URL, keeping
+    // every recorded chunk offset. The partial file itself is never touched.
+    bool state_rewritten = false;
+    if (!job->state_path.empty() && file_exists(job->state_path))
+    {
+        std::string raw;
+        DownloadState persisted;
+        if (read_text_file(job->state_path, raw) &&
+            parse_download_state(raw, persisted, nullptr))
+        {
+            persisted = with_refreshed_url(persisted, job->url, job->referer, job->cookie);
+            state_rewritten = write_text_file(job->state_path,
+                                              serialize_download_state(persisted));
+        }
+        else
+        {
+            // Unreadable sidecar: rewrite it from the in-memory offsets instead.
+            save_job_state(*job);
+            state_rewritten = true;
+        }
+    }
+
+    job->range_ignored.store(false);
+    job->single_retry_done = false;
+    job->pause_req.store(false);
+    job->cancel_req.store(false);
+    job->http_status.store(0);
+    job->error.clear();
+    job->speed.store(0.0);
+    job->set_state(JobState::Queued);
+
+    ORIBUS_LOG_INFO("job %llu refreshed: %s -> %s (%s, state %s)",
+                    static_cast<unsigned long long>(id), previous_url.c_str(), trimmed.c_str(),
+                    (!job->referer.empty() || !job->cookie.empty()) ? "with session headers"
+                                                                   : "no session headers",
+                    state_rewritten ? "rewritten" : "none");
+    boot_log_note("[download] job %llu link refreshed, resuming with %llu/%llu bytes",
+                  static_cast<unsigned long long>(id),
+                  static_cast<unsigned long long>(job->done.load()),
+                  static_cast<unsigned long long>(job->total.load()));
+
+    impl_->wake();
+    return true;
 }
 
 void IdmEngine::pause(uint64_t id)

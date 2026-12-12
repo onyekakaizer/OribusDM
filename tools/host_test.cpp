@@ -346,6 +346,68 @@ void test_session_headers()
     check(legacy.chunk_done[0] == 512, "legacy chunk offsets survive");
 }
 
+void test_refresh_preserves_state()
+{
+    printf("[refresh]\n");
+
+    // A job paused at 584.5 MB of a 10.1 GB file: eight chunks, uneven progress.
+    DownloadState original;
+    original.url = "https://akirabox.com/download/e1/expired-token/game.pkg";
+    original.filename = "game.pkg";
+    original.total = 10ULL * 1024 * 1024 * 1024 + 12345;
+    original.ranged = true;
+    original.connections = 8;
+    original.referer = "https://akirabox.com/download/e1/page.html";
+    original.cookie = "session=old";
+
+    const uint64_t per_chunk = 73ULL * 1024 * 1024;   // 584 MB total
+    for (int i = 0; i < 8; ++i)
+        original.chunk_done[i] = per_chunk + static_cast<uint64_t>(i);
+
+    // Persist, refresh the URL, persist again: the offsets must be untouched.
+    const std::string persisted = serialize_download_state(original);
+    DownloadState loaded;
+    std::string error;
+    check(parse_download_state(persisted, loaded, &error), "paused state parses before refresh");
+
+    const std::string fresh_url = "https://akirabox.com/download/e1/fresh-token/game.pkg";
+    DownloadState refreshed = with_refreshed_url(loaded, fresh_url, "https://akirabox.com/e1",
+                                                 "session=new; cf=1");
+
+    check(refreshed.url == fresh_url, "refresh replaces the URL");
+    check(refreshed.referer == "https://akirabox.com/e1", "refresh updates the referer");
+    check(refreshed.cookie == "session=new; cf=1", "refresh updates the cookie");
+    check(refreshed.total == original.total, "refresh keeps the known total size");
+    check(refreshed.connections == original.connections, "refresh keeps the chunk count");
+    check(refreshed.ranged == original.ranged, "refresh keeps the range mode");
+
+    bool chunks_ok = true;
+    for (int i = 0; i < 8; ++i)
+        chunks_ok = chunks_ok && refreshed.chunk_done[i] == original.chunk_done[i];
+    check(chunks_ok, "every completed chunk offset survives the refresh");
+
+    // Round trip the refreshed state: this is what the engine writes back.
+    DownloadState reloaded;
+    check(parse_download_state(serialize_download_state(refreshed), reloaded, &error),
+          "refreshed state is readable");
+    check(reloaded.url == fresh_url, "persisted URL is the fresh one");
+
+    uint64_t before = 0;
+    uint64_t after = 0;
+    for (int i = 0; i < 8; ++i)
+    {
+        before += original.chunk_done[i];
+        after += reloaded.chunk_done[i];
+    }
+    check(before == after, "byte totals are identical after refresh");
+    check(before == 8 * per_chunk + 28, "byte total matches the paused progress");
+
+    // Omitting the headers on refresh must not wipe the stored session.
+    DownloadState kept = with_refreshed_url(loaded, fresh_url, "", "");
+    check(kept.referer == original.referer && kept.cookie == original.cookie,
+          "empty headers leave the previous session intact");
+}
+
 void test_sce_error_decoding()
 {
     printf("[sce-errors]\n");
@@ -473,6 +535,7 @@ int main(int argc, char **argv)
     test_head_fallback_policy();
     test_session_headers();
     test_sce_error_decoding();
+    test_refresh_preserves_state();
     test_chunk_plan();
     test_download_state();
     test_filesystem();
