@@ -28,11 +28,18 @@ namespace oribus {
 namespace {
 
 // Browser-shaped agent: several file mirrors answer 401/403 to unknown
-// clients while serving the same URL to a Mozilla-style UA.
-constexpr const char *kUserAgent =
-    "Mozilla/5.0 (PLAYSTATION 4; 1.00) AppleWebKit/537.36 (KHTML, like Gecko) OribusDM/1.0.5";
-constexpr size_t kSslPoolSize  = SSL_POOLSIZE;
-constexpr size_t kHttpPoolSize = LIBHTTP_POOLSIZE;
+// clients while serving the same URL to a Mozilla-style UA. Built from
+// kAppVersion so it can never drift from the release again.
+const std::string g_user_agent =
+    std::string("Mozilla/5.0 (PLAYSTATION 4; 1.00) AppleWebKit/537.36 (KHTML, like Gecko) OribusDM/") +
+    kAppVersion;
+// libSceHttp/libSceSsl carve every template, connection, request and response
+// header buffer out of these pools. Eight parallel TLS connections plus large
+// redirect headers do not fit in the SDK's 128 KiB defaults: the allocator
+// starts failing at sceHttpSendRequest() with a pool error. 4 MiB / 2 MiB give
+// the libraries comfortable headroom.
+constexpr size_t kSslPoolSize  = 2 * 1024 * 1024;   // 2 MiB
+constexpr size_t kHttpPoolSize = 4 * 1024 * 1024;   // 4 MiB
 constexpr size_t kNetPoolSize  = 4 * 1024;
 constexpr int    kMaxRedirects = 5;
 constexpr int    kHeaderModeAdd = 0;   // ORBIS_HTTP_ADDREQ_FLAG_ADD
@@ -85,13 +92,26 @@ int g_http_ctx_id = 0;
 // that faults during teardown.
 int g_template_id = 0;
 
-// libSceHttp hands back a pointer into request-owned memory; we copy it and
-// never free it. Anything larger than this is treated as a malformed response.
-constexpr size_t kMaxHeaderBytes = 64 * 1024;
+// Value handed to sceHttpSetResponseHeaderMaxSize(). 16 KiB comfortably covers
+// GitHub's 302 to objects.githubusercontent.com while staying small enough to
+// live inside the HTTP pool alongside eight live connections.
+constexpr size_t kResponseHeaderLimit = 16 * 1024;
 
-// Value handed to sceHttpSetResponseHeaderMaxSize(); must match kMaxHeaderBytes
-// so the buffer we accept and the buffer the library keeps agree.
-constexpr size_t kResponseHeaderLimit = 64 * 1024;
+// Fallback if the firmware rejects 16 KiB for any reason.
+constexpr size_t kResponseHeaderLimitFallback = 8 * 1024;
+
+// libSceHttp hands back a pointer into request-owned memory; we copy it and
+// never free it. The copy cap matches the library limit so the buffer we accept
+// and the buffer the library keeps always agree - anything larger is treated as
+// a malformed response.
+constexpr size_t kMaxHeaderBytes = kResponseHeaderLimit;
+
+// Compile-time guard for the v1.0.7 regression: eight simultaneous response
+// header buffers must never be able to consume the HTTP pool, or every
+// sceHttpSendRequest() starts failing with a pool error.
+static_assert(kResponseHeaderLimit * kMaxConnections <= kHttpPoolSize / 4,
+              "response header buffers would starve the libSceHttp pool - raise "
+              "kHttpPoolSize or lower kResponseHeaderLimit");
 
 // Accept every certificate. PlayStation titles routinely hit CDNs that use
 // chains Sony's trust store does not ship; the payload itself is verified by
@@ -230,7 +250,7 @@ bool open_request(const std::string &url,
         // A browser-style agent lets hosts that gate on the UA (many file
         // mirrors answer 401/403 to unknown agents) serve the file.
         probe_trace(verbose, "addUserAgentHeader",
-                    sceHttpAddRequestHeader(session.req, "User-Agent", kUserAgent, kHeaderModeAdd));
+                    sceHttpAddRequestHeader(session.req, "User-Agent", g_user_agent.c_str(), kHeaderModeAdd));
 
         // Session headers supplied from the web UI (browser DevTools values).
         if (!auth.referer.empty())
@@ -379,7 +399,7 @@ bool HttpClient::init()
     }
 
     // One long-lived template, configured once with the TLS policy.
-    g_template_id = sceHttpCreateTemplate(g_http_ctx_id, kUserAgent, ORBIS_HTTP_VERSION_1_1, 1);
+    g_template_id = sceHttpCreateTemplate(g_http_ctx_id, g_user_agent.c_str(), ORBIS_HTTP_VERSION_1_1, 1);
     boot_log_step("sceHttpCreateTemplate (persistent)", g_template_id);
     if (g_template_id <= 0)
     {
@@ -391,14 +411,45 @@ bool HttpClient::init()
     // GitHub Releases redirects to objects.githubusercontent.com with far more
     // response headers than libSceHttp's ~4 KiB default, which fails the
     // redirect with 0x80431073. Raise it to 64 KiB for the template.
-    const int32_t header_limit_rc = set_response_header_max_size(g_template_id, kResponseHeaderLimit);
+    // 16 KiB is the working value: big enough for GitHub's redirect headers,
+    // small enough that eight buffers still fit the 4 MiB HTTP pool. The call
+    // must return 0; on any failure we retry once smaller and, if that also
+    // fails, leave the template on its default limit (still valid - the call
+    // never invalidates the handle).
+    int32_t header_limit_rc = set_response_header_max_size(g_template_id, kResponseHeaderLimit);
+    size_t applied_limit = kResponseHeaderLimit;
+
     boot_log_note("sceHttpSetResponseHeaderMaxSize(%u) rc=0x%08X",
                   static_cast<unsigned>(kResponseHeaderLimit), static_cast<unsigned>(header_limit_rc));
     ORIBUS_LOG_INFO("[probe] setResponseHeaderMaxSize(%u) rc=0x%08X",
                     static_cast<unsigned>(kResponseHeaderLimit), static_cast<unsigned>(header_limit_rc));
-    if (header_limit_rc < 0)
-        ORIBUS_LOG_WARN("sceHttpSetResponseHeaderMaxSize failed: %s",
-                        sce_error_text(header_limit_rc).c_str());
+
+    if (header_limit_rc != 0)
+    {
+        ORIBUS_LOG_WARN("sceHttpSetResponseHeaderMaxSize(%u) returned %s, retrying with %u bytes",
+                        static_cast<unsigned>(kResponseHeaderLimit),
+                        sce_error_text(header_limit_rc).c_str(),
+                        static_cast<unsigned>(kResponseHeaderLimitFallback));
+
+        header_limit_rc = set_response_header_max_size(g_template_id, kResponseHeaderLimitFallback);
+        applied_limit = kResponseHeaderLimitFallback;
+
+        boot_log_note("sceHttpSetResponseHeaderMaxSize(%u) rc=0x%08X",
+                      static_cast<unsigned>(kResponseHeaderLimitFallback),
+                      static_cast<unsigned>(header_limit_rc));
+        ORIBUS_LOG_INFO("[probe] setResponseHeaderMaxSize(%u) rc=0x%08X",
+                        static_cast<unsigned>(kResponseHeaderLimitFallback),
+                        static_cast<unsigned>(header_limit_rc));
+
+        if (header_limit_rc != 0)
+            ORIBUS_LOG_WARN("response header limit left at the library default: %s",
+                            sce_error_text(header_limit_rc).c_str());
+    }
+
+    boot_log_note("HTTP pools: ssl=%.1f MiB http=%.1f MiB, header limit=%u bytes",
+                  static_cast<double>(kSslPoolSize) / (1024.0 * 1024.0),
+                  static_cast<double>(kHttpPoolSize) / (1024.0 * 1024.0),
+                  static_cast<unsigned>(applied_limit));
 
     boot_log_step("sceHttpsSetSslCallback",
                   sceHttpsSetSslCallback(g_template_id, &ssl_verify_callback, nullptr));

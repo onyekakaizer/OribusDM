@@ -389,17 +389,35 @@ which call was in flight.
 
 `libSceHttp` ships with a ~4 KiB response-header buffer. GitHub Releases answers
 `/releases/download/...` with a 302 to `objects.githubusercontent.com` whose header
-block is considerably larger, which fails the redirect with
-`0x80431073` (`SCE_HTTP_ERROR_TOO_LARGE_RESPONSE_HEADER`). The template therefore
-calls `sceHttpSetResponseHeaderMaxSize(tmpl, 64 * 1024)` right after
-`sceHttpCreateTemplate()`, and the header copy path accepts up to the same 64 KiB.
-The return code is logged (`[probe] setResponseHeaderMaxSize(65536) rc=…`), and the
-error decoder turns any remaining `0x80431073` into
-*"HTTP response headers too large (0x80431073)"* in the job error field.
+block is larger, which fails the redirect with
+`0x80431073` (`SCE_HTTP_ERROR_TOO_LARGE_RESPONSE_HEADER`).
+
+**v1.0.9 sizing.** The header buffer is allocated from the `libSceHttp` pool set up
+by `sceHttpInit()`, so raising the limit without raising the pool starves the
+allocator: v1.0.7 asked for 64 KiB on top of a 128 KiB pool and every
+`sceHttpSendRequest()` began failing with `0x809517D5`. The working configuration is:
+
+| Setting | Value |
+| --- | --- |
+| `sceSslInit` pool | **2 MiB** |
+| `sceHttpInit` pool | **4 MiB** |
+| `sceHttpSetResponseHeaderMaxSize` | **16 KiB** (fallback 8 KiB) |
+
+16 KiB covers GitHub's redirect headers with room to spare while eight live
+response-header buffers use only 128 KiB of the 4 MiB pool. The call's return
+value is checked (`rc == 0` expected); on failure it retries once at 8 KiB and then
+leaves the library default. A `static_assert` fails the build if a future change
+lets the header buffers grow into the pool again.
 
 > The OpenOrbis header declares `sceHttpSetResponseHeaderMaxSize()` as a
-> parameterless `void` stub, so the correctly typed prototype lives in
-> `src/sce_http_extras.cpp`, which does not include `<orbis/Http.h>`.
+> parameterless `void` stub, so the correctly typed prototype
+> (`int32_t (int32_t, size_t)`) lives in `src/sce_http_extras.cpp`, which does not
+> include `<orbis/Http.h>`. The first argument is the template handle and is passed
+> unchanged, so a rejected call can only leave the limit at its previous value -
+> it never invalidates `tmpl`.
+
+The error decoder turns any remaining `0x80431073` into
+*"HTTP response headers too large (0x80431073)"* in the job error field.
 
 ### Three-stage probe
 
