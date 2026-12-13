@@ -355,6 +355,38 @@ void remove_state_file(IdmEngine::Job &job)
         remove_file(job.state_path);
 }
 
+// Durability without stalling the queue: fsync() on a multi-gigabyte package
+// can take seconds and used to freeze the speed readout right at 100%. The
+// sidecar is removed only after a successful sync, so a power loss before it
+// completes leaves a fully-covered .state file that restore_sessions() drops.
+void sync_close_in_background(int fd, const std::string &state_path)
+{
+    if (fd < 0)
+        return;
+
+    auto work = [fd, state_path]() {
+        if (fsync(fd) != 0)
+        {
+            ORIBUS_LOG_WARN("final fsync failed (errno=%d); keeping %s", errno,
+                            state_path.empty() ? "(no sidecar)" : state_path.c_str());
+        }
+        else if (!state_path.empty() && file_exists(state_path))
+        {
+            remove_file(state_path);
+        }
+        close(fd);
+    };
+
+    oribus::Thread thread;
+    if (thread.start("oribus-fsync", work, 128 * 1024))
+    {
+        thread.detach();
+        return;
+    }
+
+    work();
+}
+
 // Fill the job's chunk table from the shared range planner. The cap is normally
 // kMaxConnections, but it is lowered by a throttle demotion and restored from a
 // pre-v1.0.12 state file (which was planned 8-way) so the recorded offsets stay
@@ -1067,6 +1099,15 @@ void IdmEngine::restore_sessions()
                 continue;
             }
 
+            // A sidecar that already covers every byte only survives when the
+            // process died before the background fsync removed it.
+            if (job->total.load() > 0 && job->done.load() >= job->total.load())
+            {
+                ORIBUS_LOG_INFO("dropping completed sidecar %s", state_file.c_str());
+                remove_state_file(*job);
+                continue;
+            }
+
             {
                 std::lock_guard<std::mutex> lock(impl_->mutex);
                 if (impl_->has_path_locked(target_path))
@@ -1494,6 +1535,155 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         }
     };
 
+    enum class ProbeResult
+    {
+        Committed,   // the racer won: it now owns [begin, end)
+        Aborted,     // probe failed or lost the race; the victim is untouched
+        Expired,     // 401/403/410 (or HTML payload): the job latch is set
+        Cancelled,
+        Paused,
+        Failed,      // disk error
+        NotLaunched  // the scheduler refused the probe (slot/victim not ready)
+    };
+
+    // Run one speculative probe (hedge or tail race) in `slot` against
+    // `victim`. The winner is decided by commit_hedge() on the first clean
+    // chunk; every duplicate fails the commit and leaves the victim alone.
+    auto run_probe = [&](int slot, int victim, bool tail_race) -> ProbeResult {
+        if (job->link_expired.load())
+            return ProbeResult::Expired;
+
+        bool launched = false;
+        {
+            std::lock_guard<std::mutex> guard(job->range_mutex);
+            launched = tail_race ? job->ranges.launch_racer(victim, slot)
+                                 : job->ranges.launch_hedge(victim, slot);
+        }
+        if (!launched)
+            return ProbeResult::NotLaunched;
+
+        const std::string &fetch_url =
+            job->resolved_url.empty() ? job->url : job->resolved_url;
+
+        ChunkWriter probe_writer = make_writer(slot);
+        uint64_t begin = 0;
+        uint64_t end = 0;
+        {
+            std::lock_guard<std::mutex> guard(job->range_mutex);
+            begin = job->ranges.claim(slot).begin;
+            end = job->ranges.claim(slot).end;
+        }
+        probe_writer.reset(begin);
+
+        bool committed = false;
+        bool lost_race = false;
+        const DataSink probe_sink = [&](const uint8_t *data, size_t length) -> bool {
+            if (!committed)
+            {
+                // First clean chunk after a 206: only now do we stop the
+                // sluggish socket and promote this racer. If the victim moved
+                // on (or another racer won) the commit is refused and the
+                // probe is abandoned without touching anything.
+                bool promoted = false;
+                {
+                    std::lock_guard<std::mutex> guard(job->range_mutex);
+                    promoted = job->ranges.commit_hedge(slot);
+                }
+                if (!promoted)
+                {
+                    lost_race = true;
+                    return false;
+                }
+                committed = true;
+            }
+            return probe_writer.append(data, length);
+        };
+
+        int status = 0;
+        uint64_t bytes = 0;
+        std::string error;
+        bool range_dropped = false;
+        std::string content_type;
+        bool content_length_known = false;
+        uint64_t content_length = 0;
+        const int64_t request_end = total > 0 ? static_cast<int64_t>(end - 1) : -1;
+
+        const bool ok = HttpClient::fetch(fetch_url, begin, request_end, probe_sink, cancelled,
+                                          &status, &bytes, &error, job->auth(), &range_dropped,
+                                          &content_type, &content_length_known,
+                                          &content_length);
+        const bool flushed = probe_writer.flush();
+
+        if (!committed)
+        {
+            bool payload_invalid = false;
+            if (!http_status_is_link_expired(status) && range_dropped)
+            {
+                bool has_progress = false;
+                {
+                    std::lock_guard<std::mutex> guard(job->range_mutex);
+                    has_progress = job->ranges.total_done() > 0;
+                }
+
+                ResponseMeta meta;
+                meta.status = status;
+                meta.content_type = content_type;
+                meta.content_length_known = content_length_known;
+                meta.content_length = content_length;
+                payload_invalid = response_invalidates_saved_progress(meta, total, has_progress);
+            }
+
+            {
+                std::lock_guard<std::mutex> guard(job->range_mutex);
+                job->ranges.abort_hedge(slot);
+            }
+
+            if (job->cancel_req.load() || !impl_->running.load())
+                return ProbeResult::Cancelled;
+            if (job->pause_req.load())
+                return ProbeResult::Paused;
+
+            // A duplicate that saw the boundary move (or another racer win) is
+            // expected traffic, not a failed connection: close it quietly and
+            // do not park the hedge pool for it.
+            if (lost_race || job->link_expired.load())
+            {
+                ORIBUS_LOG_INFO("%s slot %d lost the race; duplicate closed",
+                                tail_race ? "tail racer" : "hedge", slot);
+                return job->link_expired.load() ? ProbeResult::Expired
+                                                : ProbeResult::Aborted;
+            }
+
+            if (hedge_probe_outcome(status, payload_invalid) ==
+                HedgeProbeOutcome::LatchLinkExpired)
+            {
+                // One expired probe is enough: stop every future steal, hedge
+                // and tail race, and let the authenticated sockets drain.
+                job->link_expired.store(true);
+                job->range_expired.store(true);
+                ORIBUS_LOG_WARN("%s probe for slot %d hit an expired link; "
+                                "latch set, live sockets keep draining",
+                                tail_race ? "tail race" : "hedge", victim);
+                return ProbeResult::Expired;
+            }
+
+            job->hedge_cooldown_until.store(hedge_cooldown_deadline(now_ms()));
+            ORIBUS_LOG_WARN("%s probe for slot %d failed (%s); live socket kept",
+                            tail_race ? "tail race" : "hedge", victim,
+                            error.empty() ? "no data" : error.c_str());
+            return ProbeResult::Aborted;
+        }
+
+        if (!flushed)
+        {
+            note_error("cannot write to " + job->filename);
+            return ProbeResult::Failed;
+        }
+
+        (void)ok;
+        return ProbeResult::Committed;
+    };
+
     // One worker slot: finish the current claim, then either pick up an
     // unowned claim or bisect the largest remaining one.
     auto worker_loop = [&](int slot) -> WorkerCode {
@@ -1502,6 +1692,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         for (;;)
         {
             bool hedged = false;
+            bool needs_race = false;
             uint64_t start = 0;
             bool have_work = false;
             {
@@ -1517,10 +1708,69 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                         return WorkerCode::Ok;
 
                     if (!job->ranges.acquire(slot) && !job->ranges.steal(slot))
-                        return WorkerCode::Ok;
+                    {
+                        // Nothing left to acquire or bisect. In the final
+                        // < 16 MiB stay alive and race the largest remaining
+                        // range instead of parking the socket.
+                        if (tail_race_window(job->link_expired.load(),
+                                             job->ranges.total_remaining()))
+                            needs_race = true;
+                        else
+                            return WorkerCode::Ok;
+                    }
                 }
                 start = job->ranges.position(slot);
                 have_work = job->ranges.remaining(slot) > 0;
+            }
+
+            if (needs_race)
+            {
+                int victim = -1;
+                {
+                    std::lock_guard<std::mutex> guard(job->range_mutex);
+                    if (job->ranges.count() == 0)
+                        return WorkerCode::Ok;
+                    victim = job->ranges.tail_race_victim();
+                }
+
+                if (victim >= 0)
+                {
+                    const ProbeResult probe = run_probe(slot, victim, true);
+                    switch (probe)
+                    {
+                    case ProbeResult::Committed:
+                        continue;   // the slot now owns the remainder
+                    case ProbeResult::Failed:
+                        return WorkerCode::Failed;
+                    case ProbeResult::Cancelled:
+                        return WorkerCode::Cancelled;
+                    case ProbeResult::Paused:
+                        return WorkerCode::Paused;
+                    case ProbeResult::Expired:
+                        return WorkerCode::Ok;
+                    case ProbeResult::NotLaunched:
+                    case ProbeResult::Aborted:
+                        break;
+                    }
+                }
+
+                if (job->cancel_req.load() || !impl_->running.load())
+                    return WorkerCode::Cancelled;
+                if (job->pause_req.load())
+                    return WorkerCode::Paused;
+                if (job->link_expired.load())
+                    return WorkerCode::Ok;
+
+                {
+                    std::lock_guard<std::mutex> guard(job->range_mutex);
+                    if (job->ranges.count() == 0)
+                        return WorkerCode::Ok;
+                }
+
+                // Every racer slot is taken or the race was just lost: remain
+                // available for the tail instead of tearing the thread down.
+                sceKernelUsleep(50 * 1000);
+                continue;
             }
 
             // reset() re-reads the claim boundary, so it must run outside the
@@ -1586,6 +1836,45 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             const int victim = hedge_request[reserve_index].exchange(-1);
             if (victim < 0)
             {
+                // In the final < 16 MiB a reserve is a racer too rather than
+                // idling until the next straggler probe.
+                if (tail_race_window(job->link_expired.load(),
+                                     job->ranges.total_remaining()))
+                {
+                    int candidate = -1;
+                    {
+                        std::lock_guard<std::mutex> guard(job->range_mutex);
+                        candidate = job->ranges.tail_race_victim();
+                    }
+
+                    if (candidate >= 0)
+                    {
+                        const ProbeResult probe = run_probe(slot, candidate, true);
+                        if (probe == ProbeResult::Committed)
+                        {
+                            const WorkerCode code = worker_loop(slot);
+                            if (code != WorkerCode::Ok)
+                                return code;
+                        }
+                        else if (probe == ProbeResult::Failed)
+                        {
+                            return WorkerCode::Failed;
+                        }
+                        else if (probe == ProbeResult::Cancelled)
+                        {
+                            return WorkerCode::Cancelled;
+                        }
+                        else if (probe == ProbeResult::Paused)
+                        {
+                            return WorkerCode::Paused;
+                        }
+                        else if (probe == ProbeResult::Expired)
+                        {
+                            return WorkerCode::Ok;
+                        }
+                    }
+                }
+
                 sceKernelUsleep(100 * 1000);
                 continue;
             }
@@ -1596,125 +1885,31 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 continue;
             }
 
-            bool launched = false;
-            {
-                std::lock_guard<std::mutex> guard(job->range_mutex);
-                launched = job->ranges.launch_hedge(victim, slot);
-            }
-            if (!launched)
-            {
-                reserve_busy[reserve_index].store(false);
-                continue;
-            }
-
-            const std::string &fetch_url = job->resolved_url.empty() ? job->url : job->resolved_url;
-            ChunkWriter probe_writer = make_writer(slot);
-            uint64_t begin = 0;
-            uint64_t end = 0;
-            {
-                std::lock_guard<std::mutex> guard(job->range_mutex);
-                begin = job->ranges.claim(slot).begin;
-                end = job->ranges.claim(slot).end;
-            }
-            probe_writer.reset(begin);
-
-            bool committed = false;
-            const DataSink probe_sink = [&](const uint8_t *data, size_t length) -> bool {
-                if (!committed)
-                {
-                    // First clean chunk after a 206: only now do we stop the
-                    // sluggish socket and promote the reserve. If the victim
-                    // moved on while we connected, the commit is refused and
-                    // the probe is abandoned without touching anything.
-                    bool promoted = false;
-                    {
-                        std::lock_guard<std::mutex> guard(job->range_mutex);
-                        promoted = job->ranges.commit_hedge(slot);
-                    }
-                    if (!promoted)
-                        return false;
-                    committed = true;
-                }
-                return probe_writer.append(data, length);
-            };
-
-            int status = 0;
-            uint64_t bytes = 0;
-            std::string error;
-            bool range_dropped = false;
-            std::string content_type;
-            bool content_length_known = false;
-            uint64_t content_length = 0;
-            const int64_t request_end = total > 0 ? static_cast<int64_t>(end - 1) : -1;
-
-            const bool ok = HttpClient::fetch(fetch_url, begin, request_end, probe_sink, cancelled,
-                                              &status, &bytes, &error, job->auth(),
-                                              &range_dropped, &content_type,
-                                              &content_length_known, &content_length);
-            const bool flushed = probe_writer.flush();
-
-            if (!committed)
-            {
-                // The probe never proved itself: undo it and leave the live
-                // socket (and its claim) exactly as it was.
-                bool payload_invalid = false;
-                if (!http_status_is_link_expired(status) && range_dropped)
-                {
-                    bool has_progress = false;
-                    {
-                        std::lock_guard<std::mutex> guard(job->range_mutex);
-                        has_progress = job->ranges.total_done() > 0;
-                    }
-
-                    ResponseMeta meta;
-                    meta.status = status;
-                    meta.content_type = content_type;
-                    meta.content_length_known = content_length_known;
-                    meta.content_length = content_length;
-                    payload_invalid = response_invalidates_saved_progress(meta, total, has_progress);
-                }
-
-                {
-                    std::lock_guard<std::mutex> guard(job->range_mutex);
-                    job->ranges.abort_hedge(slot);
-                }
-
-                if (hedge_probe_outcome(status, payload_invalid) ==
-                    HedgeProbeOutcome::LatchLinkExpired)
-                {
-                    // One expired probe is enough: stop every future steal and
-                    // hedge, and let the authenticated sockets drain.
-                    job->link_expired.store(true);
-                    job->range_expired.store(true);
-                    ORIBUS_LOG_WARN("hedge probe for slot %d hit an expired link; "
-                                    "latch set, live sockets keep draining", victim);
-                }
-                else
-                {
-                    job->hedge_cooldown_until.store(hedge_cooldown_deadline(now_ms()));
-                    ORIBUS_LOG_WARN("hedge probe for slot %d failed (%s); live socket kept",
-                                    victim, error.empty() ? "no data" : error.c_str());
-                }
-
-                reserve_busy[reserve_index].store(false);
-                continue;
-            }
-
-            if (!flushed)
-            {
-                note_error("cannot write to " + job->filename);
-                return WorkerCode::Failed;
-            }
-
-            (void)ok;
-
-            // The reserve now owns the claim. If the probe fetch ended early,
-            // worker_loop resumes from the committed position with retries.
-            const WorkerCode code = worker_loop(slot);
-            if (code != WorkerCode::Ok)
-                return code;
-
+            const ProbeResult probe = run_probe(slot, victim, false);
             reserve_busy[reserve_index].store(false);
+
+            switch (probe)
+            {
+            case ProbeResult::Committed:
+            {
+                // The reserve now owns the claim. If the probe fetch ended
+                // early, worker_loop resumes from the committed position.
+                const WorkerCode code = worker_loop(slot);
+                if (code != WorkerCode::Ok)
+                    return code;
+                break;
+            }
+            case ProbeResult::Failed:
+                return WorkerCode::Failed;
+            case ProbeResult::Cancelled:
+                return WorkerCode::Cancelled;
+            case ProbeResult::Paused:
+                return WorkerCode::Paused;
+            case ProbeResult::Expired:
+            case ProbeResult::Aborted:
+            case ProbeResult::NotLaunched:
+                break;
+            }
         }
     };
 
@@ -1943,17 +2138,10 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                                             pool_average))
                         continue;
 
-                    bool already_racing = false;
-                    for (int r = kFirstReserveSlot; r <= kLastReserveSlot; ++r)
-                    {
-                        const RangeClaim &reserve = job->ranges.claim(r);
-                        if (reserve.probing && reserve.hedge_victim == slot)
-                        {
-                            already_racing = true;
-                            break;
-                        }
-                    }
-                    if (already_racing)
+                    // Any probing socket on this victim (reserve hedge or a
+                    // primary tail racer) already covers it; adding another
+                    // would exceed the four-racer tail cap.
+                    if (job->ranges.racers_on(slot) > 0)
                         continue;
 
                     int insert = straggler_count;
@@ -2154,16 +2342,18 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         ORIBUS_LOG_WARN("ftruncate(%llu) failed for %s", static_cast<unsigned long long>(total),
                         job->filename.c_str());
 
-    fsync(fd);
-    close(fd);
-
     if (total == 0)
         job->total.store(done);
 
-    remove_state_file(*job);
+    // Publish the finished metrics before the durability sync: the last
+    // ChunkWriter flushes are already on disk, and a full-file fsync must not
+    // make the last 0.1% look like a speed drop.
+    job->done.store(total > 0 ? total : done);
+    job->speed.store(0.0);
     job->error.clear();
     job->set_state(JobState::Completed);
-    job->speed.store(0.0);
+
+    sync_close_in_background(fd, job->state_path);
 
     ORIBUS_LOG_INFO("job %llu complete: %s (%s)", static_cast<unsigned long long>(job->id),
                     job->path.c_str(), format_bytes(done).c_str());

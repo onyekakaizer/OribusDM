@@ -3,7 +3,7 @@
  *
  * The engine starts with kMaxConnections claims tiling the file. Each claim is
  * owned by one worker slot (0..15 primary, 16..19 reserve hedge). When a worker
- * finishes its claim it may bisect the largest remaining claim (>= 2 MiB) and
+ * finishes its claim it may bisect the largest remaining claim (>= 512 KiB) and
  * take the upper half; the victim keeps its socket and simply stops at the new
  * boundary.
  *
@@ -11,6 +11,12 @@
  * the slow socket keeps running. The claim is only committed (victim clamped,
  * reserve promoted) after the probe has delivered its first chunk; a failed
  * probe leaves the victim untouched.
+ *
+ * In the final < 16 MiB, when no idle worker can bisect anything, the same
+ * probing mechanism is reused by any idle slot: up to four sockets (the victim
+ * plus three racers) race the largest remaining range, and commit_hedge() lets
+ * exactly one of them take over. Every duplicate observes the moved boundary
+ * and aborts without counting its bytes twice.
  *
  * All mutating operations are meant to be called under the engine's
  * range_mutex. The type itself is plain data so the arithmetic can be unit
@@ -33,10 +39,20 @@
 namespace oribus {
 
 // A worker only steals a meaningful tail; below this it is not worth the
-// request setup. 2 MiB (down from 4 MiB in v1.0.18) keeps every primary stream
-// busy right up to 100% instead of leaving a worker idle at the end of a large
-// download.
-constexpr uint64_t kStealMinBytes = 2ULL * 1024 * 1024;
+// request setup. 512 KiB (down from 2 MiB in v1.0.20) is exactly one full
+// lock-free write-coalescer flush, so finished workers keep bisecting almost to
+// the last byte instead of parking next to a sub-2 MiB tail.
+constexpr uint64_t kStealMinBytes = 512ULL * 1024;
+
+// Hedged straggler replacement is still only worth a fresh connection with at
+// least 2 MiB to cover; the 512 KiB steal floor is deliberately lower.
+constexpr uint64_t kHedgeMinBytes = 2ULL * 1024 * 1024;
+
+// Tail duplication: once the whole job has less than this left and no idle
+// worker can bisect anything, up to kTailRaceMaxRacers sockets race the largest
+// remaining range and only the first one to deliver commits progress.
+constexpr uint64_t kTailRaceRemainingBytes = 16ULL * 1024 * 1024;
+constexpr int kTailRaceMaxRacers = 4;
 
 // Reserve hedge pool: the last kReserveSlots slots never tile the file on a
 // fresh plan; they exist to race a slow primary's socket. Four reserves let
@@ -51,7 +67,7 @@ static_assert(kFirstReserveSlot == 16 && kLastReserveSlot == 19,
 //----------------------------------------------------------------------------
 // The monitor samples each live worker's position and keeps a rolling speed
 // window. A worker is replaced once its windowed speed falls under 60% of the
-// active pool's per-worker average with at least kStealMinBytes left, and never
+// active pool's per-worker average with at least kHedgeMinBytes left, and never
 // during the first 2 seconds of the job (connection setup is not a straggler).
 // A reserve whose probe fails is parked for 2 seconds so a flapping CDN does not
 // burn a slot per monitor tick; a probe that returns 401/403/410 latches
@@ -85,8 +101,17 @@ inline bool hedge_is_straggler(double worker_bps, double pool_average_bps)
 inline bool hedge_is_candidate(bool window_ready, uint64_t remaining, double worker_bps,
                                double pool_average_bps)
 {
-    return window_ready && remaining >= kStealMinBytes &&
+    return window_ready && remaining >= kHedgeMinBytes &&
            hedge_is_straggler(worker_bps, pool_average_bps);
+}
+
+// An idle worker may only join the tail race while the whole job is small and
+// the link has not been latched. The engine checks this before calling
+// tail_race_victim()/launch_racer().
+inline bool tail_race_window(bool link_expired, uint64_t total_remaining)
+{
+    return !link_expired && total_remaining > 0 &&
+           total_remaining < kTailRaceRemainingBytes;
 }
 
 inline uint64_t hedge_cooldown_deadline(uint64_t now)
@@ -185,6 +210,56 @@ public:
             if (claims_[i].owner >= 0 && !claims_[i].probing && remaining(i) > 0)
                 ++n;
         return n;
+    }
+
+    // Live unread bytes. Probing racers overlap a victim, so they are excluded
+    // to avoid double-counting the same byte range.
+    uint64_t total_remaining() const
+    {
+        uint64_t total = 0;
+        for (int i = 0; i < kMaxWorkers; ++i)
+        {
+            if (!claims_[i].probing)
+                total += remaining(i);
+        }
+        return total;
+    }
+
+    // Speculative racers currently probing `victim` (the victim's own socket is
+    // not included).
+    int racers_on(int victim) const
+    {
+        int count = 0;
+        for (int i = 0; i < kMaxWorkers; ++i)
+            if (claims_[i].probing && claims_[i].hedge_victim == victim)
+                ++count;
+        return count;
+    }
+
+    // The largest active range that can still take another racer while the job
+    // is below the tail threshold. Returns -1 when nothing is eligible.
+    int tail_race_victim() const
+    {
+        int best = -1;
+        uint64_t best_remaining = 0;
+
+        for (int i = 0; i < kMaxWorkers; ++i)
+        {
+            if (claims_[i].owner < 0 || claims_[i].probing)
+                continue;
+            const uint64_t left = remaining(i);
+            if (left == 0)
+                continue;
+            if (racers_on(i) >= kTailRaceMaxRacers - 1)
+                continue;
+            if (left > best_remaining)
+            {
+                best_remaining = left;
+                best = i;
+            }
+        }
+
+        return best;
     }
 
     // Fresh plan: `connections` claims tiling [0, total). total == 0 means an
@@ -394,13 +469,39 @@ public:
             !hedge_slot_is_reserve(reserve))
             return false;
         if (remaining(reserve) > 0 || claims_[victim].owner < 0 ||
-            claims_[victim].probing || remaining(victim) < kStealMinBytes)
+            claims_[victim].probing || remaining(victim) < kHedgeMinBytes)
             return false;
 
         const uint64_t pos = position(victim);
         claims_[reserve] = RangeClaim{pos, claims_[victim].end, 0, reserve, true, victim};
         claims_[reserve].hedge_victim_begin = claims_[victim].begin;
         claims_[reserve].hedge_victim_end = claims_[victim].end;
+        return true;
+    }
+
+    // Speculative tail racer: any idle slot (primary or reserve) may duplicate
+    // the victim's current position. Up to kTailRaceMaxRacers sockets race the
+    // range (the victim plus this many probes); commit_hedge() still decides the
+    // single winner and aborts every duplicate.
+    bool launch_racer(int victim, int slot)
+    {
+        if (total_ == 0 || victim < 0 || slot < 0 || victim >= kMaxWorkers ||
+            slot >= kMaxWorkers || victim == slot)
+            return false;
+        if (total_remaining() >= kTailRaceRemainingBytes)
+            return false;
+        if (remaining(slot) > 0 || claims_[slot].probing)
+            return false;   // the racer slot must be idle
+        if (claims_[victim].owner < 0 || claims_[victim].probing ||
+            remaining(victim) == 0)
+            return false;
+        if (racers_on(victim) >= kTailRaceMaxRacers - 1)
+            return false;
+
+        const uint64_t pos = position(victim);
+        claims_[slot] = RangeClaim{pos, claims_[victim].end, 0, slot, true, victim};
+        claims_[slot].hedge_victim_begin = claims_[victim].begin;
+        claims_[slot].hedge_victim_end = claims_[victim].end;
         return true;
     }
 
@@ -442,8 +543,11 @@ public:
 
     void abort_hedge(int reserve)
     {
-        if (hedge_slot_is_reserve(reserve))
-            claims_[reserve] = RangeClaim{};
+        // Any slot may host a probe now (tail racers can be primary slots), but
+        // never clear a live (non-probing) claim.
+        if (reserve < 0 || reserve >= kMaxWorkers || !claims_[reserve].probing)
+            return;
+        claims_[reserve] = RangeClaim{};
     }
 
     // Mark a claim finished and fold it into the completed set.

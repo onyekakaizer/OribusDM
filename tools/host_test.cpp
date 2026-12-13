@@ -669,20 +669,23 @@ void test_range_scheduler()
     check(s.remaining(0) == 25 * mib && s.remaining(1) == 25 * mib,
           "both halves have work");
 
-    // 2 MiB threshold (v1.0.19): every stream keeps working closer to 100%.
-    check(kStealMinBytes == 2 * mib, "work-stealing minimum split is 2 MiB");
+    // 512 KiB threshold (v1.0.21): one full write-coalescer flush.
+    check(kStealMinBytes == 512 * 1024, "work-stealing minimum split is 512 KiB");
 
     RangeScheduler below;
-    below.reset(7 * mib / 2, 2);          // 1.75 MiB per claim
-    below.set_done(0, 7 * mib / 2);
+    below.reset(1023 * 1024, 2);          // 511.5 KiB per claim
+    below.set_done(0, 1023 * 1024);
     below.complete(0);
-    check(!below.steal(0), "steal refuses a span below 2 MiB");
+    check(!below.steal(0), "steal refuses a span below 512 KiB");
 
     RangeScheduler edge;
-    edge.reset(4 * mib, 2);
-    edge.set_done(0, 2 * mib);
+    edge.reset(1024 * 1024, 2);           // 512 KiB per claim
+    edge.set_done(0, 512 * 1024);
     edge.complete(0);
-    check(edge.steal(0), "steal accepts exactly 2 MiB");
+    check(edge.steal(0), "steal accepts exactly 512 KiB");
+    check(edge.claim(1).end == 768 * 1024, "a 512 KiB victim is bisected at the midpoint");
+    check(edge.claim(0).begin == 768 * 1024 && edge.claim(0).end == 1024 * 1024,
+          "the thief takes the upper 256 KiB");
 
     // Hedge: connect first, commit only on success.
     RangeScheduler h;
@@ -1016,12 +1019,15 @@ void test_hedge_policy()
     check(!hedge_is_straggler(8.0 * static_cast<double>(mib), pool),
           "a stream above the threshold is kept");
 
+    check(kHedgeMinBytes == 2 * mib, "hedge replacement still needs 2 MiB");
     check(hedge_is_candidate(true, 2 * mib, 1.0 * static_cast<double>(mib), pool),
           "a slow window with 2 MiB left is replaceable");
     check(!hedge_is_candidate(false, 2 * mib, 1.0 * static_cast<double>(mib), pool),
           "a worker without a full window is never judged");
     check(!hedge_is_candidate(true, 2 * mib - 1, 1.0 * static_cast<double>(mib), pool),
           "below 2 MiB remaining there is nothing worth replacing");
+    check(!hedge_is_candidate(true, kStealMinBytes, 1.0 * static_cast<double>(mib), pool),
+          "a 512 KiB tail is raced, not hedged");
 
     // 2 s cooldown after a failed probe, single-strike latch on 401/403/410.
     check(kHedgeCooldownMs == 2000, "failed-probe cooldown is 2 seconds");
@@ -1954,6 +1960,73 @@ void test_storage_diag()
     check(failed_text.size() < 240, "diagnostics stay concise");
 }
 
+void test_tail_race()
+{
+    printf("[tail-race]\n");
+    const uint64_t mib = 1024 * 1024;
+    const uint64_t kib = 1024;
+
+    // Policy gates.
+    check(kTailRaceRemainingBytes == 16 * mib, "tail racing starts under 16 MiB");
+    check(kTailRaceMaxRacers == 4, "at most four sockets race one range");
+    check(tail_race_window(false, 15 * mib), "15 MiB left opens the tail window");
+    check(!tail_race_window(false, 16 * mib), "exactly 16 MiB is not the tail yet");
+    check(!tail_race_window(false, 0), "an empty job has no tail");
+    check(!tail_race_window(true, 8 * mib), "the link-expired latch disables tail racing");
+
+    // 8 MiB job: the first claim is complete, the second is 1 MiB from done.
+    RangeScheduler s;
+    s.reset(8 * mib, 2);
+    s.set_done(0, 4 * mib);
+    s.complete(0);
+    s.set_done(1, 3 * mib);
+    check(s.total_remaining() == 1 * mib, "total_remaining sums the live claims");
+    check(s.tail_race_victim() == 1, "the largest remaining range is the victim");
+
+    // Up to four sockets total: the victim plus three racers.
+    check(s.launch_racer(1, 2), "primary slot 2 may race the tail");
+    check(s.launch_racer(1, 3), "primary slot 3 may race the tail");
+    check(s.launch_racer(1, 4), "primary slot 4 may race the tail");
+    check(s.racers_on(1) == 3, "three duplicate racers are active");
+    check(!s.launch_racer(1, 5), "a fifth socket on the same range is refused");
+    check(s.total_remaining() == 1 * mib, "probing racers are excluded from the total");
+    check(!s.launch_racer(1, 0), "an active slot cannot become a racer");
+    check(!s.launch_racer(1, 1), "the victim cannot race itself");
+
+    // First winner takes over, losers abort without touching the victim.
+    const uint64_t victim_position = s.position(1);   // 7 MiB
+    const uint64_t old_end = s.claim(1).end;          // 8 MiB
+    check(victim_position == 7 * mib && old_end == 8 * mib, "victim range setup");
+
+    check(s.commit_hedge(2), "the first racer to deliver wins");
+    check(s.claim(1).end == victim_position, "the victim stops at the racer's start");
+    check(s.claim(1).done == 3 * mib, "victim progress is capped, not duplicated");
+    check(!s.commit_hedge(3), "the second racer loses");
+    check(!s.commit_hedge(4), "the third racer loses");
+    s.abort_hedge(3);
+    s.abort_hedge(4);
+    check(s.claim(3).owner == -1 && s.claim(4).owner == -1, "losers release their slots");
+    check(s.total_done() == 7 * mib, "a lost racer never double-counts progress");
+
+    s.set_done(2, 512 * kib);
+    check(s.total_done() == 7 * mib + 512 * kib, "the winner's bytes count exactly once");
+    check(s.position(2) == victim_position + 512 * kib,
+          "the winner advances the claimed offset");
+    check(s.remaining(2) == 512 * kib, "512 KiB of the raced range is left");
+
+    // A job above the tail threshold never races.
+    RangeScheduler big;
+    big.reset(64 * mib, 2);
+    check(!big.launch_racer(0, 2), "no tail racing while more than 16 MiB remains");
+
+    // A victim with nothing left cannot be raced.
+    RangeScheduler done;
+    done.reset(1 * mib, 1);
+    done.set_done(0, 1 * mib);
+    done.complete(0);
+    check(done.tail_race_victim() == -1, "a finished job has no tail victim");
+}
+
 void test_ps4_statfs_abi()
 {
     printf("[ps4-statfs]\n");
@@ -2601,6 +2674,7 @@ int main(int argc, char **argv)
     test_range_scheduler();
     test_range_state();
     test_link_latch();
+    test_tail_race();
     test_chunk_writer();
     test_redirects();
     test_pkg_header_parsing();

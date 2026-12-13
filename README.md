@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 16-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.20`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.21`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 687](https://img.shields.io/badge/host%20tests-700%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.20-4C8DFF)
+![Host tests: 720](https://img.shields.io/badge/host%20tests-733%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.21-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -44,6 +44,7 @@ GoldHEN's package installer already watches.
 | --- | --- |
 | Parallel ranged downloads | **16 primary** `Range:` streams + **4 hedged reserves** (20 connections max), re-split on completion |
 | Straggler handling | after 2 s, any stream under 60% of the 2 s pool average is raced by one of four reserves; throttled streams are replaced in ~2-3 s |
+| Tail end | steals continue down to **512 KiB**; below 16 MiB remaining, up to **4 sockets** race the largest range and only the first delivery commits |
 | Disk I/O | **256 KiB** `sceHttpReadData` chunks feeding a **512 KiB** lock-free arena, one positional `pwrite()` per flush (`ChunkWriter`) |
 | Pre-allocation | `ftruncate()` reserves the extent before the first byte |
 | Free-space guard | `fstatfs()`/`getfsstat()` pre-flight with a **64 MiB** safety margin |
@@ -127,17 +128,17 @@ it always terminates. A 429 on a single stream is a real rate limit and fails
 normally. The equivalent `8 → 4 → 1` and `12 → 6 → 3 → 1` ladders still apply to a
 job restored from an older sidecar.
 
-### Work stealing and hedged reserves (v1.0.19)
+### Work stealing, hedged reserves and tail duplication
 
 A fixed 16-way split is only optimal while every stream runs at the same speed.
 Two mechanisms adapt to stragglers without ever risking a live socket:
 
 * **Work stealing.** When a worker finishes its range it finds the active claim
-  with the largest unread span. If at least **2 MiB** remain, it bisects that span
-  at the midpoint, clamps the victim's `end` (the victim's socket stays open and
-  simply stops at the new boundary) and takes the upper half. The lower threshold
-  keeps all 16 streams working right up to 100% instead of parking a worker next
-  to a sub-4 MiB tail.
+  with the largest unread span. If at least **512 KiB** remain (one full write
+  coalescer flush), it bisects that span at the midpoint, clamps the victim's
+  `end` (the victim's socket stays open and simply stops at the new boundary) and
+  takes the upper half. The 512 KiB floor keeps all 16 streams working almost to
+  the last byte instead of parking workers next to a 2 MiB tail.
 * **Hedged reserve (16 + 4).** After a **2 s** warmup, every worker whose rolling
   **2 s** speed is below **60%** of the active pool's per-worker average (with at
   least **2 MiB** left) gets a reserve probe: a fresh request at its current
@@ -152,8 +153,17 @@ Two mechanisms adapt to stragglers without ever risking a live socket:
   victim still owns the same claim, so a worker that finished and moved on during
   the probe can never be clamped by mistake. Together, warmup + one window means
   a throttled stream is normally replaced within **2-3 seconds**.
+* **Tail duplication (< 16 MiB).** When no idle worker can acquire or bisect
+  anything and the whole job has less than **16 MiB** left, any idle slot (primary
+  or reserve) may race the largest remaining range. Up to **four sockets** total
+  (the owner plus three racers) request from the same current offset; the first
+  one to deliver a clean chunk wins `commit_hedge()`, clamps the owner and takes
+  the remainder. Every duplicate observes the moved boundary and aborts without
+  writing or counting its bytes twice. A latched/expired link disables the whole
+  mechanism, exactly like hedges.
 * **Single-strike latch.** The first `401`/`403`/`410` (or an expired `200`
-  mismatch) on a steal or a hedge flips a job-wide `link_expired` latch. A
+  mismatch) on a steal, a hedge or a tail racer flips a job-wide `link_expired`
+  latch. A
   stolen span is handed back to the victim by extending its end when it is still
   connected; otherwise the span stays unowned in `.state`. The thief or reserve
   retires without a retry, and no further steal or hedge request is issued — the
@@ -185,6 +195,15 @@ per flush:
   as if it were a network hiccup;
 * the pending batch is flushed on pause/cancel paths too, so a resumed download
   never re-fetches data it already paid for.
+
+The final durability step is also off the queue thread: once every worker has
+flushed and the size is exact, the job publishes its completion metrics and
+`Completed` state immediately, then a small background thread does the
+`fsync()`/`close()` (and removes the `.state` sidecar on success). A 36 GB
+`fsync()` can take seconds, and doing it before the metrics used to make the
+speed readout collapse right at 100%. A sidecar left behind by a crash before
+that sync is detected on the next boot and discarded, because it already covers
+every byte.
 
 ### Extent pre-allocation
 
@@ -437,7 +456,7 @@ download cannot be deleted.
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.20.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.21.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -476,7 +495,7 @@ make distclean && make release
 ```
 
 `make release` produces `OribusDM.pkg` and a versioned snapshot at
-`releases/OribusDM-v1.0.20.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.21.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -492,7 +511,8 @@ Other useful targets: `make assets` (regenerate `icon0`/`pic0`/`pic1`),
 ### Host test suite
 
 The console-independent logic — PKG header/SFO parsing, the pull/push stream
-relay, BGFT install-state mapping, the 35 ms stagger and retry jitter, `storage_diag`
+relay, BGFT install-state mapping, the 35 ms stagger and retry jitter, 512 KiB
+bisection and tail duplication, `storage_diag`
 formatting, range partitioning, hedge policy, the 512 KiB coalescer, redirect
 resolution, the HTML-for-binary guard, log tailing, saved-file sizes, `getfsstat`
 mount matching, the state codec, URL sanitising, request framing, archive
@@ -506,8 +526,8 @@ extraction and free-space policy — builds and runs on a workstation under
 /tmp/oribus_host_test
 ```
 
-**700 assertions across 32 host test groups.** Without an archive fixture the
-extraction group is skipped (687 assertions); to run all of them, generate the
+**733 assertions across 33 host test groups.** Without an archive fixture the
+extraction group is skipped (720 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash
