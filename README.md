@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 24-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.25`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.26`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 1007](https://img.shields.io/badge/host%20tests-1020%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.25-4C8DFF)
+![Host tests: 1060](https://img.shields.io/badge/host%20tests-1073%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.26-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -36,6 +36,11 @@ GoldHEN's package installer already watches.
 * **Two first-class interfaces** — a DualShock 4 dashboard on the TV and a
   responsive web UI at `http://<PS4-IP>:8080`, including **Pause / Resume /
   Cancel** on every job card.
+* **One-click saved-package install** — every `.pkg` in the saved-files list has
+  an **Install** button; the console's own BGFT task starts immediately, even
+  mid-game through the background plugin.
+* **Auto-Install Completed PKGs** — a persisted toggle on `:8080` hands each
+  newly finished package straight to the PS4 installer and shows a system toast.
 * **A companion GoldHEN background plugin** — `OribusDM.prx` keeps downloading
   while you play a PS4 game, and the `.pkg` app automatically installs it and
   turns into a live TV client of the running plugin.
@@ -65,6 +70,8 @@ GoldHEN's package installer already watches.
 | Auto-install | the `.pkg` copies its bundled plugin to `/data/GoldHEN/plugins/OribusDM.prx` only when missing/byte-different, then idempotently ensures it is listed once under `[default]` in `plugins.ini` |
 | TV client mode | if the plugin already serves `127.0.0.1:8080`, the app polls `/api/status` and forwards controls instead of starting a second engine |
 | Remote controls | browser **Pause / Resume / Cancel** on every job card via `POST /api/{pause,resume,cancel}` |
+| Saved-file install | **Install** on any saved `.pkg` via `POST /api/install`; BGFT's `RegisterTaskByStorageEx` installs the existing file without a second copy |
+| Auto-install | persisted **Auto-Install Completed PKGs** toggle (`/data/pkg/.oribusdm.conf`); completed packages are handed to BGFT once and announced with a toast |
 | Startup/retry | worker connects staggered by **35 ms** per slot and retries jittered by `(slot * 37) % 150 ms` to avoid `0x804101C9` bursts |
 | Session-gated hosts | custom `Referer` / `Cookie` injection on probe and chunks |
 | Archives | streaming ZIP extraction on console (zip-slip safe) |
@@ -526,6 +533,8 @@ same network, paste direct links, and tap **Download on PS4**.
 | `POST /api/pause` | pause a job (`{"job_id":7}`); returns the updated job status JSON |
 | `POST /api/resume` | resume a paused / link-expired / failed job, preserving its offsets |
 | `POST /api/cancel` | cancel a job and remove its partial file + `.state` sidecar |
+| `POST /api/install` | install an existing `.pkg` from `/data/pkg/` or a USB save root (`{"path":...}` / `{"filename":...}`); rejects traversal/outside roots with 400 and missing files with 404 |
+| `POST /api/settings` | persist `{"auto_install_pkgs":true}`; `/api/auto-install` is an alias and `{"enabled":...}` is accepted |
 | `POST /api/refresh` | replace an expired URL on a settled job, preserving offsets |
 | `POST /api/hot-refresh` | rotate the URL/headers of an actively Downloading job in place; drains healthy sockets, wakes parked workers, clears `link_expired` |
 | `GET /api/files` | saved files + real free space + downloaded bytes for active jobs |
@@ -557,7 +566,11 @@ card accepts a drag-and-drop (or file picker) package: it shows throughput,
 percentage and the console installation state, and warns that the tab must stay
 open until the install completes. The saved-files card lists
 every regular file in the folder, surfaces orphaned `.state` sidecars, and shows
-**Cancel & delete** for live jobs and **Delete** for everything else. Completed
+**Cancel & delete** for live jobs, **Install** for every finished `.pkg`, and
+**Delete** for everything else. The **Install** button shows `Queuing…` while the
+request is in flight and `Queued` once BGFT accepted the task. The storage strip
+also carries the **Auto-install PKGs: ON/OFF** toggle; its state comes from
+`/api/status` and survives restarts via `/data/pkg/.oribusdm.conf`. Completed
 files report their true `st_size`; an active download — whose destination is
 sparse-preallocated to its final length — reports the bytes actually downloaded
 ("12.4 MB of 1.8 GB"). A **View** button next to `oribusdm.log` opens the log
@@ -600,8 +613,9 @@ so the fix is visible on the TV before the transfer stalls.
 
 ## Background plugin — downloads while a game runs
 
-The standalone app is still the primary interface, but v1.0.25 adds a companion
-GoldHEN plugin: **`releases/OribusDM.prx`**. Loaded by GoldHEN into SceShellUI, it
+The standalone app is still the primary interface, but v1.0.25 introduced a
+companion GoldHEN plugin: **`releases/OribusDM.prx`** (v1.0.26 extends it with
+saved-package installs and Auto-Install). Loaded by GoldHEN into SceShellUI, it
 runs the same `IdmEngine` and `WebPasteServer` (`:8080`) on a background pthread,
 so a multi-gigabyte download continues while a PS4 game owns the foreground.
 
@@ -657,6 +671,19 @@ acquires the lock and falls back to its own engine automatically.
   `src/ui.cpp`, `src/system_events.cpp` and `src/system_service.cpp`; it links no
   SDL2, VideoOut or Pad code.
 
+### Saved-package installs and Auto-Install in the plugin
+
+The plugin hosts the same installer path as the app. `POST /api/install` parses
+the saved package header, resolves it strictly against the console save roots,
+and calls BGFT's `sceBgftServiceIntDownloadRegisterTaskByStorageEx` (resolved
+dynamically from `libSceBgft.sprx`) so the existing file is installed in place —
+no loopback relay and no second copy. If the StorageEx registrar is unavailable,
+the debug registrar is tried. The Auto-Install toggle is persisted in
+`/data/pkg/.oribusdm.conf`, restored by `IdmEngine::start()`, and exposed in
+`/api/status`; a completed `.pkg` triggers the hook exactly once, then a PS4
+toast announces `Installing <filename>...`. Both paths run while a game is in
+the foreground because the PRX owns the BGFT handles inside SceShellUI.
+
 Build it with `make plugin` (outputs `releases/OribusDM.prx`). Enable plugin
 loading in GoldHEN's Plugins menu; the auto-installed `plugins.ini` entry is
 enough.
@@ -665,7 +692,7 @@ enough.
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.25.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.26.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -705,7 +732,7 @@ make distclean && make release
 
 `make release` produces `OribusDM.pkg`, the background plugin at
 `releases/OribusDM.prx`, and a versioned snapshot at
-`releases/OribusDM-v1.0.25.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.26.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -735,7 +762,7 @@ recreation on network error/EOF/host change), the v1.0.24 **async disk writer**
 (concurrent out-of-order enqueueing, ascending batch sort/coalescing, 64 MiB
 backpressure, free-list reuse, `flush_and_stop` before close, durable
 watermarks, and ENOSPC/error propagation), the 24-slot stagger/jitter bounds,
-the **clean storage readout** (no `unavailable`, no `0 B free`), and the v1.0.25
+the **clean storage readout** (no `unavailable`, no `0 B free`), and the v1.0.26
 **remote-control / background-plugin** logic (`POST /api/pause|resume|cancel`
 status codes and JSON, idempotent `plugins.ini` injection under `[default]`,
 bundled-vs-installed PRX byte-diff planning, single-instance PID lock
@@ -749,8 +776,8 @@ workstation under `-DORIBUS_HOST_BUILD`:
 /tmp/oribus_host_test
 ```
 
-**1020 assertions across 46 host test groups.** Without an archive fixture the
-extraction group is skipped (1007 assertions); to run all of them, generate the
+**1073 assertions across 48 host test groups.** Without an archive fixture the
+extraction group is skipped (1060 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash

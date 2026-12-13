@@ -16,6 +16,16 @@ namespace oribus {
 
 class IdmEngine;
 
+struct SavedInstallResult
+{
+    bool ok = false;
+    int32_t task_id = 0;
+    std::string title_id;
+    std::string filename;
+    std::string path;
+    std::string error;
+};
+
 class WebPasteServer
 {
 public:
@@ -36,6 +46,10 @@ public:
 
     // "http://<console-ip>:8080" (empty when the console has no address yet).
     std::string display_url() const;
+
+    // v1.0.26: install a saved .pkg through BGFT. Used by POST /api/install and
+    // by the engine's Auto-Install Completed PKGs hook. Thread-safe.
+    bool install_saved_package(const std::string &path, SavedInstallResult &result);
 
 private:
     struct Impl;

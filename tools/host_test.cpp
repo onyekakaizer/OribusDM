@@ -23,6 +23,7 @@
 #include "job_locks.hpp"
 #include "job_status_json.hpp"
 #include "http_util.hpp"
+#include "install_api.hpp"
 #include "link_guard.hpp"
 #include "log_tail.hpp"
 #include "oribus.hpp"
@@ -3747,6 +3748,198 @@ void test_tv_client()
           "action response error parses");
 }
 
+void test_install_api()
+{
+    printf("[install-api]\n");
+
+    const std::string root = "/tmp/oribus_install_api";
+    if (system(("rm -rf " + root).c_str()) != 0)
+        printf("    (cleanup warning)\n");
+    check(make_dirs(root + "/data/pkg"), "install test data root created");
+    check(make_dirs(root + "/usb0/pkg"), "install test usb root created");
+
+    const std::string data_pkg = root + "/data/pkg/Game.pkg";
+    const std::string usb_pkg = root + "/usb0/pkg/Stick.pkg";
+    check(write_text_file(data_pkg, "placeholder"), "write data pkg placeholder");
+    check(write_text_file(usb_pkg, "placeholder"), "write usb pkg placeholder");
+    check(write_text_file(root + "/data/pkg/notes.txt", "not a package"),
+          "write non-pkg file");
+
+    SavedPkgRoots roots;
+    roots.data = root + "/data/pkg/";
+    roots.usb0 = root + "/usb0/pkg/";
+    roots.usb1.clear();
+    roots.usb0_flat.clear();
+    roots.usb1_flat.clear();
+
+    SavedPkgResolution resolved =
+        resolve_saved_pkg_request("{\"path\":\"" + data_pkg + "\"}", roots);
+    check(resolved.status == 0 && resolved.path == data_pkg,
+          "absolute path inside /data/pkg resolves");
+    check(resolved.filename == "Game.pkg", "resolved filename is the basename");
+
+    resolved = resolve_saved_pkg_request("{\"filename\":\"Game.pkg\"}", roots);
+    check(resolved.status == 0 && resolved.path == data_pkg,
+          "filename searches the allowed roots");
+
+    resolved = resolve_saved_pkg_request("{\"path\":\"Game.pkg\"}", roots);
+    check(resolved.status == 0 && resolved.path == data_pkg,
+          "relative path anchors to /data/pkg");
+
+    resolved = resolve_saved_pkg_request("{\"path\":\"" + usb_pkg + "\"}", roots);
+    check(resolved.status == 0 && resolved.path == usb_pkg,
+          "absolute path inside the USB root resolves");
+
+    resolved = resolve_saved_pkg_request("{\"path\":\"/data/pkg/../secret.pkg\"}", roots);
+    check(resolved.status == 400 && resolved.error.find("traversal") != std::string::npos,
+          ".. traversal is rejected with 400");
+
+    resolved = resolve_saved_pkg_request("{\"path\":\"../../etc/passwd.pkg\"}", roots);
+    check(resolved.status == 400, "relative .. traversal is rejected");
+
+    resolved = resolve_saved_pkg_request("{\"path\":\"/etc/passwd.pkg\"}", roots);
+    check(resolved.status == 400 && resolved.error.find("outside") != std::string::npos,
+          "absolute path outside the save roots is rejected");
+
+    resolved = resolve_saved_pkg_request("{\"filename\":\"../Game.pkg\"}", roots);
+    check(resolved.status == 400, "filename with traversal is rejected");
+
+    resolved = resolve_saved_pkg_request("{\"filename\":\"sub/Game.pkg\"}", roots);
+    check(resolved.status == 400, "filename with a separator is rejected");
+
+    resolved = resolve_saved_pkg_request("{\"filename\":\"notes.txt\"}", roots);
+    check(resolved.status == 400, "non-.pkg filename is rejected with 400");
+
+    resolved = resolve_saved_pkg_request("{\"filename\":\"Missing.pkg\"}", roots);
+    check(resolved.status == 404, "missing package is 404");
+
+    resolved = resolve_saved_pkg_request("{\"filename\":\".pkg\"}", roots);
+    check(resolved.status == 400, "a bare .pkg name is rejected");
+
+    resolved = resolve_saved_pkg_request("{}", roots);
+    check(resolved.status == 400, "request without path/filename is 400");
+
+    resolved = resolve_saved_pkg_request("{\"path\":\"Game.PKG\"}", roots);
+    check(resolved.status == 0, ".pkg extension is case-insensitive");
+
+    // A real-looking header validates; random text does not.
+    const std::string content_id = "IV0000-ORBD00001_00-ORIBUSDM00000000";
+    std::vector<uint8_t> pkg(4096, 0);
+    test_put_be32(pkg.data() + 0x00, 0x7F434E54);
+    test_put_be32(pkg.data() + 0x04, 0x1A);
+    test_put_be64(pkg.data() + 0x20, 0x1000);
+    test_put_be64(pkg.data() + 0x28, 4096);
+    test_put_be32(pkg.data() + 0x74, 0x1A);
+    test_put_be32(pkg.data() + 0x80, 0x20260102);
+    test_put_be64(pkg.data() + 0x430, 4096);
+    std::memcpy(pkg.data() + 0x40, content_id.c_str(), content_id.size());
+
+    const std::string valid_pkg = root + "/data/pkg/Valid.pkg";
+    check(write_binary_file(valid_pkg, pkg), "write a synthetic PKG file");
+
+    PkgHeaderInfo header;
+    std::string header_error;
+    check(read_saved_pkg_header(valid_pkg, header, header_error),
+          "saved PKG header validates");
+    check(header.valid && header.title_id == "ORBD00001", "saved header exposes the title id");
+
+    check(!read_saved_pkg_header(root + "/data/pkg/notes.txt", header, header_error),
+          "non-PKG bytes are rejected");
+    check(!read_saved_pkg_header(root + "/data/pkg/Missing.pkg", header, header_error),
+          "missing PKG file is rejected");
+
+    std::vector<uint8_t> partial = pkg;
+    test_put_be64(partial.data() + 0x430, 8192);
+    const std::string partial_pkg = root + "/data/pkg/Partial.pkg";
+    check(write_binary_file(partial_pkg, partial), "write an incomplete PKG file");
+    check(!read_saved_pkg_header(partial_pkg, header, header_error) &&
+              header_error.find("incomplete") != std::string::npos,
+          "a half-downloaded package is rejected");
+}
+
+void test_auto_install_settings()
+{
+    printf("[auto-install]\n");
+
+    AutoInstallConfig config;
+    check(parse_auto_install_config("auto_install_pkgs=1\n", config) && config.enabled,
+          "config parses auto_install_pkgs=1");
+    check(parse_auto_install_config("auto_install_pkgs=0\n", config) && !config.enabled,
+          "config parses auto_install_pkgs=0");
+    check(parse_auto_install_config("auto_install=true\n", config) && config.enabled,
+          "config accepts boolean true");
+    check(!parse_auto_install_config("# only comments\n", config),
+          "config without the key is not authoritative");
+
+    const std::string serialized = serialize_auto_install_config(AutoInstallConfig{true});
+    check(serialized.find("auto_install_pkgs=1") != std::string::npos,
+          "config serializes the enabled state");
+
+    const std::string root = "/tmp/oribus_auto_install_test";
+    if (system(("rm -rf " + root).c_str()) != 0)
+        printf("    (cleanup warning)\n");
+    check(make_dirs(root), "auto-install test directory created");
+    const std::string path = root + "/.oribusdm.conf";
+
+    AutoInstallConfig loaded;
+    check(!load_auto_install_config(path, loaded) && !loaded.enabled,
+          "missing config defaults to disabled");
+    check(save_auto_install_config(path, AutoInstallConfig{true}), "config saves");
+    check(load_auto_install_config(path, loaded) && loaded.enabled,
+          "enabled setting persists across a reload");
+    check(save_auto_install_config(path, AutoInstallConfig{false}), "config saves disabled");
+    check(load_auto_install_config(path, loaded) && !loaded.enabled,
+          "disabled setting persists across a reload");
+
+    bool enabled = false;
+    std::string error;
+    check(parse_auto_install_toggle("{\"auto_install_pkgs\":true}", enabled, error) && enabled,
+          "toggle parses a JSON boolean");
+    check(parse_auto_install_toggle("{\"enabled\":\"on\"}", enabled, error) && enabled,
+          "toggle accepts a quoted on");
+    check(parse_auto_install_toggle("{\"auto_install\":0}", enabled, error) && !enabled,
+          "toggle accepts numeric 0");
+    check(!parse_auto_install_toggle("{}", enabled, error) &&
+              error.find("missing") != std::string::npos,
+          "toggle rejects a body without the setting");
+
+    check(auto_install_settings_json(true) ==
+              "\"settings\":{\"auto_install_pkgs\":true}",
+          "status settings JSON (enabled)");
+    check(auto_install_settings_json(false) ==
+              "\"settings\":{\"auto_install_pkgs\":false}",
+          "status settings JSON (disabled)");
+
+    JsonValue status_settings;
+    std::string status_error;
+    check(json_parse("{" + auto_install_settings_json(true) + "}", status_settings,
+                     &status_error),
+          "/api/status settings fragment is valid JSON");
+    const JsonValue *settings = status_settings.find("settings");
+    const JsonValue *auto_install_json = settings != nullptr
+                                            ? settings->find("auto_install_pkgs")
+                                            : nullptr;
+    check(auto_install_json != nullptr && auto_install_json->bool_or(false),
+          "/api/status exposes auto_install_pkgs=true");
+
+    AutoInstallGate gate;
+    check(!gate.should_attempt(false, "/data/pkg/Game.pkg"),
+          "auto-install is skipped while disabled");
+    check(!gate.should_attempt(true, "/data/pkg/Game.zip"),
+          "auto-install ignores non-PKG completions");
+    check(gate.should_attempt(true, "/data/pkg/Game.pkg"),
+          "enabled auto-install triggers for a completed PKG");
+    check(!gate.should_attempt(true, "/data/pkg/Game.pkg"),
+          "the trigger gate fires exactly once");
+    check(gate.attempted(), "gate reports the attempt");
+
+    AutoInstallGate second;
+    check(second.should_attempt(true, "/mnt/usb0/pkg/Stick.PKG"),
+          "gate accepts an uppercase USB PKG");
+    second.reset();
+    check(!second.attempted(), "gate reset clears the one-shot state");
+}
+
 void test_plugin_buffer_cap()
 {
     printf("[plugin-buffer-cap]\n");
@@ -3806,6 +3999,8 @@ int main(int argc, char **argv)
     test_plugin_installer();
     test_single_instance();
     test_tv_client();
+    test_install_api();
+    test_auto_install_settings();
     test_plugin_buffer_cap();
 
     if (argc > 1)

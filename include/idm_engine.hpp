@@ -161,6 +161,13 @@ public:
     void set_auto_extract(bool enabled);
     bool auto_extract() const;
 
+    // v1.0.26: hand every newly completed .pkg to BGFT automatically. The
+    // setting is persisted in /data/pkg/.oribusdm.conf; the hook is called on
+    // the engine thread exactly once per completed package.
+    bool set_auto_install_packages(bool enabled);   // false when not persisted
+    bool auto_install_packages() const;
+    void set_package_install_hook(std::function<bool(const JobInfo &)> hook);
+
     double total_speed_bps() const;
     int active_count() const;
     int queued_count() const;

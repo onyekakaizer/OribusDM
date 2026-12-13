@@ -13,6 +13,7 @@
 #include "hot_refresh.hpp"
 #include "http_client.hpp"
 #include "http_util.hpp"
+#include "install_api.hpp"
 #include "link_guard.hpp"
 #include "range_scheduler.hpp"
 #include "oribus.hpp"
@@ -135,6 +136,8 @@ struct IdmEngine::Job
     std::atomic<bool> pause_req{false};
     std::atomic<bool> cancel_req{false};
     std::atomic<bool> range_ignored{false};
+    // v1.0.26: one-shot gate for Auto-Install Completed PKGs.
+    AutoInstallGate auto_install_gate;
 
     // Host rejected the stream count (HTTP 429 / 503). Set by any worker; the
     // finaliser demotes the plan instead of failing the job.
@@ -224,7 +227,11 @@ struct IdmEngine::Impl
     std::atomic<bool> running{false};
     std::atomic<bool> global_pause{false};
     std::atomic<bool> auto_unzip{true};
+    std::atomic<bool> auto_install_pkgs{false};
     std::atomic<bool> http_ready{false};
+
+    std::mutex hook_mutex;
+    std::function<bool(const JobInfo &)> install_hook;
 
     std::string target_dir = kDataDir;
     uint64_t next_id = 1;
@@ -548,6 +555,12 @@ bool IdmEngine::start(const std::string &default_dir)
 
         make_dirs(impl_->target_dir);
         make_dirs(kDataDir);
+
+        // v1.0.26: restore the Auto-Install toggle before any job can finish.
+        AutoInstallConfig auto_install;
+        if (load_auto_install_config(kAutoInstallConfigPath, auto_install))
+            impl_->auto_install_pkgs.store(auto_install.enabled);
+
         impl_->running.store(true);
     }
 
@@ -1192,6 +1205,37 @@ void IdmEngine::set_auto_extract(bool enabled)
 bool IdmEngine::auto_extract() const
 {
     return impl_->auto_unzip.load();
+}
+
+bool IdmEngine::set_auto_install_packages(bool enabled)
+{
+    impl_->auto_install_pkgs.store(enabled);
+
+    AutoInstallConfig config;
+    config.enabled = enabled;
+
+    std::string error;
+    const bool persisted = save_auto_install_config(kAutoInstallConfigPath, config, &error);
+    if (!persisted)
+        ORIBUS_LOG_WARN("[install] auto-install setting not persisted: %s", error.c_str());
+    else
+        ORIBUS_LOG_INFO("[install] auto-install completed PKGs -> %s",
+                        enabled ? "on" : "off");
+
+    boot_log_note("[install] auto-install completed PKGs -> %s (persisted=%d)",
+                  enabled ? "on" : "off", persisted ? 1 : 0);
+    return persisted;
+}
+
+bool IdmEngine::auto_install_packages() const
+{
+    return impl_->auto_install_pkgs.load();
+}
+
+void IdmEngine::set_package_install_hook(std::function<bool(const JobInfo &)> hook)
+{
+    std::lock_guard<std::mutex> guard(impl_->hook_mutex);
+    impl_->install_hook = std::move(hook);
 }
 
 double IdmEngine::total_speed_bps() const
@@ -2809,6 +2853,39 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     ORIBUS_LOG_INFO("job %llu complete: %s (%s)", static_cast<unsigned long long>(job->id),
                     job->path.c_str(), format_bytes(done).c_str());
     notify("OribusDM: " + job->filename + " downloaded");
+
+    // v1.0.26: Auto-Install Completed PKGs. The gate guarantees exactly one
+    // BGFT hand-off per job; the hook is the web server's saved-package
+    // installer (available in both the .pkg app and the background PRX).
+    if (job->auto_install_gate.should_attempt(impl_->auto_install_pkgs.load(), job->path))
+    {
+        std::function<bool(const JobInfo &)> hook;
+        {
+            std::lock_guard<std::mutex> guard(impl_->hook_mutex);
+            hook = impl_->install_hook;
+        }
+
+        if (hook)
+        {
+            JobInfo info;
+            info.id = job->id;
+            info.filename = job->filename;
+            info.path = job->path;
+            info.total = job->total.load();
+            info.done = job->done.load();
+            info.state = JobState::Completed;
+
+            if (hook(info))
+                notify("OribusDM: Installing " + job->filename + "...");
+            else
+                ORIBUS_LOG_WARN("[install] auto-install hand-off failed for %s",
+                                job->path.c_str());
+        }
+        else
+        {
+            ORIBUS_LOG_WARN("[install] auto-install enabled but no installer hook is set");
+        }
+    }
 
     if (impl_->auto_unzip.load() && is_zip_archive(job->path))
     {

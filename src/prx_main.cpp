@@ -134,6 +134,12 @@ void *plugin_thread(void *argument)
     {
         runtime->engine.set_auto_extract(false);
 
+        // v1.0.26: install hook is ready before the engine can complete a job.
+        runtime->engine.set_package_install_hook([runtime](const JobInfo &job) {
+            SavedInstallResult result;
+            return runtime->web.install_saved_package(job.path, result);
+        });
+
         if (!runtime->engine.start(kDataDir))
         {
             boot_log_note("plugin engine failed to start");

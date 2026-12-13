@@ -10,6 +10,7 @@
 #include "http_request_framer.hpp"
 #include "http_util.hpp"
 #include "idm_engine.hpp"
+#include "install_api.hpp"
 #include "job_locks.hpp"
 #include "job_status_json.hpp"
 #include "log_tail.hpp"
@@ -168,7 +169,7 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
     align-items: center; justify-content: space-between; padding: 12px 16px; }
   .storage { color: var(--muted); font-size: 13px; line-height: 1.5; }
   .storage b { color: var(--text); font-weight: 600; }
-  .saveto { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+  .saveto { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
   .saveto button.seg { flex: 0 0 auto; padding: 7px 10px; font-size: 12px; border-radius: 9px;
     background: #1e2938; color: var(--muted); box-shadow: none; font-weight: 600; }
   .saveto button.seg.on { background: linear-gradient(145deg, #4c8dff, #2f6fe0); color: #fff; }
@@ -313,6 +314,7 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
       <span>Save to</span>
       <button class="seg" type="button" data-dir="/data/pkg">/data/pkg</button>
       <button class="seg" type="button" data-dir="/mnt/usb0" id="usb-btn">/mnt/usb0</button>
+      <button class="seg" type="button" id="auto-install" title="Hand completed packages to the PS4 installer automatically">Auto-install PKGs: OFF</button>
     </div>
   </div>
 
@@ -377,6 +379,8 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
   var hotFocused = null;
   var storageEl = document.getElementById('storage');
   var usbBtn = document.getElementById('usb-btn');
+  var autoInstallBtn = document.getElementById('auto-install');
+  var autoInstallOn = false;
   var hintTarget = document.getElementById('hint-target');
   var footTarget = document.getElementById('foot-target');
 
@@ -580,11 +584,22 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
     }
   }
 
+  function setAutoInstall(enabled) {
+    autoInstallOn = enabled === true;
+    if (!autoInstallBtn) return;
+    autoInstallBtn.textContent = 'Auto-install PKGs: ' + (autoInstallOn ? 'ON' : 'OFF');
+    autoInstallBtn.classList.toggle('on', autoInstallOn);
+  }
+
   function updateStorage(data) {
     var storage = data.storage || {};
     var internal = storage.internal || {};
     var usb = storage.usb || {};
     var target = data.target || '';
+
+    if (autoInstallBtn && data.settings) {
+      setAutoInstall(data.settings.auto_install_pkgs === true);
+    }
 
     if (hintTarget) hintTarget.textContent = target;
     if (footTarget) footTarget.textContent = target;
@@ -647,6 +662,29 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
           refresh();
         })
         .catch(function () { flash('Could not reach the PS4', true); });
+    });
+  }
+
+  if (autoInstallBtn) {
+    autoInstallBtn.addEventListener('click', function () {
+      var next = !autoInstallOn;
+      autoInstallBtn.disabled = true;
+      fetch('api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ auto_install_pkgs: next })
+      }).then(function (r) { return r.json(); })
+        .then(function (data) {
+          autoInstallBtn.disabled = false;
+          if (!data.ok) { flash(data.error || 'Could not change auto-install', true); return; }
+          setAutoInstall(data.auto_install_pkgs === true);
+          flash(autoInstallOn ? 'Completed PKGs install automatically'
+                              : 'Auto-install disabled');
+        })
+        .catch(function () {
+          autoInstallBtn.disabled = false;
+          flash('Could not reach the PS4', true);
+        });
     });
   }
 
@@ -937,6 +975,10 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
               '">Cancel &amp; delete</button>';
           } else {
             if (f.orphan) action += '<span class="badge orphan">ORPHAN .state</span>';
+            if (f.package) {
+              action += '<button class="mini primary" type="button" data-install="' +
+                esc(f.name) + '">Install</button>';
+            }
             action += '<button class="mini" type="button" data-del="' + esc(f.name) + '">Delete</button>';
           }
           html += '<div class="file">' +
@@ -953,6 +995,38 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
 
   if (filesHost) {
     filesHost.addEventListener('click', function (event) {
+      var installButton = event.target.closest('[data-install]');
+      if (installButton) {
+        var installName = installButton.getAttribute('data-install');
+        var originalLabel = installButton.textContent;
+        installButton.disabled = true;
+        installButton.textContent = 'Queuing…';
+
+        fetch('api/install', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filename: installName })
+        }).then(function (r) {
+          return r.json().then(function (data) { return { status: r.status, data: data }; });
+        }).then(function (result) {
+          var data = result.data || {};
+          if (!data.ok) {
+            installButton.disabled = false;
+            installButton.textContent = originalLabel;
+            flash(data.error || 'Install failed', true);
+            return;
+          }
+          installButton.textContent = 'Queued';
+          flash('Installing ' + installName + '…');
+          setTimeout(refreshFiles, 1600);
+        }).catch(function () {
+          installButton.disabled = false;
+          installButton.textContent = originalLabel;
+          flash('Could not reach the PS4', true);
+        });
+        return;
+      }
+
       var cancelButton = event.target.closest('[data-cancel-del]');
       if (cancelButton) {
         var cancelName = cancelButton.getAttribute('data-cancel-del');
@@ -1445,6 +1519,48 @@ struct WebPasteServer::Impl : public std::enable_shared_from_this<WebPasteServer
         return it == extras.end() ? nullptr : it->second;
     }
 
+    // v1.0.26: hand a saved .pkg to BGFT. Shared by POST /api/install and the
+    // engine's Auto-Install hook; PackageInstaller serialises its own calls.
+    bool install_saved_package(const std::string &path, SavedInstallResult &result)
+    {
+        result = SavedInstallResult();
+        result.path = path;
+        result.filename = path_basename(path);
+
+        if (path.empty() || !file_exists(path))
+        {
+            result.error = "file not found";
+            return false;
+        }
+
+        PkgHeaderInfo pkg;
+        std::string error;
+        if (!read_saved_pkg_header(path, pkg, error))
+        {
+            result.error = error;
+            return false;
+        }
+
+        result.title_id = pkg.title_id;
+
+        if (!installer.initialize(error))
+        {
+            result.error = error.empty() ? "PS4 installer unavailable" : error;
+            return false;
+        }
+
+        int32_t task_id = 0;
+        if (!installer.install_saved_pkg(pkg, path, task_id, error))
+        {
+            result.error = error.empty() ? "could not start the PS4 install task" : error;
+            return false;
+        }
+
+        result.ok = true;
+        result.task_id = task_id;
+        return true;
+    }
+
     // Drop per-session state whose StreamSession was already evicted (the
     // registry keeps at most kStreamMaxSessions entries).
     void prune_extras()
@@ -1534,6 +1650,8 @@ struct WebPasteServer::Impl : public std::enable_shared_from_this<WebPasteServer
         json += ",\"total\":" + std::to_string(usb.total_bytes);
         json += ",\"mount\":\"" + json_escape(usb.mount) + "\"";
         json += ",\"detail\":\"" + json_escape(readout.usb_detail) + "\"}}";
+        json += "," + auto_install_settings_json(engine != nullptr &&
+                                                 engine->auto_install_packages());
         return json;
     }
 
@@ -2262,6 +2380,69 @@ struct WebPasteServer::Impl : public std::enable_shared_from_this<WebPasteServer
 
             send_json(fd, 200, "OK", json);
         }
+        else if (request.method == "POST" && path == "/api/install")
+        {
+            // v1.0.26: one-click install of a package already in a save folder.
+            const SavedPkgResolution resolved = resolve_saved_pkg_request(request.body);
+            if (resolved.status != 0)
+            {
+                send_json(fd, resolved.status, http_status_text(resolved.status),
+                          "{\"ok\":false,\"error\":\"" + json_escape(resolved.error) + "\"}");
+            }
+            else
+            {
+                SavedInstallResult result;
+                if (install_saved_package(resolved.path, result))
+                {
+                    std::string json = "{\"ok\":true,\"title_id\":\"" +
+                                       json_escape(result.title_id) + "\"";
+                    json += ",\"task_id\":" + std::to_string(result.task_id);
+                    json += ",\"filename\":\"" + json_escape(result.filename) + "\"";
+                    json += ",\"path\":\"" + json_escape(result.path) + "\"}";
+
+                    notify("OribusDM: Installing " + result.filename + "...");
+                    boot_log_note("[install] web saved-pkg install %s (task %d)",
+                                  result.path.c_str(), result.task_id);
+                    ORIBUS_LOG_INFO("[install] web saved-pkg install %s (task %d)",
+                                    result.path.c_str(), result.task_id);
+                    send_json(fd, 200, "OK", json);
+                }
+                else
+                {
+                    send_json(fd, 500, "Internal Server Error",
+                              "{\"ok\":false,\"error\":\"" +
+                                  json_escape(result.error.empty() ? "install failed"
+                                                                   : result.error) +
+                                  "\"}");
+                }
+            }
+        }
+        else if (request.method == "POST" &&
+                 (path == "/api/settings" || path == "/api/auto-install"))
+        {
+            bool enabled = false;
+            std::string error;
+            if (!parse_auto_install_toggle(request.body, enabled, error))
+            {
+                send_json(fd, 400, "Bad Request",
+                          "{\"ok\":false,\"error\":\"" + json_escape(error) + "\"}");
+            }
+            else if (engine == nullptr)
+            {
+                send_json(fd, 503, "Service Unavailable",
+                          "{\"ok\":false,\"error\":\"engine unavailable\"}");
+            }
+            else
+            {
+                const bool persisted = engine->set_auto_install_packages(enabled);
+                std::string json = "{\"ok\":true,\"persisted\":";
+                json += persisted ? "true" : "false";
+                json += ",\"auto_install_pkgs\":";
+                json += enabled ? "true" : "false";
+                json += "," + auto_install_settings_json(enabled) + "}";
+                send_json(fd, 200, "OK", json);
+            }
+        }
         else if (request.method == "POST" && path == "/api/refresh")
         {
             const long long job_id = extract_json_number(request.body, "id", -1);
@@ -2670,6 +2851,21 @@ std::string WebPasteServer::display_url() const
     snprintf(buffer, sizeof(buffer), "http://%s:%u", ip.c_str(),
              static_cast<unsigned>(impl_->port));
     return buffer;
+}
+
+bool WebPasteServer::install_saved_package(const std::string &path,
+                                            SavedInstallResult &result)
+{
+    if (!impl_)
+    {
+        result = SavedInstallResult();
+        result.path = path;
+        result.filename = path_basename(path);
+        result.error = "server unavailable";
+        return false;
+    }
+
+    return impl_->install_saved_package(path, result);
 }
 
 } // namespace oribus

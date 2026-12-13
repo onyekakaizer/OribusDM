@@ -549,6 +549,13 @@ bool Application::start_standalone_engine()
 
         boot_log_note("download engine (standalone)");
         engine_.set_auto_extract(true);
+
+        // Set the Auto-Install hook before the engine can complete anything;
+        // the installer is owned by the web server object, which already exists.
+        engine_.set_package_install_hook([this](const JobInfo &job) {
+            SavedInstallResult result;
+            return web_.install_saved_package(job.path, result);
+        });
     }
 
     const bool engine_ok = engine_.start(kDataDir);

@@ -55,6 +55,18 @@ static_assert(offsetof(BgftDownloadParamCompat, packageType) == 0x50, "BGFT para
 static_assert(offsetof(BgftDownloadParamCompat, packageSize) == 0x60, "BGFT param: packageSize");
 static_assert(sizeof(BgftDownloadParamCompat) == 0x68, "BGFT param size");
 
+// sceBgftServiceIntDownloadRegisterTaskByStorageEx appends a storage slot to
+// the same parameter block. Keeping the explicit compat layout preserves the
+// 64-bit packageSize used by firmware instead of the header's uint32_t.
+struct BgftDownloadParamExCompat
+{
+    BgftDownloadParamCompat params;
+    uint32_t slot;
+};
+
+static_assert(offsetof(BgftDownloadParamExCompat, slot) == 0x68, "BGFT ex: slot");
+static_assert(sizeof(BgftDownloadParamExCompat) == 0x70, "BGFT ex param size");
+
 // OrbisBgftTaskProgress as the firmware lays it out: the four transfer counters
 // are 64-bit (packages routinely exceed 4 GiB). The OpenOrbis header's uint32_t
 // variant would misread every field after `transferred`.
@@ -101,6 +113,7 @@ struct PackageInstaller::Impl
     // slots are typed as void*; the .cpp casts them to the real prototypes.
     int32_t (*init)(void *params) = nullptr;
     int32_t (*register_task)(void *params, int32_t *task_id) = nullptr;
+    int32_t (*register_task_by_storage)(void *params, int32_t *task_id) = nullptr;
     int32_t (*debug_register)(void *params, int32_t *task_id) = nullptr;
     int32_t (*start_task)(int32_t task_id) = nullptr;
     int32_t (*get_progress)(int32_t task_id, void *progress) = nullptr;
@@ -108,6 +121,7 @@ struct PackageInstaller::Impl
     int32_t (*term)() = nullptr;
     int32_t (*appinst_init)() = nullptr;
     int32_t (*app_exists)(const char *title_id, int32_t *exists) = nullptr;
+    int32_t (*get_primary_slot)(const char *title_id, int32_t *slot) = nullptr;
 
     void *heap = nullptr;
     size_t heap_size = 0;
@@ -175,6 +189,8 @@ bool PackageInstaller::initialize(std::string &error)
         module_symbol(impl_->bgft_handle, "sceBgftServiceIntInit"));
     impl_->register_task = reinterpret_cast<decltype(impl_->register_task)>(
         module_symbol(impl_->bgft_handle, "sceBgftServiceIntDownloadRegisterTask"));
+    impl_->register_task_by_storage = reinterpret_cast<decltype(impl_->register_task_by_storage)>(
+        module_symbol(impl_->bgft_handle, "sceBgftServiceIntDownloadRegisterTaskByStorageEx"));
     impl_->debug_register = reinterpret_cast<decltype(impl_->debug_register)>(
         module_symbol(impl_->bgft_handle, "sceBgftServiceIntDebugDownloadRegisterPkg"));
     impl_->start_task = reinterpret_cast<decltype(impl_->start_task)>(
@@ -206,6 +222,8 @@ bool PackageInstaller::initialize(std::string &error)
             module_symbol(impl_->appinst_handle, "sceAppInstUtilInitialize"));
         impl_->app_exists = reinterpret_cast<decltype(impl_->app_exists)>(
             module_symbol(impl_->appinst_handle, "sceAppInstUtilAppExists"));
+        impl_->get_primary_slot = reinterpret_cast<decltype(impl_->get_primary_slot)>(
+            module_symbol(impl_->appinst_handle, "sceAppInstUtilGetPrimaryAppSlot"));
 
         if (impl_->appinst_init != nullptr)
         {
@@ -399,6 +417,139 @@ bool PackageInstaller::register_and_start(const PkgHeaderInfo &pkg,
 #endif
 }
 
+bool PackageInstaller::install_saved_pkg(const PkgHeaderInfo &pkg,
+                                         const std::string &pkg_path,
+                                         int32_t &task_id, std::string &error)
+{
+    error.clear();
+    task_id = 0;
+
+    std::lock_guard<std::mutex> guard(impl_->mutex);
+    if (!impl_->available || impl_->start_task == nullptr ||
+        (impl_->register_task_by_storage == nullptr && impl_->debug_register == nullptr))
+    {
+        error = impl_->reason.empty() ? "PS4 installer unavailable" : impl_->reason;
+        return false;
+    }
+
+#if defined(ORIBUS_HOST_BUILD)
+    error = "host build has no PS4 installer";
+    return false;
+#else
+    if (pkg_path.empty() || !file_exists(pkg_path))
+    {
+        error = "package file not found";
+        return false;
+    }
+
+    const uint64_t package_size = pkg.package_size != 0 ? pkg.package_size : file_size(pkg_path);
+    if (package_size == 0)
+    {
+        error = "package file is empty";
+        return false;
+    }
+
+    impl_->stored_content_id = pkg.content_id;
+    impl_->stored_url = pkg_path;
+    impl_->stored_title = pkg.title.empty()
+                              ? (pkg.content_id.empty() ? path_basename(pkg_path) : pkg.content_id)
+                              : pkg.title;
+    if (impl_->stored_title.size() > 0x250)
+        impl_->stored_title.resize(0x250);
+
+    const std::string &content_id = impl_->stored_content_id;
+    const std::string &title = impl_->stored_title;
+
+    const char *package_type = "PS4GD";
+    switch (pkg.content_type)
+    {
+    case 0x1B:
+    case 0x16: package_type = "PS4AC"; break;
+    case 0x1C: package_type = "PS4AL"; break;
+    case 0x1E:
+    case 0x17: package_type = "PS4DP"; break;
+    default: break;
+    }
+
+    BgftDownloadParamExCompat param;
+    std::memset(&param, 0, sizeof(param));
+    param.params.userId = impl_->user_id;
+    param.params.entitlementType = 5;
+    param.params.id = content_id.c_str();
+    param.params.contentUrl = pkg_path.c_str();
+    param.params.contentName = title.c_str();
+    param.params.option = ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM;
+    param.params.playgoScenarioId = "0";
+    param.params.packageType = package_type;
+    param.params.packageSubType = "";
+    param.params.packageSize = package_size;
+    param.slot = 0;
+
+    // An existing title installs into its primary slot; a new title uses slot 0.
+    if (impl_->get_primary_slot != nullptr && !pkg.title_id.empty())
+    {
+        int32_t slot = 0;
+        const int32_t slot_rc = impl_->get_primary_slot(pkg.title_id.c_str(), &slot);
+        if (slot_rc == 0 && slot >= 0)
+            param.slot = static_cast<uint32_t>(slot);
+        else if (slot_rc != static_cast<int32_t>(0x80A3000E))
+            boot_log_note("sceAppInstUtilGetPrimaryAppSlot(%s) rc=0x%08X",
+                          pkg.title_id.c_str(), static_cast<unsigned>(slot_rc));
+    }
+
+    int32_t id = 0;
+    int32_t register_rc = -1;
+
+    if (impl_->register_task_by_storage != nullptr)
+    {
+        register_rc = impl_->register_task_by_storage(&param, &id);
+        boot_log_note("sceBgftServiceIntDownloadRegisterTaskByStorageEx(%s, slot=%u) "
+                      "rc=0x%08X task=%d",
+                      pkg_path.c_str(), static_cast<unsigned>(param.slot),
+                      static_cast<unsigned>(register_rc), id);
+    }
+
+    if (register_rc < 0 && impl_->debug_register != nullptr)
+    {
+        id = 0;
+        register_rc = impl_->debug_register(&param.params, &id);
+        boot_log_note("sceBgftServiceIntDebugDownloadRegisterPkg(%s) rc=0x%08X task=%d",
+                      pkg_path.c_str(), static_cast<unsigned>(register_rc), id);
+    }
+
+    if (register_rc < 0)
+    {
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "BGFT local install failed (0x%08X)",
+                      static_cast<unsigned>(register_rc));
+        error = detail;
+        return false;
+    }
+
+    const int32_t start_rc = impl_->start_task(id);
+    boot_log_note("sceBgftServiceIntDownloadStartTask(%d) rc=0x%08X", id,
+                  static_cast<unsigned>(start_rc));
+    if (start_rc < 0)
+    {
+        if (impl_->unregister_task != nullptr)
+            impl_->unregister_task(id);
+
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "BGFT local start failed (0x%08X)",
+                      static_cast<unsigned>(start_rc));
+        error = detail;
+        return false;
+    }
+
+    impl_->task_titles[id] = pkg.title_id;
+    task_id = id;
+    ORIBUS_LOG_INFO("[install] BGFT local task %d registered for %s (%s, %llu bytes)",
+                    id, pkg_path.c_str(), title.c_str(),
+                    static_cast<unsigned long long>(package_size));
+    return true;
+#endif
+}
+
 StreamProgressHint PackageInstaller::poll(int32_t task_id) const
 {
     StreamProgressHint hint;
@@ -485,12 +636,14 @@ void PackageInstaller::shutdown()
     impl_->initialized = false;
     impl_->init = nullptr;
     impl_->register_task = nullptr;
+    impl_->register_task_by_storage = nullptr;
     impl_->start_task = nullptr;
     impl_->get_progress = nullptr;
     impl_->unregister_task = nullptr;
     impl_->term = nullptr;
     impl_->appinst_init = nullptr;
     impl_->app_exists = nullptr;
+    impl_->get_primary_slot = nullptr;
     impl_->task_titles.clear();
 }
 

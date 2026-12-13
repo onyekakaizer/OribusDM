@@ -45,6 +45,12 @@ public:
     bool register_and_start(const PkgHeaderInfo &pkg, const std::string &stream_url,
                             int32_t &task_id, std::string &error);
 
+    // v1.0.26: register a package that already exists on the console (internal
+    // HDD or USB). BGFT's StorageEx registrar takes the file path directly, so
+    // there is no loopback relay and no second copy of the package.
+    bool install_saved_pkg(const PkgHeaderInfo &pkg, const std::string &pkg_path,
+                           int32_t &task_id, std::string &error);
+
     // Query live BGFT progress for a task (thread-safe).
     StreamProgressHint poll(int32_t task_id) const;
 
