@@ -6,6 +6,7 @@
 #include "ps4_statfs.hpp"
 #include "storage_info.hpp"
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 #include <mutex>
 
 #include <cerrno>
+#include <fcntl.h>
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <netinet/in.h>
@@ -26,13 +28,15 @@
 #include <sys/statvfs.h>
 #else
 // On retail hardware the OpenOrbis libc's statvfs()/statfs() do not surface the
-// kernel counters (the struct the libc declares does not line up with the
-// FreeBSD 9 kernel ABI, so every field reads back as zero). Issue SYS_statfs
-// directly instead and read the reply through the documented PS4 layout.
+// kernel counters, and its syscall() is a stub (it sets errno = ENOSYS and
+// returns -1 without entering the kernel - verified in the linked libc). The
+// supported path is fstatfs() on an opened descriptor, which libc forwards to
+// the real libkernel _fstatfs symbol. The reply is read through the FreeBSD 9
+// layout in ps4_statfs.hpp rather than the libc's own struct.
 //
 // The toolchain does NOT define __ORBIS__ (only __FreeBSD__), so the project's
 // own host-build macro separates the two implementations.
-#include <sys/syscall.h>
+#include <sys/statfs.h>
 #endif
 
 #ifndef ORIBUS_HOST_BUILD
@@ -439,28 +443,72 @@ StorageInfo storage_info(const std::string &path)
         return info;
     };
 #else
-    // SYS_statfs (396) copies the kernel's full FreeBSD 9 struct (~2168 bytes:
-    // header + fstypename/mntfromname/mntonname arrays). ps4_statfs only models
-    // the leading counters, so the syscall writes into this larger zeroed
-    // backing buffer and the ABI header is copied back out of it. That keeps the
-    // documented offsets authoritative without risking a copyout overrun.
+    // fstatfs(fd) is the kernel entry point that actually answers on retail
+    // hardware. The kernel writes the full FreeBSD 9 struct (~2168 bytes), so
+    // the call targets a 4 KiB zeroed backing buffer and only the ABI header is
+    // copied into ps4_statfs. The first few probes log the exact return codes.
     const StorageProbe probe = [](const std::string &candidate) -> StorageInfo {
         StorageInfo info;
 
+        static std::atomic<int> probe_logs{0};
+        const int log_index = probe_logs.fetch_add(1);
+        const bool log_this = log_index < 8;
+
+        if (log_index == 0)
+            ORIBUS_LOG_INFO("[storage] probing with fstatfs(fd); the libc syscall() is a stub "
+                            "(returns -1/ENOSYS) so SYS_statfs is not used");
+
         alignas(8) unsigned char raw[4096] = {};
-        if (syscall(SYS_statfs, candidate.c_str(), raw) != 0)
+
+        errno = 0;
+        const int fd = open(candidate.c_str(), O_RDONLY);
+        const int open_errno = (fd < 0) ? errno : 0;
+
+        int fstatfs_rc = -1;
+        int fstatfs_errno = 0;
+        if (fd >= 0)
+        {
+            errno = 0;
+            fstatfs_rc = fstatfs(fd, reinterpret_cast<struct statfs *>(raw));
+            fstatfs_errno = (fstatfs_rc != 0) ? errno : 0;
+            close(fd);
+        }
+
+        if (fstatfs_rc != 0)
+        {
+            if (log_this)
+                ORIBUS_LOG_WARN("[storage] probe %s failed: open=%d errno=%d fstatfs=%d errno=%d",
+                                candidate.c_str(), fd, open_errno, fstatfs_rc, fstatfs_errno);
             return info;
+        }
 
         ps4_statfs st;
         std::memcpy(&st, raw, sizeof(st));
 
         if (st.f_blocks == 0 || st.f_bsize == 0)
+        {
+            if (log_this)
+                ORIBUS_LOG_WARN("[storage] probe %s: fstatfs ok but blocks=%llu bsize=%llu",
+                                candidate.c_str(),
+                                static_cast<unsigned long long>(st.f_blocks),
+                                static_cast<unsigned long long>(st.f_bsize));
             return info;
+        }
 
         info.total_bytes = ps4_statfs_total(st);
         info.free_bytes = ps4_statfs_free(st);
         info.ok = info.total_bytes > 0;
         info.mount = candidate;
+
+        if (log_this)
+            ORIBUS_LOG_INFO("[storage] probe %s: total=%llu free=%llu "
+                            "(bsize=%llu blocks=%llu bavail=%lld)",
+                            candidate.c_str(),
+                            static_cast<unsigned long long>(info.total_bytes),
+                            static_cast<unsigned long long>(info.free_bytes),
+                            static_cast<unsigned long long>(st.f_bsize),
+                            static_cast<unsigned long long>(st.f_blocks),
+                            static_cast<long long>(st.f_bavail));
         return info;
     };
 #endif
@@ -468,6 +516,11 @@ StorageInfo storage_info(const std::string &path)
 #if defined(ORIBUS_HOST_BUILD)
     return resolve_storage(path, probe);
 #else
+    // USB sticks never fall back to internal storage: a missing stick must not
+    // look like free space on /data.
+    if (path.rfind("/mnt/usb", 0) == 0)
+        return resolve_usb_storage(probe, {kUsbDir, kUsbDir2});
+
     // /user is the console's main user-data partition; when /data is not mounted
     // yet it is a better answer than the root filesystem.
     const bool internal = path == "/" || path.rfind("/data", 0) == 0 ||
@@ -476,6 +529,17 @@ StorageInfo storage_info(const std::string &path)
                            internal ? std::vector<std::string>{"/user"}
                                     : std::vector<std::string>{});
 #endif
+}
+
+std::string usb_mount_point()
+{
+    // The system creates /mnt/usbN only while a stick is mounted, so a stat is
+    // enough and this stays cheap enough for the per-frame console render.
+    if (dir_exists(kUsbDir))
+        return kUsbDir;
+    if (dir_exists(kUsbDir2))
+        return kUsbDir2;
+    return std::string();
 }
 
 uint64_t free_space(const std::string &path)

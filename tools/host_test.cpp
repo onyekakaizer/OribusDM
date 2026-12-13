@@ -551,6 +551,42 @@ void test_storage_fallback()
 
     check(!resolve_storage("/data/pkg", user_only).ok, "extra fallback is opt-in");
 
+    // USB enumeration: usb1 answers when usb0 is empty, and a missing stick
+    // must never present internal storage as external.
+    const StorageProbe usb1_only = [](const std::string &candidate) {
+        StorageInfo info;
+        if (candidate == "/mnt/usb1/")
+        {
+            info.ok = true;
+            info.free_bytes = 5;
+            info.total_bytes = 8;
+            info.mount = candidate;
+        }
+        return info;
+    };
+    info = resolve_usb_storage(usb1_only, {"/mnt/usb0/", "/mnt/usb1/"});
+    check(info.ok && info.mount == "/mnt/usb1/", "usb1 is used when usb0 is absent");
+
+    const StorageProbe both_usb = [](const std::string &candidate) {
+        StorageInfo info;
+        if (candidate == "/mnt/usb0/" || candidate == "/mnt/usb1/")
+        {
+            info.ok = true;
+            info.free_bytes = 1;
+            info.total_bytes = 8;
+            info.mount = candidate;
+        }
+        return info;
+    };
+    info = resolve_usb_storage(both_usb, {"/mnt/usb0/", "/mnt/usb1/"});
+    check(info.mount == "/mnt/usb0/", "usb0 is preferred when both are mounted");
+
+    const StorageProbe no_usb = [](const std::string &) { return StorageInfo{}; };
+    check(!resolve_usb_storage(no_usb, {"/mnt/usb0/", "/mnt/usb1/"}).ok,
+          "a missing USB stick never falls back to internal storage");
+
+    check(usb_mount_point().empty(), "host build reports no USB mount");
+
     // The real host probe must resolve a normal directory.
     const StorageInfo live = storage_info("/tmp");
     check(live.ok && live.total_bytes > 0, "live probe resolves /tmp");

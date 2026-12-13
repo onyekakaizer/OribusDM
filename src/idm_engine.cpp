@@ -1053,7 +1053,9 @@ void IdmEngine::restore_sessions()
         roots.push_back(impl_->target_dir);
     }
     roots.push_back(kDataDir);
-    roots.push_back(kUsbDir);
+    const std::string usb = usb_mount_point();
+    if (!usb.empty())
+        roots.push_back(usb);
 
     int restored = 0;
 

@@ -85,6 +85,28 @@ inline StorageInfo resolve_storage(const std::string &path, const StorageProbe &
     return StorageInfo{};
 }
 
+// USB sticks may enumerate as usb0 or usb1. Only those two mounts are probed:
+// falling back to "/" here would present internal space as external storage.
+inline StorageInfo resolve_usb_storage(const StorageProbe &probe,
+                                       const std::vector<std::string> &mounts)
+{
+    for (const std::string &mount : mounts)
+    {
+        if (mount.empty())
+            continue;
+
+        StorageInfo info = probe(mount);
+        if (info.ok && info.total_bytes > 0)
+        {
+            if (info.mount.empty())
+                info.mount = mount;
+            return info;
+        }
+    }
+
+    return StorageInfo{};
+}
+
 } // namespace oribus
 
 #endif // ORIBUS_STORAGE_INFO_HPP

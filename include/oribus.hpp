@@ -15,12 +15,13 @@ namespace oribus {
 // Application metadata
 // ---------------------------------------------------------------------------
 constexpr const char *kAppName    = "OribusDM";
-constexpr const char *kAppVersion = "1.0.15";
+constexpr const char *kAppVersion = "1.0.16";
 constexpr const char *kTitleId    = "ORBD00001";
 
 // Default destinations.
 constexpr const char *kDataDir = "/data/pkg/";
 constexpr const char *kUsbDir  = "/mnt/usb0/";
+constexpr const char *kUsbDir2 = "/mnt/usb1/";   // second USB port, when present
 constexpr const char *kLogPath = "/data/pkg/oribusdm.log";
 
 // IDM engine tuning.
@@ -102,6 +103,12 @@ struct StorageInfo
 };
 
 StorageInfo storage_info(const std::string &path);
+
+// First mounted USB stick ("/mnt/usb0/" or "/mnt/usb1/"), or "" when none is
+// connected. Only the mountpoint directories are checked, so this is cheap
+// enough for the per-frame console render.
+std::string usb_mount_point();
+
 uint64_t free_space(const std::string &path);      // 0 when unavailable
 std::string human_free_space(const std::string &path);
 std::string human_storage(const std::string &path); // "312.4 GB free of 1.8 TB"

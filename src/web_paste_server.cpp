@@ -41,6 +41,14 @@ bool name_in_list(const std::vector<std::string> &names, const std::string &name
     return std::find(names.begin(), names.end(), name) != names.end();
 }
 
+// Compare save directories without caring about a trailing slash.
+std::string normalized_dir(std::string dir)
+{
+    while (dir.size() > 1 && dir.back() == '/')
+        dir.pop_back();
+    return dir;
+}
+
 
 constexpr int kListenBacklog = 16;
 
@@ -439,12 +447,19 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
       storageEl.innerHTML = text;
     }
 
+    var norm = function (p) { return String(p || '').replace(/\/+$/, ''); };
+    var usbPath = data.usb_path || '/mnt/usb0';
     var buttons = document.querySelectorAll('.saveto button[data-dir]');
     for (var i = 0; i < buttons.length; i++) {
+      if (buttons[i].id === 'usb-btn') {
+        // The stick may enumerate as usb0 or usb1; follow whatever the console
+        // reports so the switch always targets the mounted one.
+        buttons[i].setAttribute('data-dir', usbPath);
+        buttons[i].textContent = usbPath.replace(/\/+$/, '');
+        buttons[i].disabled = !data.usb_available;
+      }
       var dir = buttons[i].getAttribute('data-dir');
-      var on = (dir === target);
-      buttons[i].classList.toggle('on', on);
-      if (dir === '/mnt/usb0') buttons[i].disabled = !data.usb_available;
+      buttons[i].classList.toggle('on', norm(dir) === norm(target));
     }
   }
 
@@ -850,15 +865,17 @@ struct WebPasteServer::Impl
     std::string status_extra_json() const
     {
         const StorageInfo internal = storage_info(kDataDir);
-        const bool usb_available = dir_exists(kUsbDir);
+        const std::string usb_path = usb_mount_point();
+        const bool usb_available = !usb_path.empty();
         StorageInfo usb;
         if (usb_available)
-            usb = storage_info(kUsbDir);
+            usb = storage_info(usb_path);
 
         std::string json = "\"target\":\"" +
                            json_escape(engine ? engine->target() : std::string(kDataDir)) + "\"";
         json += ",\"usb_available\":";
         json += usb_available ? "true" : "false";
+        json += ",\"usb_path\":\"" + json_escape(usb_path) + "\"";
         json += ",\"storage\":{\"internal\":{";
         json += "\"ok\":" + std::string(internal.ok ? "true" : "false");
         json += ",\"free\":" + std::to_string(internal.free_bytes);
@@ -1158,21 +1175,29 @@ struct WebPasteServer::Impl
         else if (request.method == "POST" && path == "/api/target")
         {
             const std::string dir = extract_json_string(request.body, "dir");
+            const std::string want = normalized_dir(dir);
+            const std::string usb = usb_mount_point();
+            const bool is_data = (want == normalized_dir(kDataDir));
+            const bool is_usb = (want == normalized_dir(kUsbDir) ||
+                                 want == normalized_dir(kUsbDir2) ||
+                                 (!usb.empty() && want == normalized_dir(usb)));
+
             std::string error;
             bool ok = false;
 
             if (!engine)
                 error = "engine unavailable";
-            else if (dir != kDataDir && dir != kUsbDir)
+            else if (!is_data && !is_usb)
                 error = "unsupported save directory";
-            else if (dir == kUsbDir && !dir_exists(kUsbDir))
+            else if (is_usb && usb.empty())
                 error = "USB storage is not connected";
             else
             {
-                engine->set_target(dir);
+                const std::string target = is_usb ? usb : std::string(kDataDir);
+                engine->set_target(target);
                 ok = true;
-                boot_log_note("[web] save destination -> %s", dir.c_str());
-                ORIBUS_LOG_INFO("[web] save destination -> %s", dir.c_str());
+                boot_log_note("[web] save destination -> %s", target.c_str());
+                ORIBUS_LOG_INFO("[web] save destination -> %s", target.c_str());
             }
 
             std::string json = "{\"ok\":" + std::string(ok ? "true" : "false");

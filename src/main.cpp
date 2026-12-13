@@ -753,11 +753,20 @@ void Application::handle_dashboard_input(uint32_t pressed)
         if (job == nullptr)
         {
             // No job selected: CIRCLE keeps its old meaning (switch drive).
-            use_usb_ = !use_usb_;
-            const std::string target = use_usb_ ? kUsbDir : kDataDir;
-            engine_.set_target(target);
-            status_message_ = "New downloads go to " + target;
-            status_until_ = now_ms() + 5000;
+            const std::string usb = usb_mount_point();
+            if (!use_usb_ && usb.empty())
+            {
+                status_message_ = "No USB storage connected.";
+                status_until_ = now_ms() + 4000;
+            }
+            else
+            {
+                use_usb_ = !use_usb_;
+                const std::string target = use_usb_ ? usb : kDataDir;
+                engine_.set_target(target);
+                status_message_ = "New downloads go to " + target;
+                status_until_ = now_ms() + 5000;
+            }
         }
         else if (job->state == JobState::Queued || job_state_is_active(job->state))
         {
@@ -1183,9 +1192,10 @@ void Application::render_side_panel()
     ui_.text(x, y, 1, theme::TextDim, "/data/pkg");
     ui_.text_right(x + stat_width, y, 1, theme::Text, human_storage(kDataDir));
     y += 20;
-    ui_.text(x, y, 1, theme::TextDim, "/mnt/usb0");
+    const std::string usb_mount = usb_mount_point();
+    ui_.text(x, y, 1, theme::TextDim, usb_mount.empty() ? "/mnt/usb0" : usb_mount);
     ui_.text_right(x + stat_width, y, 1, theme::Text,
-                   dir_exists(kUsbDir) ? human_storage(kUsbDir) : std::string("not connected"));
+                   usb_mount.empty() ? std::string("not connected") : human_storage(usb_mount));
     y += 34;
 
     ui_.text(x, y, 1, theme::TextDim, "SAVE TO");

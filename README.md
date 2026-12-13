@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 16-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.15`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.16`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 302](https://img.shields.io/badge/host%20tests-320%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.15-4C8DFF)
+![Host tests: 302](https://img.shields.io/badge/host%20tests-324%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.16-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -45,7 +45,7 @@ GoldHEN's package installer already watches.
 | Free-space guard | `statfs()` pre-flight with a **64 MiB** safety margin |
 | Resume | persistent `.state` sidecar, offset-exact across reboots |
 | Expired links | detected (401/403/410, HTML page, size change) and preserved for a refresh |
-| Storage | real `statfs()` free/total, with parent-mount fallback and a web storage strip |
+| Storage | real `fstatfs()` free/total, parent-mount + USB fallback, web storage strip |
 | Session-gated hosts | custom `Referer` / `Cookie` injection on probe and chunks |
 | Archives | streaming ZIP extraction on console (zip-slip safe) |
 
@@ -213,14 +213,18 @@ treated as resumable conditions:
 
 ### Storage that tells the truth
 
-On retail hardware the OpenOrbis libc's `statvfs()`/`statfs()` do not line up
-with the FreeBSD 9 kernel ABI, so every counter read back as zero. OribusDM
-issues `SYS_statfs` (396) directly against the kernel layout (field offsets are
-compile-time asserted) and, if a leaf reports nothing, walks up
-`/data/pkg → /data → /user → /` before giving up. The console shows **free of
-total** for both destinations, and the web UI adds a storage strip plus a
-`/data/pkg` ↔ `/mnt/usb0` save-destination switch, so the same numbers and
-controls are available from a browser.
+On retail hardware the OpenOrbis libc's `statvfs()`/`statfs()` do not surface
+the kernel counters, and its `syscall()` is a stub that returns `-1`/`ENOSYS`
+without entering the kernel. OribusDM therefore opens the mount and calls
+`fstatfs()` on the descriptor — libc forwards it to libkernel's real `_fstatfs`
+— reading the reply through the FreeBSD 9 layout with compile-time asserted
+field offsets. A missing leaf walks up `/data/pkg → /data → /user → /`; USB
+sticks are tried at `/mnt/usb0` then `/mnt/usb1` and never fall back to internal
+space. The first probes log their exact `open`/`fstatfs` return codes and
+`errno` to `/data/pkg/oribusdm.log`, so a refused mount is immediately
+diagnosable. The console shows **free of total** for both destinations, and the
+web UI adds a storage strip plus a save-destination switch, so the same numbers
+and controls are available from a browser.
 
 ---
 
@@ -277,7 +281,7 @@ download cannot be deleted.
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.15.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.16.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -316,7 +320,7 @@ make distclean && make release
 ```
 
 `make release` produces `OribusDM.pkg` and a versioned snapshot at
-`releases/OribusDM-v1.0.15.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.16.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -342,8 +346,8 @@ runs on a workstation under `-DORIBUS_HOST_BUILD`:
 /tmp/oribus_host_test
 ```
 
-**320 assertions across 19 host test groups.** Without an archive fixture the
-extraction group is skipped (307 assertions); to run all of them, generate the
+**324 assertions across 19 host test groups.** Without an archive fixture the
+extraction group is skipped (311 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash
