@@ -5,10 +5,10 @@
  * The .pkg carries the plugin at /app0/assets/OribusDM.prx. On every launch the
  * application compares that bundled copy against
  * /data/GoldHEN/plugins/OribusDM.prx and copies it only when it is missing or
- * byte-different, then ensures the plugin is listed exactly once under BOTH
- * [SceShellUI] and [ShellUI] in /data/GoldHEN/plugins.ini (GoldHEN releases
- * differ in which name they use) and removes any stale [default] entry so the
- * PRX is never injected into games or the .pkg app.
+ * byte-different, then ensures the plugin is listed exactly once under
+ * [default], [SceShellUI] and [ShellUI] in /data/GoldHEN/plugins.ini. That
+ * covers [default]-only GoldHEN builds and ShellUI-capable builds, while the
+ * PRX self-guard and the single-instance lock keep game/app loads safe.
  *
  * All helpers are header-only and parameterised by path so the host test suite
  * can exercise the byte-diff and INI idempotency rules without touching /data.
@@ -138,21 +138,23 @@ inline bool plugins_ini_is_section(const std::string &line, const std::string &n
     return to_lower(trim(trimmed.substr(1, trimmed.size() - 2))) == to_lower(name);
 }
 
-// GoldHEN injects [default] plugins into every title, including games and the
-// OribusDM .pkg app itself. The background PRX must only ever load into
-// SceShellUI, so the target section is explicit and [default] is purged.
+// GoldHEN releases differ in their plugin section names. Registering under
+// all three covers ShellUI-capable builds ([SceShellUI]/[ShellUI]) and
+// [default]-only builds, where the PRX runs whenever a game/app is open.
+// The PRX self-guard and the single-instance lock keep those loads safe.
 constexpr const char *kGoldhenPluginSection = "SceShellUI";
 constexpr const char *kGoldhenPluginSectionLegacy = "ShellUI";
 constexpr const char *kGoldhenDefaultSection = "default";
 
-// Ensure `entry` appears exactly once under `target_section` while removing
-// every occurrence from `purge_section` (the historical [default] line).
-// Comments, unrelated entries and all other sections are preserved. Running
-// the function twice produces a byte-identical string.
+// Ensure `entry` appears exactly once under `target_section`. An optional
+// `purge_section` removes it from another section when a caller explicitly
+// requests migration; the universal registration below never does. Comments,
+// unrelated entries and all other sections are preserved. Running the function
+// twice produces a byte-identical string.
 inline std::string ensure_plugins_ini_entry(
     const std::string &content, const std::string &entry,
     const std::string &target_section = kGoldhenPluginSection,
-    const std::string &purge_section = kGoldhenDefaultSection)
+    const std::string &purge_section = std::string())
 {
     std::vector<std::string> lines;
     std::string current;
@@ -221,9 +223,9 @@ inline std::string ensure_plugins_ini_entry(
             continue;
         }
 
-        if (in_section == purge && plugins_ini_line_is_entry(line, entry))
+        if (!purge.empty() && in_section == purge && plugins_ini_line_is_entry(line, entry))
         {
-            // Never let GoldHEN inject this PRX into games or the .pkg app.
+            // Optional cleanup for callers that explicitly request a purge.
             continue;
         }
 
@@ -255,14 +257,18 @@ inline std::string ensure_plugins_ini_entry(
     return result;
 }
 
-// GoldHEN releases disagree on the section spelling, so write both. Each
-// pass also strips [default], which keeps the migration idempotent.
-inline std::string ensure_plugins_ini_entry_both(const std::string &content,
-                                                  const std::string &entry)
+// Register once under [default], [SceShellUI] and [ShellUI]. No pass purges
+// another section, so an existing user entry is never removed. Running the
+// helper twice produces a byte-identical file.
+inline std::string ensure_plugins_ini_entry_all(const std::string &content,
+                                                 const std::string &entry)
 {
-    std::string updated = ensure_plugins_ini_entry(content, entry);
+    std::string updated =
+        ensure_plugins_ini_entry(content, entry, kGoldhenDefaultSection, std::string());
+    updated = ensure_plugins_ini_entry(updated, entry, kGoldhenPluginSection,
+                                       std::string());
     updated = ensure_plugins_ini_entry(updated, entry, kGoldhenPluginSectionLegacy,
-                                       kGoldhenDefaultSection);
+                                       std::string());
     return updated;
 }
 
@@ -354,11 +360,11 @@ inline PluginInstallResult install_background_plugin_at(const std::string &sourc
         result.up_to_date = true;
     }
 
-    // plugins.ini: inject once under both ShellUI section spellings, purge
-    // [default], and preserve every other line.
+    // plugins.ini: inject once under [default], [SceShellUI] and [ShellUI],
+    // preserving every other line/section/comment.
     std::string ini_content;
     const bool ini_exists = read_text_file(ini, ini_content);
-    const std::string updated = ensure_plugins_ini_entry_both(ini_content, destination);
+    const std::string updated = ensure_plugins_ini_entry_all(ini_content, destination);
 
     if (updated != ini_content)
     {

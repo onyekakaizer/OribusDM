@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 24-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.28`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.29`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 1119](https://img.shields.io/badge/host%20tests-1132%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.28-4C8DFF)
+![Host tests: 1122](https://img.shields.io/badge/host%20tests-1135%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.29-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -45,10 +45,10 @@ GoldHEN's package installer already watches.
   process/title, guard verdict and `:8080` state to
   `/data/pkg/.oribusdm_prx.log`; the TV HUD surfaces it in the
   `Background Plugin:` line.
-* **ShellUI-only background plugin** — `plugins.ini` registers the PRX under
-  both `[SceShellUI]` and `[ShellUI]`, purges stale `[default]` entries, and
-  `module_start` refuses ORBD00001/CUSA/PPSA while allowing unreadable-title
-  ShellUI contexts.
+* **Universal background plugin** — `plugins.ini` registers the PRX under
+  `[default]`, `[SceShellUI]` and `[ShellUI]`, covering both GoldHEN section
+  schemes. `module_start` blocks only ORBD00001; games and ShellUI share one
+  engine through the instance lock.
 * **A companion GoldHEN background plugin** — `OribusDM.prx` keeps downloading
   while you play a PS4 game, and the `.pkg` app automatically installs it and
   turns into a live TV client of the running plugin.
@@ -75,7 +75,7 @@ GoldHEN's package installer already watches.
 | Diagnostics | one-click **View** for `oribusdm.log` (64 KiB tail), live `storage_diag` in `/api/status` |
 | Direct install | drag & drop a `.pkg`: BGFT/ShellCore streams it from the browser through a loopback Range relay into `/user/app` |
 | Background downloads | optional GoldHEN plugin (`OribusDM.prx`) runs the engine + `:8080` in ShellCore while a game is in the foreground; **24 MiB** disk-writer pool per job |
-| Auto-install | the `.pkg` copies its bundled plugin to `/data/GoldHEN/plugins/OribusDM.prx` only when missing/byte-different, then idempotently ensures it is listed once under both `[SceShellUI]` and `[ShellUI]` and removes any stale `[default]` line so it never injects into games or the `.pkg` app |
+| Auto-install | the `.pkg` copies its bundled plugin to `/data/GoldHEN/plugins/OribusDM.prx` only when missing/byte-different, then idempotently ensures it is listed once under `[default]`, `[SceShellUI]` and `[ShellUI]`, covering default-only and ShellUI-capable GoldHEN builds |
 | TV client mode | if the plugin already serves `127.0.0.1:8080`, the app polls `/api/status` and forwards controls instead of starting a second engine |
 | Remote controls | browser **Pause / Resume / Cancel** on every job card via `POST /api/{pause,resume,cancel}` |
 | Saved-file install | **Install** on any saved `.pkg` via `POST /api/install`; BGFT's `RegisterTaskByStorageEx` installs the existing file without a second copy |
@@ -623,10 +623,11 @@ so the fix is visible on the TV before the transfer stalls.
 
 The standalone app is still the primary interface, but v1.0.25 introduced a
 companion GoldHEN plugin: **`releases/OribusDM.prx`**. v1.0.26 added
-saved-package installs and Auto-Install; v1.0.27 pins it to SceShellUI and
-hardens startup. Loaded by GoldHEN into SceShellUI, it
-runs the same `IdmEngine` and `WebPasteServer` (`:8080`) on a background pthread,
-so a multi-gigabyte download continues while a PS4 game owns the foreground.
+saved-package installs and Auto-Install; v1.0.27/v1.0.28 hardened startup and
+added on-console diagnostics; v1.0.29 registers it for every GoldHEN section
+scheme. It runs the same `IdmEngine` and `WebPasteServer` (`:8080`) on a
+background pthread, so a multi-gigabyte download continues while a PS4 game
+owns the foreground.
 
 ### Zero-FTP installation
 
@@ -637,24 +638,23 @@ every launch the app:
 2. Copies it over only when the destination is missing or **byte-different**
    (write to `.tmp`, then atomic rename).
 3. Reads `/data/GoldHEN/plugins.ini`, ensures the plugin path appears **exactly
-   once under both `[SceShellUI]` and `[ShellUI]`** (GoldHEN releases disagree
-   on the spelling), removes any stale copy from `[default]`, preserves every
+   once under `[default]`, `[SceShellUI]` and `[ShellUI]`**, preserves every
    other section/comment, writes a `.bak` of the previous file and atomically
    replaces it. Running the repair twice produces a byte-identical file.
 
-`[default]` would inject the PRX into every title, including games and the
-OribusDM `.pkg` app itself. The installer migrates old layouts automatically,
-and `module_start` re-checks the host process before touching the CRT, lock or
-network stack. It blocks `ORBD00001`, `CUSA*`/`PPSA*` games and a conflicting
-game title, while allowing `SceShellUI`, `ShellUI`, `NPXS*`, and system
-contexts where `/app0/sce_sys/param.sfo` is unreadable. An atomic `started`
-gate makes double `module_start`/`_init` calls a no-op.
+This covers both deployment models. ShellUI-capable GoldHEN builds keep the
+PRX alive in `SceShellUI` 24/7; `[default]`-only builds load it whenever a game
+or app is open. Game/app loads are safe: `module_start` blocks only
+`ORBD00001` (the OribusDM `.pkg` app itself), and `/data/pkg/.oribusdm.lock`
+makes any second load yield to the existing engine instead of starting a
+competing one. An atomic `started` gate also makes double
+`module_start`/`_init` calls a no-op.
 
 The guard result is written as one line to `/data/pkg/.oribusdm_prx.log`
 (process, title, verdict, `server=running|not-started`). The `.pkg` app reads
-that file and shows it in the HUD, e.g.
-`Background Plugin: Active - SceShellUI, :8080`, so on-console state is visible
-without FTP.
+that file and shows it in the HUD: before the first PRX run the line reads
+`Installed (active in ShellUI / games)`, and while serving it reads e.g.
+`Active - SceShellUI, :8080`, so on-console state is visible without FTP.
 
 The TV HUD reports the result in the **BACKGROUND PLUGIN** line:
 
@@ -716,7 +716,7 @@ enough.
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.28.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.29.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -756,7 +756,7 @@ make distclean && make release
 
 `make release` produces `OribusDM.pkg`, the background plugin at
 `releases/OribusDM.prx`, and a versioned snapshot at
-`releases/OribusDM-v1.0.28.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.29.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -794,11 +794,12 @@ the v1.0.26 **saved-package install / auto-install** rules (safe path
 resolution inside the console save roots, `..` and outside-root rejection,
 missing/non-`.pkg` responses, `.oribusdm.conf` persistence, the one-shot
 completion gate, and the `/api/status` settings fragment), and the v1.0.27
-**PRX host guard** (`[SceShellUI]` placement, stale `[default]` removal,
-OribusDM/game rejection), and the v1.0.28 **dual-section / diagnostic**
-behaviour (both `[SceShellUI]` and `[ShellUI]` generation, relaxed
-ShellUI/system-context verdicts, and `.oribusdm_prx.log` formatting/parsing) —
-builds and runs on a workstation under `-DORIBUS_HOST_BUILD`:
+**PRX host guard**, the v1.0.28 **dual-section / diagnostic** behaviour
+(`[SceShellUI]`/`[ShellUI]` generation, `.oribusdm_prx.log`
+formatting/parsing), and the v1.0.29 **universal registration** rules
+(`[default]` + `[SceShellUI]` + `[ShellUI]` generation, idempotency,
+ORBD-only blocking and HUD status wording) — builds and runs on a workstation
+under `-DORIBUS_HOST_BUILD`:
 
 ```bash
 /usr/bin/clang++ -std=c++17 -O1 -Iinclude -DORIBUS_HOST_BUILD \
@@ -807,8 +808,8 @@ builds and runs on a workstation under `-DORIBUS_HOST_BUILD`:
 /tmp/oribus_host_test
 ```
 
-**1132 assertions across 50 host test groups.** Without an archive fixture the
-extraction group is skipped (1119 assertions); to run all of them, generate the
+**1135 assertions across 50 host test groups.** Without an archive fixture the
+extraction group is skipped (1122 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash

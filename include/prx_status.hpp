@@ -132,38 +132,46 @@ inline bool write_prx_status_line(const std::string &path, const PrxStatusInfo &
     return write_text_file(path, format_prx_status_line(info) + "\n");
 }
 
-inline std::string prx_status_hud_detail(const PrxStatusInfo &info)
+inline std::string prx_status_host_label(const PrxStatusInfo &info)
 {
     std::string who = trim(info.process_name);
     if (who.empty() || prx_status_equals_ci(who, "eboot.bin") || prx_status_equals_ci(who, "unknown"))
         who = trim(info.title_id);
     if (who.empty())
         who = "unknown";
+    return who;
+}
 
-    return who + (info.server_running ? ", :8080" : ", no :8080");
+inline std::string prx_status_hud_detail(const PrxStatusInfo &info)
+{
+    return prx_status_host_label(info) +
+           (info.server_running ? ", :8080" : ", no :8080");
 }
 
 inline std::string prx_status_hud_text(bool active, bool installed, bool reboot_required,
                                        bool have_log, const PrxStatusInfo &info)
 {
+    (void)reboot_required;
     const std::string detail = prx_status_hud_detail(info);
 
     if (active)
-        return have_log ? "Background Plugin: Active - " + detail : "Background Plugin: Active";
-
-    if (have_log && info.server_running)
-        return "Background Plugin: :8080 in log (probe failed)";
-
-    if (have_log)
     {
-        return std::string(installed ? "Installed" : "Not installed") +
-               " (last PRX: " + detail + ")";
+        // A successful :8080 probe is authoritative: a game process may have
+        // written the last log line while yielding to the ShellUI instance.
+        return have_log ? "Active - " + prx_status_host_label(info) + ", :8080"
+                        : "Active - :8080";
     }
 
+    if (have_log && info.server_running)
+        return "Active in log - " + detail;
+
+    if (have_log)
+        return std::string(installed ? "Installed" : "Not installed") +
+               " - last PRX: " + detail;
+
     if (installed)
-        return reboot_required ? "Installed (reboot once to enable)"
-                               : "Background Plugin: Installed";
-    return "Background Plugin: Not installed";
+        return "Installed (active in ShellUI / games)";
+    return "Not installed";
 }
 
 } // namespace oribus

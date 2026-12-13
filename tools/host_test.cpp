@@ -3528,6 +3528,23 @@ void test_plugin_installer()
     const std::vector<uint8_t> plugin = {'P', 'R', 'X', 1, 0, 0xFF, 0x42};
     check(write_binary_file(source, plugin), "write bundled plugin");
 
+    auto section_has_entry = [](const std::string &text, const std::string &section,
+                                const std::string &wanted) {
+        std::string current;
+        for (const std::string &line : split(text, '\n'))
+        {
+            const std::string trimmed = trim(line);
+            if (trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']')
+            {
+                current = to_lower(trim(trimmed.substr(1, trimmed.size() - 2)));
+                continue;
+            }
+            if (current == to_lower(section) && trim(line) == wanted)
+                return true;
+        }
+        return false;
+    };
+
     const PluginInstallResult first =
         install_background_plugin_at(source, destination, ini);
     check(first.ok && first.copied, "missing destination is copied");
@@ -3538,11 +3555,13 @@ void test_plugin_installer()
 
     std::string ini_content;
     check(read_text_file(ini, ini_content), "plugins.ini was created");
-    check(ini_content == std::string("[SceShellUI]\n") + destination + "\n[ShellUI]\n" +
-                              destination + "\n",
-          "plugins.ini lists the plugin once under [SceShellUI] and [ShellUI]");
-    check(ini_content.find("[default]") == std::string::npos,
-          "fresh plugins.ini has no [default] section");
+    check(ini_content == std::string("[default]\n") + destination + "\n[SceShellUI]\n" +
+                              destination + "\n[ShellUI]\n" + destination + "\n",
+          "plugins.ini lists the plugin once under all three sections");
+    check(section_has_entry(ini_content, "default", destination) &&
+              section_has_entry(ini_content, "SceShellUI", destination) &&
+              section_has_entry(ini_content, "ShellUI", destination),
+          "fresh plugins.ini covers default and both ShellUI spellings");
 
     const PluginInstallResult second =
         install_background_plugin_at(source, destination, ini);
@@ -3581,86 +3600,78 @@ void test_plugin_installer()
         return count;
     };
 
-    auto section_has_entry = [](const std::string &text, const std::string &section,
-                                const std::string &wanted) {
-        std::string current;
-        for (const std::string &line : split(text, '\n'))
-        {
-            const std::string trimmed = trim(line);
-            if (trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']')
-            {
-                current = to_lower(trim(trimmed.substr(1, trimmed.size() - 2)));
-                continue;
-            }
-            if (current == to_lower(section) && trim(line) == wanted)
-                return true;
-        }
-        return false;
-    };
 
-    // A stale [default] line must be removed, even when [SceShellUI] already
-    // has the correct entry. The game-section copy is unrelated and stays.
-    const std::string stale_default =
-        "[default]\n" + entry + "\n[game]\n" + entry + "\n[SceShellUI]\n" + entry + "\n";
-    const std::string migrated = ensure_plugins_ini_entry_both(stale_default, entry);
+
+    // Existing entries in all sections are preserved; missing sections are
+    // added exactly once. No section is ever purged.
+    const std::string existing_all =
+        "[default]\n" + entry + "\n[game]\n" + entry + "\n[SceShellUI]\n" +
+        entry + "\n";
+    const std::string migrated = ensure_plugins_ini_entry_all(existing_all, entry);
+    check(section_has_entry(migrated, "default", entry),
+          "existing [default] entry is preserved");
     check(section_has_entry(migrated, "SceShellUI", entry),
-          "stale [default] plugin migrates under [SceShellUI]");
+          "existing [SceShellUI] entry is preserved");
     check(section_has_entry(migrated, "ShellUI", entry),
-          "stale [default] plugin also registers under [ShellUI]");
-    check(!section_has_entry(migrated, "default", entry),
-          "stale [default] plugin line is removed");
+          "missing [ShellUI] entry is added");
     check(section_has_entry(migrated, "game", entry),
           "a game-specific entry is left untouched");
-    check(count_occurrences(migrated) == 3,
-          "both ShellUI sections plus the game entry remain");
-    check(ensure_plugins_ini_entry_both(migrated, entry) == migrated,
-          "[SceShellUI] migration is idempotent");
+    check(count_occurrences(migrated) == 4,
+          "all three target sections plus the game entry remain");
+    check(ensure_plugins_ini_entry_all(migrated, entry) == migrated,
+          "tri-section registration is idempotent");
 
-    // A file with only [default] is moved to a new [SceShellUI] section.
+    // A file with only [default] keeps it and gains both ShellUI sections.
     const std::string default_only = "[default]\n" + entry + "\n";
-    const std::string default_migrated = ensure_plugins_ini_entry_both(default_only, entry);
-    check(default_migrated == std::string("[default]\n[SceShellUI]\n") + entry +
-                                  "\n[ShellUI]\n" + entry + "\n",
-          "default-only file gets both ShellUI sections and loses the old line");
+    const std::string default_migrated = ensure_plugins_ini_entry_all(default_only, entry);
+    check(default_migrated == std::string("[default]\n") + entry +
+                                  "\n[SceShellUI]\n" + entry + "\n[ShellUI]\n" +
+                                  entry + "\n",
+          "default-only file gains both ShellUI sections");
 
-    // Duplicate entries in the target section collapse to one.
+    // Duplicate entries in one section collapse to one; the other sections
+    // are still created.
     const std::string target_dupes = "[SceShellUI]\n" + entry + "\n" + entry + "\n";
-    const std::string target_deduped = ensure_plugins_ini_entry_both(target_dupes, entry);
-    check(count_occurrences(target_deduped) == 2,
-          "duplicate [SceShellUI] entries collapse to one per section");
-    check(target_deduped == std::string("[SceShellUI]\n") + entry +
-                                  "\n[ShellUI]\n" + entry + "\n",
-          "duplicate cleanup preserves both target sections");
+    const std::string target_deduped = ensure_plugins_ini_entry_all(target_dupes, entry);
+    check(count_occurrences(target_deduped) == 3,
+          "duplicates collapse while all three sections remain");
+    check(section_has_entry(target_deduped, "default", entry) &&
+              section_has_entry(target_deduped, "SceShellUI", entry) &&
+              section_has_entry(target_deduped, "ShellUI", entry),
+          "duplicate cleanup preserves all target sections");
 
     const std::string with_other = "[game]\nfoo.prx\n";
-    const std::string injected = ensure_plugins_ini_entry_both(with_other, entry);
+    const std::string injected = ensure_plugins_ini_entry_all(with_other, entry);
     check(injected.find("[game]\nfoo.prx\n") == 0,
           "existing sections survive injection");
+    check(section_has_entry(injected, "default", entry),
+          "missing [default] section is appended with the plugin");
     check(section_has_entry(injected, "SceShellUI", entry),
           "missing [SceShellUI] section is appended with the plugin");
     check(section_has_entry(injected, "ShellUI", entry),
           "missing [ShellUI] section is appended with the plugin");
 
     const std::string crlf = "[default]\r\n" + entry + "\r\n";
-    const std::string normalised = ensure_plugins_ini_entry_both(crlf, entry);
-    check(normalised == std::string("[default]\n[SceShellUI]\n") + entry +
-                              "\n[ShellUI]\n" + entry + "\n",
-          "CRLF plugins.ini is normalised and migrated to both sections");
+    const std::string normalised = ensure_plugins_ini_entry_all(crlf, entry);
+    check(normalised == std::string("[default]\n") + entry +
+                              "\n[SceShellUI]\n" + entry + "\n[ShellUI]\n" +
+                              entry + "\n",
+          "CRLF plugins.ini is normalised across all three sections");
 
     const std::string comments = "; keep me\n[default]\n" + entry + "\n# note\nother.prx  --flag\n[game]\n";
-    const std::string commented = ensure_plugins_ini_entry_both(comments, entry);
+    const std::string commented = ensure_plugins_ini_entry_all(comments, entry);
     check(commented.find("; keep me\n") == 0, "leading comments are preserved");
     check(commented.find("# note\n") != std::string::npos, "inline comments are preserved");
     check(commented.find("other.prx  --flag\n") != std::string::npos,
           "unrelated plugin entries are preserved");
-    check(!section_has_entry(commented, "default", entry),
-          "commented default entry is removed");
+    check(section_has_entry(commented, "default", entry),
+          "commented default entry is preserved");
     check(section_has_entry(commented, "SceShellUI", entry),
-          "commented file still targets [SceShellUI]");
+          "commented file targets [SceShellUI]");
     check(section_has_entry(commented, "ShellUI", entry),
-          "commented file also targets [ShellUI]");
-    check(count_occurrences(commented) == 2,
-          "commented migration leaves one plugin line per ShellUI section");
+          "commented file targets [ShellUI]");
+    check(count_occurrences(commented) == 3,
+          "commented file has one plugin line per target section");
 
     check(background_plugin_status_text(true, true, false) == "Background Plugin: Active",
           "active plugin status line");
@@ -3715,21 +3726,21 @@ void test_prx_host_guard()
     check(verdict("ORBD00001", "") == PrxHostVerdict::RejectOribusApp,
           "ORBD00001 in the process name is refused");
 
-    check(verdict("CUSA12345", "CUSA12345") == PrxHostVerdict::RejectGame,
-          "a CUSA game title id is refused");
-    check(verdict("eboot.bin", "CUSA12345") == PrxHostVerdict::RejectGame,
-          "a CUSA game is refused even with an ambiguous name");
-    check(verdict("PPSA00001", "") == PrxHostVerdict::RejectGame,
-          "a PPSA game process name is refused");
-    check(verdict("", "PPSA00001") == PrxHostVerdict::RejectGame,
-          "a PPSA game title id is refused");
-    check(verdict("SceShellUI", "CUSA12345") == PrxHostVerdict::RejectGame,
-          "a game title under a ShellUI-looking name is refused");
-    check(verdict("", "ABCD00000") == PrxHostVerdict::RejectGame,
-          "an unknown non-NPXS title is refused");
+    check(verdict("CUSA12345", "CUSA12345") == PrxHostVerdict::AllowShellUI,
+          "a CUSA game title id is allowed");
+    check(verdict("eboot.bin", "CUSA12345") == PrxHostVerdict::AllowShellUI,
+          "a CUSA game is allowed even with an ambiguous name");
+    check(verdict("PPSA00001", "") == PrxHostVerdict::AllowShellUI,
+          "a PPSA game process name is allowed");
+    check(verdict("", "PPSA00001") == PrxHostVerdict::AllowShellUI,
+          "a PPSA game title id is allowed");
+    check(verdict("SceShellUI", "CUSA12345") == PrxHostVerdict::AllowShellUI,
+          "a game title under a ShellUI-looking name is allowed");
+    check(verdict("", "ABCD00000") == PrxHostVerdict::AllowShellUI,
+          "an unknown non-OribusDM title is allowed");
 
     check(std::string(prx_host_verdict_text(PrxHostVerdict::AllowShellUI)) ==
-              "host is SceShellUI",
+              "host allowed (non-OribusDM process)",
           "allow verdict text");
     check(std::string(prx_host_verdict_text(PrxHostVerdict::RejectOribusApp)).find("OribusDM") !=
               std::string::npos,
@@ -3802,20 +3813,26 @@ void test_prx_status_report()
     running.process_name = "SceShellUI";
     running.server_running = true;
     check(prx_status_hud_text(true, true, false, true, running) ==
-              "Background Plugin: Active - SceShellUI, :8080",
+              "Active - SceShellUI, :8080",
           "active HUD line includes process and :8080");
+    check(prx_status_hud_text(true, true, false, false, running) ==
+              "Active - :8080",
+          "active HUD line without a log still shows the server");
     check(prx_status_hud_text(false, true, false, true, running) ==
-              "Background Plugin: :8080 in log (probe failed)",
+              "Active in log - SceShellUI, :8080",
           "inactive HUD line reports a running log with a failed probe");
     check(prx_status_hud_text(false, true, true, false, PrxStatusInfo{}) ==
-              "Installed (reboot once to enable)",
-          "HUD line keeps the reboot status without a log");
+              "Installed (active in ShellUI / games)",
+          "no-log HUD line says installed for ShellUI and games");
+    check(prx_status_hud_text(false, true, false, false, PrxStatusInfo{}) ==
+              "Installed (active in ShellUI / games)",
+          "no-log HUD line ignores the reboot flag wording");
     check(prx_status_hud_text(false, false, false, false, PrxStatusInfo{}) ==
-              "Background Plugin: Not installed",
+              "Not installed",
           "HUD line reports a missing plugin");
     running.server_running = false;
     check(prx_status_hud_text(false, true, false, true, running) ==
-              "Installed (last PRX: SceShellUI, no :8080)",
+              "Installed - last PRX: SceShellUI, no :8080",
           "inactive HUD line includes the last PRX state");
 }
 
