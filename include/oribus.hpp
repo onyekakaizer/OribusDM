@@ -15,7 +15,7 @@ namespace oribus {
 // Application metadata
 // ---------------------------------------------------------------------------
 constexpr const char *kAppName    = "OribusDM";
-constexpr const char *kAppVersion = "1.0.13";
+constexpr const char *kAppVersion = "1.0.14";
 constexpr const char *kTitleId    = "ORBD00001";
 
 // Default destinations.
@@ -89,8 +89,22 @@ bool file_exists(const std::string &path);
 bool dir_exists(const std::string &path);
 bool make_dirs(const std::string &path);           // recursive mkdir -p
 uint64_t file_size(const std::string &path);       // 0 when missing
+
+// Free/total space of the filesystem that actually hosts `path`. Resolution
+// walks up to the parent mount when the leaf is missing or reports zeros, so a
+// not-yet-created /data/pkg still reports the real internal-storage numbers.
+struct StorageInfo
+{
+    uint64_t free_bytes = 0;
+    uint64_t total_bytes = 0;
+    bool ok = false;
+    std::string mount;   // path that answered (path, or one of its parents)
+};
+
+StorageInfo storage_info(const std::string &path);
 uint64_t free_space(const std::string &path);      // 0 when unavailable
 std::string human_free_space(const std::string &path);
+std::string human_storage(const std::string &path); // "312.4 GB free of 1.8 TB"
 bool remove_file(const std::string &path);
 bool rename_file(const std::string &from, const std::string &to);
 

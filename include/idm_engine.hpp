@@ -27,7 +27,11 @@ enum class JobState : int
     Extracting,
     Completed,
     Failed,
-    Cancelled
+    Cancelled,
+    // The host rejected the session link (401/403/410) or answered with a
+    // document that is not the file we were downloading. The partial file and
+    // its .state sidecar are deliberately kept so a fresh link can resume.
+    LinkExpired
 };
 
 const char *job_state_name(JobState state);

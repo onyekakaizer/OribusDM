@@ -3,6 +3,7 @@
  */
 #include "archive_extractor.hpp"
 #include "boot_log.hpp"
+#include "clear_confirmation.hpp"
 #include "file_manager.hpp"
 #include "http_client.hpp"
 #include "idm_engine.hpp"
@@ -69,6 +70,10 @@ constexpr int kPanelY = kHeaderHeight + 20;
 constexpr int kPanelH = 1080 - kFooterHeight - kPanelY - 20;
 constexpr int kRowH = 90;
 constexpr int kMaxVisibleRows = 8;
+
+// The 8x8 console font is ASCII-only, so the web UI's em dash becomes " - ".
+constexpr const char *kLinkExpiredConsole =
+    "Link expired (progress saved) - paste a new link in Refresh Link on your PC or phone";
 
 constexpr uint16_t kWebPort = 8080;
 
@@ -204,6 +209,7 @@ private:
     void render_side_panel();
     void render_footer();
     void render_keyboard();
+    void render_clear_confirm();
     void render_job_row(int index, const JobInfo &job, int x, int y, int width, int height);
     void render_stat_line(int x, int y, const std::string &label, const std::string &value);
     void render_boot_error();
@@ -256,6 +262,7 @@ private:
     uint64_t confirm_file_until_ = 0;
     uint64_t confirm_job_delete_ = 0;
     uint64_t confirm_job_until_ = 0;
+    ClearConfirmState clear_confirm_;
 
     InputMode mode_ = InputMode::Dashboard;
     std::string typed_url_;
@@ -670,6 +677,35 @@ void Application::handle_input(uint32_t buttons)
 
 void Application::handle_dashboard_input(uint32_t pressed)
 {
+    // [R2] confirmation modal captures every input while it is open.
+    if (clear_confirm_.open)
+    {
+        int direction = 0;
+        if (pressed & ORBIS_PAD_BUTTON_LEFT)
+            direction = -1;
+        if (pressed & ORBIS_PAD_BUTTON_RIGHT)
+            direction = 1;
+
+        const ClearAction action = clear_confirm_input(
+            clear_confirm_, direction, (pressed & ORBIS_PAD_BUTTON_CROSS) != 0,
+            (pressed & ORBIS_PAD_BUTTON_CIRCLE) != 0);
+
+        if (action == ClearAction::Apply)
+        {
+            engine_.clear_finished();
+            selected_ = 0;
+            scroll_ = 0;
+            status_message_ = "Cleared completed and failed entries. Files on disk were kept.";
+            status_until_ = now_ms() + 5000;
+        }
+        else if (action == ClearAction::Close)
+        {
+            status_message_ = "Clear cancelled.";
+            status_until_ = now_ms() + 3000;
+        }
+        return;
+    }
+
     jobs_ = engine_.jobs();
     jobs_refresh_at_ = now_ms();
 
@@ -743,7 +779,7 @@ void Application::handle_dashboard_input(uint32_t pressed)
             {
                 std::string error;
                 if (!delete_saved_file(path_dirname(path), path_basename(path),
-                                       locked_file_names(jobs_), error))
+                                       active_file_names(jobs_), error))
                 {
                     // No lock applies to a completed job, but report anything else.
                     boot_log_note("delete after complete failed for %s: %s",
@@ -797,10 +833,9 @@ void Application::handle_dashboard_input(uint32_t pressed)
 
     if (pressed & ORBIS_PAD_BUTTON_R2)
     {
-        engine_.clear_finished();
-        selected_ = 0;
-        status_message_ = "Cleared finished downloads.";
-        status_until_ = now_ms() + 5000;
+        // Destructive-looking actions ask first: D-Pad picks [Clear] / [Back],
+        // CROSS confirms, CIRCLE backs out. Only the queue is touched.
+        clear_confirm_open(clear_confirm_);
     }
 
     if (pressed & ORBIS_PAD_BUTTON_OPTIONS)
@@ -1016,6 +1051,7 @@ void Application::render_job_row(int index, const JobInfo &job, int x, int y, in
     case JobState::Probing:     state_color = theme::Accent;  break;
     case JobState::Extracting:  state_color = theme::Accent;  break;
     case JobState::Queued:      state_color = theme::TextDim; break;
+    case JobState::LinkExpired: state_color = theme::Warning; break;
     }
 
     const int text_x = x + 24;
@@ -1026,8 +1062,10 @@ void Application::render_job_row(int index, const JobInfo &job, int x, int y, in
     const uint32_t bar_color = (job.state == JobState::Completed) ? theme::Success
                               : (job.state == JobState::Failed || job.state == JobState::Cancelled)
                                     ? theme::Danger
-                                    : (job.state == JobState::Paused) ? theme::Warning
-                                                                      : theme::Accent;
+                                    : (job.state == JobState::Paused ||
+                                       job.state == JobState::LinkExpired)
+                                          ? theme::Warning
+                                          : theme::Accent;
 
     ui_.progress(text_x, y + 48, width - 48, 8, fraction, bar_color, theme::PanelAlt);
 
@@ -1054,14 +1092,20 @@ void Application::render_job_row(int index, const JobInfo &job, int x, int y, in
         details += "   ";
         details += job.extracted ? "extracted" : "complete";
     }
+    else if (job.state == JobState::LinkExpired)
+    {
+        details = kLinkExpiredConsole;
+    }
     else if (!job.error.empty())
     {
         details += "   ";
         details += job.error;
     }
 
-    ui_.text_clipped(text_x, y + 66, 1, width - 48,
-                     job.state == JobState::Failed ? theme::Danger : theme::TextDim, details);
+    const uint32_t details_color = (job.state == JobState::Failed) ? theme::Danger
+                                   : (job.state == JobState::LinkExpired) ? theme::Warning
+                                                                          : theme::TextDim;
+    ui_.text_clipped(text_x, y + 66, 1, width - 48, details_color, details);
 }
 
 void Application::render_jobs()
@@ -1137,11 +1181,11 @@ void Application::render_side_panel()
     ui_.text(x, y, 2, theme::Text, "STORAGE");
     y += 34;
     ui_.text(x, y, 1, theme::TextDim, "/data/pkg");
-    ui_.text_right(x + stat_width, y, 1, theme::Text, human_free_space(kDataDir));
+    ui_.text_right(x + stat_width, y, 1, theme::Text, human_storage(kDataDir));
     y += 20;
     ui_.text(x, y, 1, theme::TextDim, "/mnt/usb0");
     ui_.text_right(x + stat_width, y, 1, theme::Text,
-                   dir_exists(kUsbDir) ? human_free_space(kUsbDir) : std::string("not connected"));
+                   dir_exists(kUsbDir) ? human_storage(kUsbDir) : std::string("not connected"));
     y += 34;
 
     ui_.text(x, y, 1, theme::TextDim, "SAVE TO");
@@ -1180,7 +1224,12 @@ void Application::render_side_panel()
             connection_info += "   session headers";
         ui_.text_clipped(x, y, 1, stat_width, theme::TextDim, connection_info);
         y += 20;
-        if (!job->error.empty())
+        if (job->state == JobState::LinkExpired)
+        {
+            ui_.text_clipped(x, y, 1, stat_width, theme::Warning, kLinkExpiredConsole);
+            y += 20;
+        }
+        else if (!job->error.empty())
         {
             ui_.text_clipped(x, y, 1, stat_width, theme::Danger, job->error);
             y += 20;
@@ -1392,15 +1441,63 @@ void Application::render_footer()
     }
 
     ui_.text(kMargin, y + 22, 1, theme::TextDim,
-             "[D-PAD] select    [CROSS] pause / resume    [CIRCLE] cancel / delete file (twice)    [SQUARE] extract ZIP");
+             "[D-PAD] select    [CROSS] pause / resume    [SQUARE] cancel    [TRIANGLE] extract ZIP");
     ui_.text(kMargin, y + 46, 1, theme::TextDim,
-             "[TRIANGLE] switch save location    [L2] saved files    [L1] pause all    [R1] resume all    [R2] clear finished");
+             "[CIRCLE] cancel / delete (twice) / switch drive    [L2] saved files    [L1] pause all    [R1] resume all    [R2] clear finished");
     ui_.text(kMargin, y + 70, 1, theme::Accent,
              "[OPTIONS] type a URL with the system keyboard    [TOUCHPAD] built-in keyboard    [L3] auto-extract");
 
     const std::string clock = std::to_string(static_cast<unsigned long long>(
         (now_ms() - started_at_) / 1000)) + "s";
     (void)clock;
+}
+
+void Application::render_clear_confirm()
+{
+    // Opaque backdrop so the modal owns the screen while it is open.
+    ui_.rect(0, 0, 1920, 1080, theme::Background);
+
+    const int panel_w = 820;
+    const int panel_h = 300;
+    const int x = (1920 - panel_w) / 2;
+    const int y = (1080 - panel_h) / 2;
+
+    ui_.rect(x, y, panel_w, panel_h, theme::Panel);
+    ui_.border(x, y, panel_w, panel_h, theme::AccentDeep, 2);
+
+    ui_.text_centered(x + panel_w / 2, y + 36, 2, theme::Text,
+                      "CLEAR FINISHED DOWNLOADS?");
+    ui_.text_centered(x + panel_w / 2, y + 104, 1, theme::TextDim,
+                      "Removes completed and failed entries from the queue.");
+    ui_.text_centered(x + panel_w / 2, y + 128, 1, theme::TextDim,
+                      "Files already saved on disk are kept.");
+
+    const int button_w = 240;
+    const int button_h = 56;
+    const int gap = 32;
+    const int total = button_w * 2 + gap;
+    int bx = x + (panel_w - total) / 2;
+    const int by = y + 170;
+
+    const bool clear_selected = (clear_confirm_.choice == ClearChoice::Clear);
+
+    ui_.rect(bx, by, button_w, button_h,
+             clear_selected ? theme::Accent : theme::PanelAlt);
+    if (clear_selected)
+        ui_.border(bx, by, button_w, button_h, theme::White, 2);
+    ui_.text_centered(bx + button_w / 2, by + (button_h - 15) / 2, 1,
+                      clear_selected ? theme::White : theme::Text, "CLEAR");
+    bx += button_w + gap;
+
+    ui_.rect(bx, by, button_w, button_h,
+             !clear_selected ? theme::Accent : theme::PanelAlt);
+    if (!clear_selected)
+        ui_.border(bx, by, button_w, button_h, theme::White, 2);
+    ui_.text_centered(bx + button_w / 2, by + (button_h - 15) / 2, 1,
+                      !clear_selected ? theme::White : theme::Text, "BACK");
+
+    ui_.text_centered(x + panel_w / 2, y + 250, 1, theme::TextFaint,
+                      "[D-PAD left/right] choose    [CROSS] confirm    [CIRCLE] back");
 }
 
 void Application::render_keyboard()
@@ -1481,7 +1578,7 @@ void Application::refresh_files(bool force)
     files_refresh_at_ = now;
 
     const std::vector<JobInfo> jobs = engine_.jobs();
-    files_ = list_saved_files(engine_.target(), locked_file_names(jobs));
+    files_ = list_saved_files(engine_.target(), active_file_names(jobs));
 
     if (file_selected_ >= static_cast<int>(files_.files.size()))
         file_selected_ = files_.files.empty() ? 0 : static_cast<int>(files_.files.size()) - 1;
@@ -1552,7 +1649,7 @@ void Application::delete_selected_file()
     const std::string name = files_.files[static_cast<size_t>(file_selected_)].name;
 
     std::string error;
-    if (!delete_saved_file(files_.directory, name, locked_file_names(engine_.jobs()), error))
+    if (!delete_saved_file(files_.directory, name, active_file_names(engine_.jobs()), error))
     {
         status_message_ = "Could not delete " + name + ": " + error;
         status_until_ = now_ms() + 7000;
@@ -1691,6 +1788,10 @@ void Application::render()
 
     render_side_panel();
     render_footer();
+
+    if (clear_confirm_.open)
+        render_clear_confirm();
+
     ui_.present();
 }
 

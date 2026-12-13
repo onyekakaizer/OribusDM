@@ -53,22 +53,6 @@ bool is_safe_file_name(const std::string &name)
     return true;
 }
 
-bool is_internal_file(const std::string &name)
-{
-    if (name.empty())
-        return true;
-    if (name[0] == '.')
-        return true;
-    if (ends_with_ci(name, ".state"))
-        return true;
-    if (ends_with_ci(name, ".part"))
-        return true;
-    if (name == "oribusdm.log")
-        return true;
-
-    return false;
-}
-
 std::string state_sidecar_for(const std::string &name)
 {
     if (!is_safe_file_name(name))
@@ -77,7 +61,7 @@ std::string state_sidecar_for(const std::string &name)
 }
 
 FileListing list_saved_files(const std::string &directory,
-                             const std::vector<std::string> &locked_names)
+                             const std::vector<std::string> &active_names)
 {
     FileListing listing;
     listing.directory = directory;
@@ -88,7 +72,9 @@ FileListing list_saved_files(const std::string &directory,
         return listing;
     }
 
-    listing.free_bytes = free_space(directory);
+    const StorageInfo storage = storage_info(directory);
+    listing.free_bytes = storage.free_bytes;
+    listing.total_bytes = storage.total_bytes;
 
     DIR *handle = opendir(directory.c_str());
     if (handle == nullptr)
@@ -97,43 +83,58 @@ FileListing list_saved_files(const std::string &directory,
         return listing;
     }
 
+    // First pass: every regular file, "." and ".." excluded.
+    std::vector<std::string> names;
     struct dirent *entry = nullptr;
     while ((entry = readdir(handle)) != nullptr)
     {
         const std::string name = entry->d_name;
         if (name == "." || name == "..")
             continue;
-        if (is_internal_file(name))
+
+        const std::string path = path_join(directory, name);
+        struct stat info;
+        if (stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
+            continue;
+
+        names.push_back(name);
+    }
+    closedir(handle);
+
+    std::sort(names.begin(), names.end());
+
+    for (const std::string &name : names)
+    {
+        const bool sidecar = ends_with_ci(name, ".state");
+        const bool orphan = sidecar &&
+                            !file_exists(path_join(directory, name.substr(0, name.size() - 6)));
+
+        // A sidecar next to a live payload is implementation detail.
+        if (sidecar && !orphan)
             continue;
 
         const std::string path = path_join(directory, name);
-
         struct stat info;
-        if (stat(path.c_str(), &info) != 0)
-            continue;
-        if (!S_ISREG(info.st_mode))
+        if (stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
             continue;
 
         SavedFile file;
         file.name = name;
         file.size = static_cast<uint64_t>(info.st_size);
-        file.active = is_locked(locked_names, name);
-        file.package = ends_with_ci(name, ".pkg");
-        file.archive = ends_with_ci(name, ".zip");
+        file.active = !sidecar && is_locked(active_names, name);
+        file.package = !sidecar && ends_with_ci(name, ".pkg");
+        file.archive = !sidecar && ends_with_ci(name, ".zip");
+        file.sidecar = sidecar;
+        file.orphan = orphan;
         listing.files.push_back(file);
     }
-
-    closedir(handle);
-
-    std::sort(listing.files.begin(), listing.files.end(),
-              [](const SavedFile &a, const SavedFile &b) { return a.name < b.name; });
 
     listing.ok = true;
     return listing;
 }
 
 bool delete_saved_file(const std::string &directory, const std::string &name,
-                       const std::vector<std::string> &locked_names,
+                       const std::vector<std::string> &active_names,
                        std::string &error)
 {
     error.clear();
@@ -144,7 +145,7 @@ bool delete_saved_file(const std::string &directory, const std::string &name,
         return false;
     }
 
-    if (is_locked(locked_names, name))
+    if (is_locked(active_names, name))
     {
         error = "file is in use by a download";
         return false;
@@ -153,6 +154,17 @@ bool delete_saved_file(const std::string &directory, const std::string &name,
     if (!dir_exists(directory))
     {
         error = "folder not found";
+        return false;
+    }
+
+    const bool sidecar = ends_with_ci(name, ".state");
+
+    // Deleting a sidecar while its payload still exists would resurrect an
+    // inconsistent resume entry; the payload must go first (and takes its
+    // sidecar with it).
+    if (sidecar && file_exists(path_join(directory, name.substr(0, name.size() - 6))))
+    {
+        error = "paired .state sidecar - delete the downloaded file instead";
         return false;
     }
 
@@ -177,9 +189,12 @@ bool delete_saved_file(const std::string &directory, const std::string &name,
     }
 
     // A leftover sidecar would resurrect a ghost resume entry on next boot.
-    const std::string sidecar = path + ".state";
-    if (file_exists(sidecar))
-        unlink(sidecar.c_str());
+    if (!sidecar)
+    {
+        const std::string sidecar_path = path + ".state";
+        if (file_exists(sidecar_path))
+            unlink(sidecar_path.c_str());
+    }
 
     return true;
 }

@@ -3,6 +3,8 @@
  */
 #include "oribus.hpp"
 
+#include "storage_info.hpp"
+
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -412,27 +414,58 @@ uint64_t file_size(const std::string &path)
     return static_cast<uint64_t>(st.st_size);
 }
 
+StorageInfo storage_info(const std::string &path)
+{
+    // The default save directory is ours to create; never fabricate a USB
+    // mountpoint, because that would report internal space as external.
+    if (path == kDataDir)
+        make_dirs(path);
+
+#if defined(ORIBUS_HOST_BUILD)
+    const StorageProbe probe = [](const std::string &candidate) -> StorageInfo {
+        StorageInfo info;
+        struct statvfs vfs;
+        if (statvfs(candidate.c_str(), &vfs) != 0 || vfs.f_blocks == 0)
+            return info;
+
+        info.total_bytes = static_cast<uint64_t>(vfs.f_blocks) *
+                           static_cast<uint64_t>(vfs.f_frsize);
+        info.free_bytes = vfs.f_bavail > 0
+                              ? static_cast<uint64_t>(vfs.f_bavail) *
+                                    static_cast<uint64_t>(vfs.f_frsize)
+                              : 0;
+        info.ok = true;
+        info.mount = candidate;
+        return info;
+    };
+#else
+    // PS4: libc's statvfs() is a stub (success, all-zero counters). statfs()
+    // reports the real numbers; f_bsize is the fragment size on this
+    // filesystem. A zero-block or failing leaf is retried on its parent mount.
+    const StorageProbe probe = [](const std::string &candidate) -> StorageInfo {
+        StorageInfo info;
+        struct statfs st;
+        if (statfs(candidate.c_str(), &st) != 0 || st.f_blocks == 0)
+            return info;
+
+        info.total_bytes = static_cast<uint64_t>(st.f_blocks) *
+                           static_cast<uint64_t>(st.f_bsize);
+        info.free_bytes = st.f_bavail > 0
+                              ? static_cast<uint64_t>(st.f_bavail) *
+                                    static_cast<uint64_t>(st.f_bsize)
+                              : 0;
+        info.ok = true;
+        info.mount = candidate;
+        return info;
+    };
+#endif
+
+    return resolve_storage(path, probe);
+}
+
 uint64_t free_space(const std::string &path)
 {
-#if defined(ORIBUS_HOST_BUILD)
-    // Workstations: the normal POSIX interface, which is reliable here.
-    struct statvfs vfs;
-    if (statvfs(path.c_str(), &vfs) != 0)
-        return 0;
-    return static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
-#else
-    // PS4: libc's statvfs() returns success with all-zero counters, which the UI
-    // and /api/files surfaced as "0 B free" and the engine could not use for a
-    // free-space guard. statfs() returns the real numbers; f_bsize is the
-    // fragment size on this filesystem. f_bavail is signed, so a nonsensical
-    // negative value is reported as "unknown" rather than a huge free count.
-    struct statfs st;
-    if (statfs(path.c_str(), &st) != 0)
-        return 0;
-    if (st.f_bavail <= 0)
-        return 0;
-    return static_cast<uint64_t>(st.f_bavail) * static_cast<uint64_t>(st.f_bsize);
-#endif
+    return storage_info(path).free_bytes;
 }
 
 std::string human_free_space(const std::string &path)
@@ -441,6 +474,14 @@ std::string human_free_space(const std::string &path)
     if (bytes == 0)
         return "n/a";
     return format_bytes(bytes) + " free";
+}
+
+std::string human_storage(const std::string &path)
+{
+    const StorageInfo info = storage_info(path);
+    if (!info.ok)
+        return "n/a";
+    return format_bytes(info.free_bytes) + " free of " + format_bytes(info.total_bytes);
 }
 
 bool remove_file(const std::string &path)

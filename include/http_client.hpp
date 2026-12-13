@@ -58,7 +58,9 @@ public:
                       const HttpAuth &auth = HttpAuth());
 
     // Stream a byte range into on_data. range_end < 0 means "to end of file".
-    // Returns true when the whole range was delivered.
+    // The optional metadata outputs describe the response that was opened, so a
+    // caller that owns saved progress can tell a real continuation from an
+    // expired-link HTML page or a different payload.
     static bool fetch(const std::string &url,
                       uint64_t range_start,
                       int64_t range_end,
@@ -68,7 +70,10 @@ public:
                       uint64_t *bytes_out,
                       std::string *error_out,
                       const HttpAuth &auth = HttpAuth(),
-                      bool *range_dropped = nullptr);
+                      bool *range_dropped = nullptr,
+                      std::string *content_type_out = nullptr,
+                      bool *content_length_known_out = nullptr,
+                      uint64_t *content_length_out = nullptr);
 
     // Download a small document (used by the ZIP / link helpers) into memory.
     static bool get_text(const std::string &url, std::string &out, size_t max_bytes = 64 * 1024);

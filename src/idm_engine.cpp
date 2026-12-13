@@ -1,5 +1,5 @@
 /* OribusDM - PS4 download manager
- * idm_engine.cpp - eight connection segmented downloader with resume support.
+ * idm_engine.cpp - 16-connection segmented downloader with resume support.
  */
 #include "idm_engine.hpp"
 
@@ -9,6 +9,7 @@
 #include "disk_space.hpp"
 #include "download_state.hpp"
 #include "http_client.hpp"
+#include "link_guard.hpp"
 #include "oribus.hpp"
 #include "thread_util.hpp"
 
@@ -57,6 +58,7 @@ const char *job_state_name(JobState state)
     case JobState::Completed:   return "Completed";
     case JobState::Failed:      return "Failed";
     case JobState::Cancelled:   return "Cancelled";
+    case JobState::LinkExpired: return "Link expired";
     }
     return "Unknown";
 }
@@ -69,6 +71,8 @@ bool job_state_is_active(JobState state)
 
 bool job_state_is_finished(JobState state)
 {
+    // LinkExpired is intentionally NOT finished: it still owns resumable bytes
+    // on disk and must survive [R2] "clear finished" / clear_finished().
     return state == JobState::Completed || state == JobState::Failed ||
            state == JobState::Cancelled;
 }
@@ -115,8 +119,14 @@ struct IdmEngine::Job
     // interrupted v1.0.11 (8-way) download keeps its original boundaries.
     int connection_cap = kMaxConnections;
 
+    // The host rejected the session link or returned a different document.
+    // The finaliser turns this into JobState::LinkExpired without touching the
+    // partial file or its .state sidecar.
+    std::atomic<bool> link_expired{false};
+    std::atomic<bool> resume_refused{false};
+
     // The server answered a ranged request with 200 OK: we restart the job as
-    // a single stream exactly once.
+    // a single stream exactly once (only when there is no progress to lose).
     bool single_retry_done = false;
 
     int chunk_count = 1;
@@ -690,7 +700,7 @@ bool IdmEngine::refresh_url(uint64_t id, const std::string &new_url,
 
     const JobState state = job->get_state();
 
-    // Only settled jobs can be refreshed safely: rewriting the URL while eight
+    // Only settled jobs can be refreshed safely: rewriting the URL while its
     // workers are reading it would be a data race.
     if (job_state_is_active(state))
     {
@@ -790,7 +800,7 @@ void IdmEngine::resume(uint64_t id)
 
         const JobState state = job->get_state();
         if (state == JobState::Paused || state == JobState::Failed ||
-            state == JobState::Cancelled)
+            state == JobState::Cancelled || state == JobState::LinkExpired)
         {
             job->pause_req.store(false);
             job->cancel_req.store(false);
@@ -812,8 +822,10 @@ void IdmEngine::cancel(uint64_t id)
 
         const JobState state = job->get_state();
         if (state == JobState::Queued || state == JobState::Paused ||
-            state == JobState::Failed)
+            state == JobState::Failed || state == JobState::LinkExpired)
         {
+            // Explicit user cancel is the ONLY path allowed to unlink the
+            // partial file and its .state sidecar.
             job->set_state(JobState::Cancelled);
             if (!job->path.empty())
             {
@@ -870,7 +882,8 @@ void IdmEngine::resume_all()
         for (auto &job : impl_->jobs)
         {
             const JobState state = job->get_state();
-            if (state == JobState::Paused || state == JobState::Failed)
+            if (state == JobState::Paused || state == JobState::Failed ||
+                state == JobState::LinkExpired)
             {
                 job->pause_req.store(false);
                 job->cancel_req.store(false);
@@ -884,10 +897,14 @@ void IdmEngine::resume_all()
 
 void IdmEngine::clear_finished()
 {
+    // [R2] is a queue cleanup only: completed and failed entries disappear from
+    // the list, and no file or .state sidecar on disk is ever touched. Paused,
+    // link-expired, cancelled and live jobs survive.
     std::lock_guard<std::mutex> lock(impl_->mutex);
     for (auto it = impl_->jobs.begin(); it != impl_->jobs.end();)
     {
-        if (job_state_is_finished((*it)->get_state()))
+        const JobState state = (*it)->get_state();
+        if (state == JobState::Completed || state == JobState::Failed)
             it = impl_->jobs.erase(it);
         else
             ++it;
@@ -1124,6 +1141,8 @@ void IdmEngine::restore_sessions()
 void IdmEngine::process(const std::shared_ptr<Job> &job)
 {
     job->pause_req.store(false);
+    job->link_expired.store(false);
+    job->resume_refused.store(false);
 
     // --- Probe -------------------------------------------------------------
     if (!job->probed.load())
@@ -1321,9 +1340,13 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 bool range_dropped = false;
 
                 const int64_t request_end = ranged ? static_cast<int64_t>(last) : -1;
+                std::string content_type;
+                bool content_length_known = false;
+                uint64_t content_length = 0;
                 const bool ok = HttpClient::fetch(job->url, pos, request_end, sink, cancelled,
                                                   &status, &bytes, &error, job->auth(),
-                                                  &range_dropped);
+                                                  &range_dropped, &content_type,
+                                                  &content_length_known, &content_length);
 
                 // Settle the batch before deciding anything else: the sink may
                 // have accepted bytes that a cancelled/failed fetch left
@@ -1358,10 +1381,73 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                     return;
                 }
 
+                // An expired session link is not retryable: stop immediately
+                // and let the finaliser keep the partial file for a refresh.
+                if (http_status_is_link_expired(status))
+                {
+                    job->link_expired.store(true);
+                    {
+                        std::lock_guard<std::mutex> guard(error_mutex);
+                        if (first_error.empty())
+                        {
+                            char message[96];
+                            snprintf(message, sizeof(message), "HTTP %d (link expired)", status);
+                            first_error = message;
+                        }
+                    }
+                    ORIBUS_LOG_WARN("%s: HTTP %d, session link expired - progress preserved",
+                                    job->filename.c_str(), status);
+                    outcomes[static_cast<size_t>(index)] = WorkerCode::Failed;
+                    return;
+                }
+
                 if (range_dropped)
                 {
-                    // The host ignored the Range header: flag the job for a
-                    // single-stream restart instead of failing it.
+                    const bool has_progress = job->done.load() > 0;
+
+                    ResponseMeta meta;
+                    meta.status = status;
+                    meta.content_type = content_type;
+                    meta.content_length_known = content_length_known;
+                    meta.content_length = content_length;
+
+                    if (response_invalidates_saved_progress(meta, total, has_progress))
+                    {
+                        // A 200 where a range was requested, describing an HTML
+                        // page or a different payload. Keep every saved byte.
+                        job->link_expired.store(true);
+                        {
+                            std::lock_guard<std::mutex> guard(error_mutex);
+                            if (first_error.empty())
+                            {
+                                first_error = content_type_is_html(content_type)
+                                                  ? "server returned an HTML page (progress kept)"
+                                                  : "server payload size changed (progress kept)";
+                            }
+                        }
+                        ORIBUS_LOG_WARN("%s: response no longer matches %s - progress preserved",
+                                        job->filename.c_str(), format_bytes(job->done.load()).c_str());
+                        outcomes[static_cast<size_t>(index)] = WorkerCode::Failed;
+                        return;
+                    }
+
+                    if (has_progress)
+                    {
+                        // The host ignored Range but there is real progress on
+                        // disk. Restarting would throw it away, so stop and let
+                        // the user decide (refresh / cancel).
+                        job->resume_refused.store(true);
+                        {
+                            std::lock_guard<std::mutex> guard(error_mutex);
+                            if (first_error.empty())
+                                first_error = "server ignored Range requests (progress kept)";
+                        }
+                        outcomes[static_cast<size_t>(index)] = WorkerCode::Failed;
+                        return;
+                    }
+
+                    // Nothing downloaded yet: a clean single-stream restart is
+                    // lossless.
                     job->range_ignored.store(true);
                     {
                         std::lock_guard<std::mutex> guard(error_mutex);
@@ -1370,21 +1456,6 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                     }
                     outcomes[static_cast<size_t>(index)] = WorkerCode::Failed;
                     return;
-                }
-
-                if (status == 200 && pos > 0 && !ranged)
-                {
-                    // The server refused to resume: start this stream over.
-                    ORIBUS_LOG_WARN("%s does not support resume, restarting", job->filename.c_str());
-                    if (ftruncate(fd, 0) == 0)
-                    {
-                        const uint64_t already = job->chunk_done[index].load();
-                        job->done.store(job->done.load() > already ? job->done.load() - already : 0);
-                        job->chunk_done[index].store(0);
-                        pos = base;
-                        writer.reset(base);
-                    }
-                    continue;
                 }
 
                 // HTTP 429/503 with a ranged plan means the host refused the
@@ -1550,6 +1621,17 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     // full body. Restart once as a clean single stream rather than failing.
     if (job->range_ignored.load() && job->ranged.load() && !job->single_retry_done)
     {
+        if (job->done.load() != 0)
+        {
+            // Defensive: the worker only sets this with zero progress, but never
+            // let a restart discard saved bytes if that ever changes.
+            save_job_state(*job);
+            close(fd);
+            job->error = "server ignored Range requests (progress saved)";
+            job->set_state(JobState::Failed);
+            return;
+        }
+
         job->single_retry_done = true;
         job->ranged.store(false);
         job->range_ignored.store(false);
@@ -1622,8 +1704,22 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
     if (any_failed || (total > 0 && job->done.load() < total))
     {
+        // Fail and survive: flush the chunk bitmap, close the descriptor, and
+        // leave the partial file plus its .state sidecar exactly where they are.
         save_job_state(*job);
         close(fd);
+        job->speed.store(0.0);
+
+        if (job->link_expired.load() && job->done.load() > 0)
+        {
+            job->error = "link expired (progress saved)";
+            job->set_state(JobState::LinkExpired);
+            ORIBUS_LOG_WARN("job %llu link expired at %s - progress preserved for a refresh",
+                            static_cast<unsigned long long>(job->id),
+                            format_bytes(job->done.load()).c_str());
+            return;
+        }
+
         job->error = first_error.empty() ? "download interrupted" : first_error;
         job->set_state(JobState::Failed);
         ORIBUS_LOG_ERROR("job %llu failed: %s", static_cast<unsigned long long>(job->id),

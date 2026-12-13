@@ -12,6 +12,7 @@
 #include "oribus.hpp"
 #include "thread_util.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -34,6 +35,13 @@ namespace oribus {
 namespace {
 
 constexpr size_t kMaxRequestBytes = 32 * 1024;
+
+bool name_in_list(const std::vector<std::string> &names, const std::string &name)
+{
+    return std::find(names.begin(), names.end(), name) != names.end();
+}
+
+
 constexpr int kListenBacklog = 16;
 
 const char *kPageHtml = R"HTML(<!DOCTYPE html>
@@ -128,6 +136,19 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
   .bar > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .35s ease; }
   .state-Completed { color: var(--accent-2); }
   .state-Failed, .state-Cancelled { color: var(--danger); }
+  .state-Link-expired { color: #ffb020; }
+  .devicecard { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 12px;
+    align-items: center; justify-content: space-between; padding: 12px 16px; }
+  .storage { color: var(--muted); font-size: 13px; line-height: 1.5; }
+  .storage b { color: var(--text); font-weight: 600; }
+  .saveto { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+  .saveto button.seg { flex: 0 0 auto; padding: 7px 10px; font-size: 12px; border-radius: 9px;
+    background: #1e2938; color: var(--muted); box-shadow: none; font-weight: 600; }
+  .saveto button.seg.on { background: linear-gradient(145deg, #4c8dff, #2f6fe0); color: #fff; }
+  .saveto button.seg:disabled { opacity: .45; cursor: not-allowed; }
+  .file .badge.orphan { background: #2a2233; color: #c9a7ff; border-color: #4a3a66; }
+  .file .badge.active { background: #3a2c12; color: #ffb020; border-color: #6b4d16; }
+  button.mini.danger { background: #3a1a1f; color: #ffb3ba; }
   .job-actions { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; }
   button.mini {
     flex: 0 0 auto; padding: 8px 12px; font-size: 13px; border-radius: 10px;
@@ -209,7 +230,16 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
       </p>
     </details>
 
-    <div class="hint" id="hint">Direct http(s) links only. Saves to __TARGET__</div>
+    <div class="hint" id="hint">Direct http(s) links only. Saves to <span id="hint-target">__TARGET__</span></div>
+  </div>
+
+  <div class="card devicecard">
+    <div class="storage" id="storage">Storage: checking&hellip;</div>
+    <div class="saveto">
+      <span>Save to</span>
+      <button class="seg" type="button" data-dir="/data/pkg">/data/pkg</button>
+      <button class="seg" type="button" data-dir="/mnt/usb0" id="usb-btn">/mnt/usb0</button>
+    </div>
   </div>
 
   <div class="status">
@@ -222,7 +252,7 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
     <div id="files"><div class="job"><div class="name">Loading…</div></div></div>
   </div>
 
-  <footer>OribusDM __VERSION__ &middot; Title ID ORBD00001 &middot; writing to __TARGET__</footer>
+  <footer>OribusDM __VERSION__ &middot; Title ID ORBD00001 &middot; writing to <span id="foot-target">__TARGET__</span></footer>
 </div>
 <div class="toast" id="toast"></div>
 
@@ -243,6 +273,11 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
   var lastJobs = [];
   var refreshOpen = {};
   var refreshDraft = {};
+  var expiredFocused = {};
+  var storageEl = document.getElementById('storage');
+  var usbBtn = document.getElementById('usb-btn');
+  var hintTarget = document.getElementById('hint-target');
+  var footTarget = document.getElementById('foot-target');
 
   function anyRefreshOpen() {
     for (var key in refreshOpen) {
@@ -311,6 +346,7 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
       return;
     }
     var html = '';
+    var focusId = null;
     for (var i = 0; i < jobs.length; i++) {
       var j = jobs[i];
       var pct = j.total > 0 ? Math.min(100, (j.done / j.total) * 100) : 0;
@@ -318,15 +354,32 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
         ? fmtBytes(j.done) + ' / ' + fmtBytes(j.total)
         : fmtBytes(j.done);
       var speed = j.speed > 0 ? fmtSpeed(j.speed) : '';
-      var refreshable = (j.state === 'Paused' || j.state === 'Failed');
+      var expired = (j.state === 'Link expired');
+      var stateKey = String(j.state || '').replace(/\s+/g, '-');
+      var refreshable = (j.state === 'Paused' || j.state === 'Failed' || expired);
+
+      // A link that expired with saved bytes should put the refresh form in
+      // front of the user immediately, exactly once, with the cursor in it.
+      if (expired && !expiredFocused[j.id]) {
+        refreshOpen[j.id] = true;
+        expiredFocused[j.id] = true;
+        focusId = j.id;
+      } else if (!expired) {
+        // Re-arm the auto-focus so a second expiry in the same session is just
+        // as visible as the first.
+        delete expiredFocused[j.id];
+      }
 
       html += '<div class="job">' +
         '<div class="name">' + esc(j.name) + '</div>' +
         '<div class="bar"><i style="width:' + pct.toFixed(1) + '%"></i></div>' +
-        '<div class="meta"><span class="state-' + esc(j.state) + '">' + esc(j.state) +
+        '<div class="meta"><span class="state-' + esc(stateKey) + '">' + esc(j.state) +
         (speed ? ' · ' + speed : '') + '</span>' +
         '<span>' + esc(meta) + '</span></div>' +
-        (j.error ? '<div class="meta"><span style="color:#ff5f6d">' + esc(j.error) + '</span></div>' : '');
+        (expired
+          ? '<div class="meta"><span style="color:#ffb020">Link expired (progress saved) &mdash; ' +
+            'paste a new link in Refresh Link to continue</span></div>'
+          : (j.error ? '<div class="meta"><span style="color:#ff5f6d">' + esc(j.error) + '</span></div>' : ''));
 
       if (refreshable) {
         var open = !!refreshOpen[j.id];
@@ -356,12 +409,71 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
       html += '</div>';
     }
     host.innerHTML = html;
+
+    if (focusId !== null) {
+      var field = host.querySelector('.refresh[data-form="' + focusId + '"] .r-url');
+      if (field) field.focus();
+    }
+  }
+
+  function updateStorage(data) {
+    var storage = data.storage || {};
+    var internal = storage.internal || {};
+    var usb = storage.usb || {};
+    var target = data.target || '';
+
+    if (hintTarget) hintTarget.textContent = target;
+    if (footTarget) footTarget.textContent = target;
+
+    if (storageEl) {
+      var text = '<b>Internal</b> ' + (internal.ok
+        ? fmtBytes(internal.free) + ' free of ' + fmtBytes(internal.total)
+        : 'unavailable');
+      if (data.usb_available) {
+        text += ' &middot; <b>USB</b> ' + (usb.ok
+          ? fmtBytes(usb.free) + ' free of ' + fmtBytes(usb.total)
+          : 'unavailable');
+      } else {
+        text += ' &middot; <b>USB</b> not connected';
+      }
+      storageEl.innerHTML = text;
+    }
+
+    var buttons = document.querySelectorAll('.saveto button[data-dir]');
+    for (var i = 0; i < buttons.length; i++) {
+      var dir = buttons[i].getAttribute('data-dir');
+      var on = (dir === target);
+      buttons[i].classList.toggle('on', on);
+      if (dir === '/mnt/usb0') buttons[i].disabled = !data.usb_available;
+    }
+  }
+
+  var saveto = document.querySelector('.saveto');
+  if (saveto) {
+    saveto.addEventListener('click', function (event) {
+      var button = event.target.closest('button[data-dir]');
+      if (!button || button.disabled) return;
+      var dir = button.getAttribute('data-dir');
+      fetch('api/target', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dir: dir })
+      }).then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (!data.ok) { flash(data.error || 'Could not switch folder', true); return; }
+          flash('New downloads go to ' + data.target);
+          refreshFiles();
+          refresh();
+        })
+        .catch(function () { flash('Could not reach the PS4', true); });
+    });
   }
 
   function refresh() {
     fetch('api/status', { cache: 'no-store' })
       .then(function (r) { return r.json(); })
       .then(function (data) {
+        updateStorage(data);
         // Do not repaint while a refresh form is open: it would steal focus
         // mid-typing. The next poll after it closes catches up.
         if (!anyRefreshOpen()) render(data.jobs || []);
@@ -378,7 +490,9 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
       .then(function (r) { return r.json(); })
       .then(function (data) {
         if (filesPath) {
-          filesPath.textContent = '· ' + (data.path || '') + ' · ' + fmtBytes(data.free) + ' free';
+          filesPath.textContent = '· ' + (data.path || '') + ' · ' +
+            fmtBytes(data.free) + ' free' +
+            (data.total ? ' of ' + fmtBytes(data.total) : '');
         }
         if (!filesHost) return;
 
@@ -396,12 +510,19 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
         var html = '';
         for (var i = 0; i < data.files.length; i++) {
           var f = data.files[i];
+          var action = '';
+          if (f.active) {
+            action = '<span class="badge active">ACTIVE</span>' +
+              '<button class="mini danger" type="button" data-cancel-del="' + esc(f.name) +
+              '">Cancel &amp; delete</button>';
+          } else {
+            if (f.orphan) action += '<span class="badge orphan">ORPHAN .state</span>';
+            action += '<button class="mini" type="button" data-del="' + esc(f.name) + '">Delete</button>';
+          }
           html += '<div class="file">' +
             '<div class="fname">' + esc(f.name) + '</div>' +
             '<div class="fmeta">' + fmtBytes(f.size) + '</div>' +
-            (f.active
-              ? '<span class="badge">ACTIVE</span>'
-              : '<button class="mini" type="button" data-del="' + esc(f.name) + '">Delete</button>') +
+            action +
             '</div>';
         }
         filesHost.innerHTML = html;
@@ -411,6 +532,30 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
 
   if (filesHost) {
     filesHost.addEventListener('click', function (event) {
+      var cancelButton = event.target.closest('[data-cancel-del]');
+      if (cancelButton) {
+        var cancelName = cancelButton.getAttribute('data-cancel-del');
+        if (!window.confirm('Cancel the active download and delete ' + cancelName +
+                            ' from the PS4? The partial file and its .state are removed.')) return;
+
+        fetch('api/files/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: cancelName, cancel: true })
+        }).then(function (r) { return r.json(); })
+          .then(function (data) {
+            if (data.ok) {
+              flash('Cancelling ' + cancelName + ' — it is removed as the workers stop');
+              refreshFiles();
+              refresh();
+            } else {
+              flash(data.error || 'Cancel failed', true);
+            }
+          })
+          .catch(function () { flash('Could not reach the PS4', true); });
+        return;
+      }
+
       var button = event.target.closest('[data-del]');
       if (!button) return;
 
@@ -701,12 +846,58 @@ struct WebPasteServer::Impl
         return error;
     }
 
+    // Storage + save-destination fields shared by /api/status and /api/target.
+    std::string status_extra_json() const
+    {
+        const StorageInfo internal = storage_info(kDataDir);
+        const bool usb_available = dir_exists(kUsbDir);
+        StorageInfo usb;
+        if (usb_available)
+            usb = storage_info(kUsbDir);
+
+        std::string json = "\"target\":\"" +
+                           json_escape(engine ? engine->target() : std::string(kDataDir)) + "\"";
+        json += ",\"usb_available\":";
+        json += usb_available ? "true" : "false";
+        json += ",\"storage\":{\"internal\":{";
+        json += "\"ok\":" + std::string(internal.ok ? "true" : "false");
+        json += ",\"free\":" + std::to_string(internal.free_bytes);
+        json += ",\"total\":" + std::to_string(internal.total_bytes);
+        json += ",\"mount\":\"" + json_escape(internal.mount) + "\"}";
+        json += ",\"usb\":{";
+        json += "\"ok\":" + std::string(usb.ok ? "true" : "false");
+        json += ",\"free\":" + std::to_string(usb.free_bytes);
+        json += ",\"total\":" + std::to_string(usb.total_bytes);
+        json += ",\"mount\":\"" + json_escape(usb.mount) + "\"}}";
+        return json;
+    }
+
+    // Find a live (queued/downloading) job that owns `name`, or 0.
+    uint64_t live_job_for(const std::string &name) const
+    {
+        if (!engine || name.empty())
+            return 0;
+
+        for (const JobInfo &job : engine->jobs())
+        {
+            if (!job_is_live(job.state))
+                continue;
+
+            const std::string basename = path_basename(job.path);
+            if (job.filename == name || basename == name)
+                return job.id;
+        }
+        return 0;
+    }
+
     std::string jobs_json() const
     {
         std::string json = "{\"jobs\":[";
         if (!engine)
         {
-            json += "]}";
+            json += "],";
+            json += status_extra_json();
+            json += "}";
             return json;
         }
 
@@ -728,7 +919,9 @@ struct WebPasteServer::Impl
             json += ",\"error\":\"" + json_escape(job.error) + "\"";
             json += "}";
         }
-        json += "]}";
+        json += "],";
+        json += status_extra_json();
+        json += "}";
         return json;
     }
 
@@ -859,7 +1052,7 @@ struct WebPasteServer::Impl
                 ok = engine->refresh_url(static_cast<uint64_t>(job_id), new_url, referer, cookie);
 
             if (!ok && error.empty())
-                error = "job is not paused or failed";
+                error = "job is not paused, failed, or link-expired";
 
             if (ok)
                 notify("OribusDM: link refreshed, resuming download");
@@ -874,13 +1067,14 @@ struct WebPasteServer::Impl
         else if (request.method == "GET" && path == "/api/files")
         {
             const std::string directory = engine ? engine->target() : std::string(kDataDir);
-            const std::vector<std::string> locked =
-                engine ? locked_file_names(engine->jobs()) : std::vector<std::string>();
-            const FileListing listing = list_saved_files(directory, locked);
+            const std::vector<std::string> active =
+                engine ? active_file_names(engine->jobs()) : std::vector<std::string>();
+            const FileListing listing = list_saved_files(directory, active);
 
             std::string json = "{\"ok\":" + std::string(listing.ok ? "true" : "false");
             json += ",\"path\":\"" + json_escape(directory) + "\"";
             json += ",\"free\":" + std::to_string(listing.free_bytes);
+            json += ",\"total\":" + std::to_string(listing.total_bytes);
             if (!listing.ok)
                 json += ",\"error\":\"" + json_escape(listing.error) + "\"";
 
@@ -895,6 +1089,8 @@ struct WebPasteServer::Impl
                 json += ",\"active\":" + std::string(file.active ? "true" : "false");
                 json += ",\"package\":" + std::string(file.package ? "true" : "false");
                 json += ",\"archive\":" + std::string(file.archive ? "true" : "false");
+                json += ",\"sidecar\":" + std::string(file.sidecar ? "true" : "false");
+                json += ",\"orphan\":" + std::string(file.orphan ? "true" : "false");
                 json += "}";
             }
             json += "]}";
@@ -904,26 +1100,84 @@ struct WebPasteServer::Impl
         else if (request.method == "POST" && path == "/api/files/delete")
         {
             const std::string name = extract_json_string(request.body, "name");
+            const bool cancel_first = extract_json_bool(request.body, "cancel", false);
             const std::string directory = engine ? engine->target() : std::string(kDataDir);
-            const std::vector<std::string> locked =
-                engine ? locked_file_names(engine->jobs()) : std::vector<std::string>();
+            const std::vector<std::string> active =
+                engine ? active_file_names(engine->jobs()) : std::vector<std::string>();
 
             std::string error;
             bool ok = false;
+            bool cancelled = false;
 
             if (name.empty())
-                error = "missing file name";
-            else
-                ok = delete_saved_file(directory, name, locked, error);
-
-            if (ok)
             {
-                boot_log_note("[files] web delete %s/%s", directory.c_str(), name.c_str());
-                ORIBUS_LOG_INFO("[files] web delete %s/%s", directory.c_str(), name.c_str());
-                notify("OribusDM: deleted " + name);
+                error = "missing file name";
+            }
+            else if (name_in_list(active, name) || cancel_first)
+            {
+                // A live job cannot be unlinked underneath its workers: cancel
+                // it and let the engine close the descriptors and remove both
+                // the partial file and its sidecar as it finalises.
+                const uint64_t id = live_job_for(name);
+                if (id != 0)
+                {
+                    engine->cancel(id);
+                    // Drop the (now cancelled) queue entry too: this action is
+                    // "cancel and delete", not "cancel and keep a cancelled row".
+                    engine->remove(id);
+                    ok = true;
+                    cancelled = true;
+                    boot_log_note("[files] web cancel+delete %s/%s (job %llu)",
+                                  directory.c_str(), name.c_str(),
+                                  static_cast<unsigned long long>(id));
+                    ORIBUS_LOG_INFO("[files] web cancel+delete %s/%s", directory.c_str(), name.c_str());
+                    notify("OribusDM: cancelled " + name);
+                }
+                else if (!name_in_list(active, name))
+                {
+                    // Nothing live owns it any more: ordinary delete.
+                    ok = delete_saved_file(directory, name, active, error);
+                }
+                else
+                {
+                    error = "download is still active";
+                }
+            }
+            else
+            {
+                ok = delete_saved_file(directory, name, active, error);
             }
 
             std::string json = "{\"ok\":" + std::string(ok ? "true" : "false");
+            json += ",\"cancelled\":" + std::string(cancelled ? "true" : "false");
+            if (!ok)
+                json += ",\"error\":\"" + json_escape(error) + "\"";
+            json += "}";
+            send_json(fd, 200, "OK", json);
+        }
+        else if (request.method == "POST" && path == "/api/target")
+        {
+            const std::string dir = extract_json_string(request.body, "dir");
+            std::string error;
+            bool ok = false;
+
+            if (!engine)
+                error = "engine unavailable";
+            else if (dir != kDataDir && dir != kUsbDir)
+                error = "unsupported save directory";
+            else if (dir == kUsbDir && !dir_exists(kUsbDir))
+                error = "USB storage is not connected";
+            else
+            {
+                engine->set_target(dir);
+                ok = true;
+                boot_log_note("[web] save destination -> %s", dir.c_str());
+                ORIBUS_LOG_INFO("[web] save destination -> %s", dir.c_str());
+            }
+
+            std::string json = "{\"ok\":" + std::string(ok ? "true" : "false");
+            json += ",\"target\":\"" +
+                    json_escape(engine ? engine->target() : std::string(kDataDir)) + "\"";
             if (!ok)
                 json += ",\"error\":\"" + json_escape(error) + "\"";
             json += "}";

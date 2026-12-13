@@ -428,6 +428,31 @@ inline long long extract_json_number(const std::string &body, const std::string 
     return value;
 }
 
+// Read a boolean JSON field ("cancel": true). Returns `fallback` when absent.
+inline bool extract_json_bool(const std::string &body, const std::string &key,
+                              bool fallback = false)
+{
+    const std::string needle = "\"" + key + "\"";
+    size_t pos = body.find(needle);
+    if (pos == std::string::npos)
+        return fallback;
+
+    pos = body.find(':', pos + needle.size());
+    if (pos == std::string::npos)
+        return fallback;
+
+    ++pos;
+    while (pos < body.size() &&
+           (body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\n' || body[pos] == '\r'))
+        ++pos;
+
+    if (body.compare(pos, 4, "true") == 0)
+        return true;
+    if (body.compare(pos, 5, "false") == 0)
+        return false;
+    return fallback;
+}
+
 // Extract every http(s) URL from a request body. Handles JSON payloads,
 // urlencoded forms (split on '&' before decoding) and plain text pastes.
 inline std::vector<std::string> extract_http_urls(const std::string &body)

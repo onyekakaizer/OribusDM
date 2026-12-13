@@ -219,10 +219,10 @@ def draw_right(c, jobs, selected):
     c.text(x, y, 2, TEXT, "STORAGE")
     y += 34
     c.text(x, y, 1, TEXT_DIM, "/data/pkg")
-    c.text_right(stat_right, y, 1, TEXT, "312.4 GB free")
+    c.text_right(stat_right, y, 1, TEXT, "312.4 GB free of 1.8 TB")
     y += 20
     c.text(x, y, 1, TEXT_DIM, "/mnt/usb0")
-    c.text_right(stat_right, y, 1, TEXT, "1.8 TB free")
+    c.text_right(stat_right, y, 1, TEXT, "1.1 TB free of 2.0 TB")
     y += 34
 
     c.text(x, y, 1, TEXT_DIM, "SAVE TO")

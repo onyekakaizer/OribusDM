@@ -678,7 +678,10 @@ bool HttpClient::fetch(const std::string &url,
                        uint64_t *bytes_out,
                        std::string *error_out,
                        const HttpAuth &auth,
-                       bool *range_dropped)
+                       bool *range_dropped,
+                       std::string *content_type_out,
+                       bool *content_length_known_out,
+                       uint64_t *content_length_out)
 {
     if (range_dropped)
         *range_dropped = false;
@@ -708,6 +711,46 @@ bool HttpClient::fetch(const std::string &url,
 
     if (status_out)
         *status_out = status;
+
+    // Response metadata for the engine's progress-preservation guard. Read it
+    // before any early return: a 200 HTML error page is exactly the case the
+    // caller must recognise *without* touching the partial file.
+    if (content_type_out)
+        *content_type_out = header_value(headers, "content-type");
+
+    if (content_length_known_out || content_length_out)
+    {
+        bool known = false;
+        uint64_t length = 0;
+
+        int length_type = 0;
+        size_t response_length = 0;
+        if (sceHttpGetResponseContentLength(session.req, &length_type, &response_length) == 0 &&
+            length_type == ORBIS_HTTP_CONTENTLEN_EXIST)
+        {
+            known = true;
+            length = static_cast<uint64_t>(response_length);
+        }
+        else
+        {
+            const std::string header = header_value(headers, "content-length");
+            if (!header.empty())
+            {
+                char *end = nullptr;
+                const unsigned long long parsed = strtoull(header.c_str(), &end, 10);
+                if (end != nullptr && *end == '\0')
+                {
+                    known = true;
+                    length = static_cast<uint64_t>(parsed);
+                }
+            }
+        }
+
+        if (content_length_known_out)
+            *content_length_known_out = known;
+        if (content_length_out)
+            *content_length_out = length;
+    }
 
     if (status < 200 || status >= 300)
     {

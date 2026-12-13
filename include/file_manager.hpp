@@ -3,6 +3,15 @@
  *
  * Pure POSIX (opendir/stat/free-space helper/unlink) so it can be unit tested
  * on a workstation and carries no dependency on the download engine.
+ *
+ * Listing rules:
+ *   - every regular file in the folder is listed (only "." and ".." are
+ *     skipped), so leftovers from older sessions can always be cleaned up;
+ *   - a "<file>.state" sidecar is hidden while "<file>" exists, because it is
+ *     bookkeeping for that download;
+ *   - an orphaned "<file>.state" (its payload is gone) is surfaced so the user
+ *     can delete it;
+ *   - `active` is true only for files owned by a *live* queued/downloading job.
  */
 #ifndef ORIBUS_FILE_MANAGER_HPP
 #define ORIBUS_FILE_MANAGER_HPP
@@ -17,15 +26,18 @@ struct SavedFile
 {
     std::string name;
     uint64_t size = 0;
-    bool active = false;      // a download job owns this name
+    bool active = false;      // a live queued/downloading job owns this name
     bool package = false;     // .pkg
     bool archive = false;     // .zip
+    bool sidecar = false;     // "<file>.state"
+    bool orphan = false;      // sidecar whose payload file is gone
 };
 
 struct FileListing
 {
     std::string directory;
     uint64_t free_bytes = 0;
+    uint64_t total_bytes = 0;
     std::vector<SavedFile> files;
     bool ok = false;
     std::string error;
@@ -35,19 +47,17 @@ struct FileListing
 // absolute paths, separators, control bytes.
 bool is_safe_file_name(const std::string &name);
 
-// Internal bookkeeping that must never appear in the file browser:
-// "*.state" sidecars, the application log, dotfiles.
-bool is_internal_file(const std::string &name);
-
-// List the user-visible files of `directory`, sorted by name. Entries whose
-// name is in `locked_names` are flagged active.
+// List the regular files of `directory`, sorted by name. `active_names` holds
+// the basenames owned by live jobs (see active_file_names()).
 FileListing list_saved_files(const std::string &directory,
-                             const std::vector<std::string> &locked_names);
+                             const std::vector<std::string> &active_names);
 
-// Delete `name` from `directory` and its "<name>.state" sidecar. Refuses
-// unsafe names, active downloads and anything that is not a regular file.
+// Delete `name` from `directory`; deleting a payload also removes its
+// "<name>.state" sidecar. Orphaned sidecars are deletable, paired sidecars are
+// refused (delete the payload instead). Refuses unsafe names, active downloads
+// and anything that is not a regular file.
 bool delete_saved_file(const std::string &directory, const std::string &name,
-                       const std::vector<std::string> &locked_names,
+                       const std::vector<std::string> &active_names,
                        std::string &error);
 
 // "<name>.state" for a saved file, or "" when the name is unsafe.

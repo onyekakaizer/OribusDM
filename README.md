@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 16-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.13`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.14`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 252](https://img.shields.io/badge/host%20tests-252%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.13-4C8DFF)
+![Host tests: 302](https://img.shields.io/badge/host%20tests-302%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.14-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -44,7 +44,8 @@ GoldHEN's package installer already watches.
 | Pre-allocation | `ftruncate()` reserves the extent before the first byte |
 | Free-space guard | `statfs()` pre-flight with a **64 MiB** safety margin |
 | Resume | persistent `.state` sidecar, offset-exact across reboots |
-| Expired links | refresh the URL while preserving every completed byte range |
+| Expired links | detected (401/403/410, HTML page, size change) and preserved for a refresh |
+| Storage | real `statfs()` free/total, with parent-mount fallback and a web storage strip |
 | Session-gated hosts | custom `Referer` / `Cookie` injection on probe and chunks |
 | Archives | streaming ZIP extraction on console (zip-slip safe) |
 
@@ -83,8 +84,10 @@ GoldHEN's package installer already watches.
 4. **Persist.** Chunk offsets are written to a `<file>.state` sidecar every two
    seconds and on pause/exit, so a crash or power loss resumes exactly where it
    stopped.
-5. **Finish.** The file is `fsync`ed, resized to its exact length, and (optionally)
-   extracted in place.
+5. **Finish — or survive.** On success the file is `fsync`ed, resized to its
+   exact length, and optionally extracted. On failure the chunk bitmap is
+   flushed and the job becomes Paused / Failed / **Link expired** with the
+   partial file and its `.state` sidecar untouched.
 
 ---
 
@@ -191,6 +194,32 @@ instead of being re-mapped onto 16 chunks. A corrupt or mismatched sidecar is
 discarded and the file restarts from zero — it can never produce a corrupt
 download.
 
+### Fail and survive: an expired link never costs you the download
+
+Session links expire, and when they do the host may answer `401`/`403`/`410`,
+redirect to an HTML login page, or start serving a different payload. Each of
+those used to be a chance to lose a multi-gigabyte partial file. They are now
+treated as resumable conditions:
+
+* the chunk bitmap is flushed to disk and the job becomes **Link expired**;
+* a failure never truncates or unlinks the partial file or its `.state` sidecar;
+* a `200 OK` carrying `text/html`, or a `Content-Length` that disagrees with the
+  saved size, is rejected before a byte is written;
+* the console shows *"Link expired (progress saved) - paste a new link in
+  Refresh Link on your PC or phone"*, and the web UI shows the same message with
+  the **Refresh link** field focused automatically;
+* only an explicit **Cancel** — or **Cancel & delete** in the web file browser —
+  removes the partial file and its sidecar.
+
+### Storage that tells the truth
+
+`statvfs()` is a stub on the console, which is how every readout turned into
+`0 B free`. OribusDM calls FreeBSD's `statfs()` and, if a leaf reports nothing,
+walks up to the parent mount (`/data/pkg` → `/data` → `/`) before giving up. The
+console shows **free of total** for both destinations, and the web UI adds a
+storage strip plus a `/data/pkg` ↔ `/mnt/usb0` save-destination switch, so the
+same numbers and controls are available from a browser.
+
 ---
 
 ## Interfaces
@@ -208,7 +237,13 @@ same network, paste direct links, and tap **Download on PS4**.
 | `POST /api/add` | queue URLs (JSON, form, or raw paste) |
 | `POST /api/refresh` | replace an expired URL, preserving offsets |
 | `GET /api/files` | saved files + real free space |
-| `POST /api/files/delete` | delete a saved file and its sidecar |
+| `POST /api/files/delete` | delete a file, or cancel & delete a live job |
+| `POST /api/target` | switch the save destination (`/data/pkg` ↔ `/mnt/usb0`) |
+
+A **Storage** strip reports real free/total space for internal and USB storage
+and switches the save destination from the browser. The saved-files card lists
+every regular file in the folder, surfaces orphaned `.state` sidecars, and shows
+**Cancel & delete** for live jobs and **Delete** for everything else.
 
 Requests are framed with an explicit state machine (`RequestFramer`) because
 Chrome/Safari routinely split the request line, headers and body across TCP
@@ -226,7 +261,7 @@ accept loop.
 | **CIRCLE** | cancel an active job; press twice on a finished job to delete it from disk (with its `.state`); with no job selected, switch save location between `/data/pkg` and `/mnt/usb0` |
 | **L1** | pause all |
 | **R1** | resume all |
-| **R2** | clear finished downloads |
+| **R2** | clear completed/failed entries — asks **[Clear] / [Back]** first |
 | **L2** | toggle the saved-files view |
 | **L3** | toggle auto-extract |
 | **OPTIONS** | type a URL with the system keyboard |
@@ -240,7 +275,7 @@ download cannot be deleted.
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.13.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.14.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -279,7 +314,7 @@ make distclean && make release
 ```
 
 `make release` produces `OribusDM.pkg` and a versioned snapshot at
-`releases/OribusDM-v1.0.13.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.14.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -305,8 +340,8 @@ runs on a workstation under `-DORIBUS_HOST_BUILD`:
 /tmp/oribus_host_test
 ```
 
-**252 assertions across 15 host test groups.** Without an archive fixture the
-extraction group is skipped (239 assertions); to run all of them, generate the
+**302 assertions across 18 host test groups.** Without an archive fixture the
+extraction group is skipped (289 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash

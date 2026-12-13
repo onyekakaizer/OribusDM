@@ -10,13 +10,16 @@
  */
 #include "archive_extractor.hpp"
 #include "chunk_plan.hpp"
+#include "clear_confirmation.hpp"
 #include "disk_space.hpp"
 #include "download_state.hpp"
 #include "file_manager.hpp"
 #include "http_request_framer.hpp"
 #include "job_locks.hpp"
 #include "http_util.hpp"
+#include "link_guard.hpp"
 #include "oribus.hpp"
+#include "storage_info.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -363,22 +366,24 @@ void test_saved_files()
 
     check(write_text_file(dir + "/game.pkg", std::string(2048, 'p')), "package written");
     check(write_text_file(dir + "/pack.zip", std::string(512, 'z')), "archive written");
-    check(write_text_file(dir + "/game.pkg.state", "ORIBUSDM-STATE 1\n"), "sidecar written");
+    check(write_text_file(dir + "/game.pkg.state", "ORIBUSDM-STATE 1\n"), "paired sidecar written");
+    check(write_text_file(dir + "/gone.pkg.state", "ORIBUSDM-STATE 1\n"), "orphan sidecar written");
     check(write_text_file(dir + "/oribusdm.log", "log\n"), "log written");
     check(write_text_file(dir + "/.hidden", "x"), "dotfile written");
     check(make_dirs(dir + "/subdir"), "subdirectory created");
 
-    const std::vector<std::string> locked = {"pack.zip"};
-    const FileListing listing = list_saved_files(dir, locked);
+    const std::vector<std::string> active = {"pack.zip"};
+    const FileListing listing = list_saved_files(dir, active);
 
     check(listing.ok, "listing succeeds");
-    check(listing.files.size() == 2, "only user-visible regular files are listed");
+    check(listing.total_bytes > 0, "total filesystem size reported");
 
     bool has_pkg = false;
     bool has_zip = false;
-    bool saw_state = false;
-    bool saw_log = false;
-    bool saw_hidden = false;
+    bool has_orphan = false;
+    bool has_log = false;
+    bool has_hidden = false;
+    bool saw_paired = false;
     bool saw_subdir = false;
 
     for (const SavedFile &file : listing.files)
@@ -388,29 +393,37 @@ void test_saved_files()
             has_pkg = true;
             check(file.size == 2048, "package size reported");
             check(file.package && !file.archive, "package type detected");
-            check(!file.active, "completed package is not locked");
+            check(!file.active, "completed package is not active");
+            check(!file.sidecar && !file.orphan, "payload is not a sidecar");
         }
         if (file.name == "pack.zip")
         {
             has_zip = true;
-            check(file.active, "actively downloaded archive is flagged");
+            check(file.active, "live download is flagged ACTIVE");
             check(file.archive && !file.package, "archive type detected");
         }
+        if (file.name == "gone.pkg.state")
+        {
+            has_orphan = true;
+            check(file.sidecar && file.orphan, "orphaned .state flagged as orphan");
+            check(!file.active, "orphaned .state is not active");
+        }
         if (file.name == "game.pkg.state")
-            saw_state = true;
+            saw_paired = true;
         if (file.name == "oribusdm.log")
-            saw_log = true;
+            has_log = true;
         if (file.name == ".hidden")
-            saw_hidden = true;
+            has_hidden = true;
         if (file.name == "subdir")
             saw_subdir = true;
     }
 
-    check(has_pkg && has_zip, "both real files listed");
-    check(!saw_state, "state sidecar hidden from the listing");
-    check(!saw_log, "application log hidden from the listing");
-    check(!saw_hidden, "dotfiles hidden from the listing");
-    check(!saw_subdir, "directories hidden from the listing");
+    check(has_pkg && has_zip, "both payloads listed");
+    check(!saw_paired, "paired .state hidden while its payload exists");
+    check(has_orphan, "orphaned .state surfaced so it can be deleted");
+    check(has_log, "every regular file is listed (application log included)");
+    check(has_hidden, "dotfiles are regular files and are listed");
+    check(!saw_subdir, "directories are not listed");
 
     // Path traversal and malformed names are refused.
     const char *bad_names[] = {"../escape.pkg", "..", ".", "", "a/b.pkg", "a\\b.pkg",
@@ -419,22 +432,176 @@ void test_saved_files()
         check(!is_safe_file_name(bad), std::string("rejects name '") + bad + "'");
 
     std::string error;
-    check(!delete_saved_file(dir, "../escape.pkg", locked, error), "traversal delete refused");
-    check(!delete_saved_file(dir, "pack.zip", locked, error), "locked file delete refused");
-    check(error.find("in use") != std::string::npos, "locked refusal explains why");
-    check(!delete_saved_file(dir, "missing.pkg", locked, error), "missing file delete refused");
-    check(!delete_saved_file(dir, "subdir", locked, error), "directory delete refused");
+    check(!delete_saved_file(dir, "../escape.pkg", active, error), "traversal delete refused");
+    check(!delete_saved_file(dir, "pack.zip", active, error), "active file delete refused");
+    check(error.find("in use") != std::string::npos, "active refusal explains why");
+    check(!delete_saved_file(dir, "missing.pkg", active, error), "missing file delete refused");
+    check(!delete_saved_file(dir, "subdir", active, error), "directory delete refused");
 
-    // Deleting a package must also drop its .state sidecar.
+    // A paired sidecar must not be deleted on its own.
+    check(!delete_saved_file(dir, "game.pkg.state", active, error), "paired sidecar delete refused");
+    check(error.find("paired") != std::string::npos, "paired refusal explains why");
+
+    // An orphaned sidecar is directly deletable.
+    check(delete_saved_file(dir, "gone.pkg.state", active, error), "orphan sidecar delete succeeds");
+    check(!file_exists(dir + "/gone.pkg.state"), "orphan sidecar removed from disk");
+
+    // Deleting a payload must also drop its .state sidecar.
     check(file_exists(dir + "/game.pkg.state"), "sidecar exists before delete");
-    check(delete_saved_file(dir, "game.pkg", locked, error), "package delete succeeds");
+    check(delete_saved_file(dir, "game.pkg", active, error), "package delete succeeds");
     check(!file_exists(dir + "/game.pkg"), "package removed from disk");
     check(!file_exists(dir + "/game.pkg.state"), "matching .state sidecar removed");
 
-    // The remaining archive is still there and still locked.
+    // The remaining archive is still there and still active.
     check(file_exists(dir + "/pack.zip"), "unrelated file untouched");
     check(state_sidecar_for("pack.zip") == "pack.zip.state", "sidecar name is derived");
     check(state_sidecar_for("../x") == "", "sidecar name refuses traversal");
+}
+
+void test_storage_fallback()
+{
+    printf("[storage]\n");
+
+    check(parent_of("/data/pkg") == "/data", "parent of a nested path");
+    check(parent_of("/data") == "/", "parent of a mount root");
+    check(parent_of("/") == "", "root has no parent");
+    check(parent_of("/data/pkg/") == "/data", "trailing slash ignored");
+
+    // /data answers, /data/pkg does not (the real console case when the save
+    // directory has not been created yet).
+    const StorageProbe data_only = [](const std::string &candidate) {
+        StorageInfo info;
+        if (candidate == "/data")
+        {
+            info.ok = true;
+            info.free_bytes = 1200;
+            info.total_bytes = 1800;
+            info.mount = candidate;
+        }
+        return info;
+    };
+
+    StorageInfo info = resolve_storage("/data/pkg", data_only);
+    check(info.ok && info.mount == "/data", "missing leaf falls back to its mount");
+    check(info.free_bytes == 1200 && info.total_bytes == 1800, "free/total bytes preserved");
+
+    const StorageProbe root_only = [](const std::string &candidate) {
+        StorageInfo info;
+        if (candidate == "/")
+        {
+            info.ok = true;
+            info.free_bytes = 4;
+            info.total_bytes = 10;
+            info.mount = candidate;
+        }
+        return info;
+    };
+    info = resolve_storage("/data/pkg", root_only);
+    check(info.ok && info.mount == "/", "walk continues up to the root mount");
+
+    const StorageProbe zero_total = [](const std::string &) {
+        StorageInfo info;
+        info.ok = true;   // success but useless counters, like the statvfs stub
+        return info;
+    };
+    check(!resolve_storage("/data/pkg", zero_total).ok, "zero-total filesystems are skipped");
+
+    const StorageProbe nothing = [](const std::string &) { return StorageInfo{}; };
+    check(!resolve_storage("/data/pkg", nothing).ok, "unresolvable path reports unavailable");
+
+    // The real host probe must resolve a normal directory.
+    const StorageInfo live = storage_info("/tmp");
+    check(live.ok && live.total_bytes > 0, "live probe resolves /tmp");
+    check(free_space("/tmp") > 0, "free_space uses the resolved probe");
+}
+
+void test_link_guard()
+{
+    printf("[link-guard]\n");
+
+    check(http_status_is_link_expired(401), "401 is a link expiry");
+    check(http_status_is_link_expired(403), "403 is a link expiry");
+    check(http_status_is_link_expired(410), "410 is a link expiry");
+    check(!http_status_is_link_expired(404), "404 is not treated as an expiry");
+    check(!http_status_is_link_expired(500), "500 is not treated as an expiry");
+
+    check(content_type_is_html("text/html; charset=utf-8"), "html content type detected");
+    check(content_type_is_html("TEXT/HTML"), "html detection is case-insensitive");
+    check(content_type_is_html("application/xhtml+xml"), "xhtml content type detected");
+    check(!content_type_is_html("application/octet-stream"), "binary content type accepted");
+
+    ResponseMeta meta;
+    meta.status = 200;
+    meta.content_type = "text/html; charset=utf-8";
+    meta.content_length_known = true;
+    meta.content_length = 4096;
+
+    check(response_invalidates_saved_progress(meta, 4096, true),
+          "200 HTML never continues saved progress");
+    check(!response_invalidates_saved_progress(meta, 4096, false),
+          "a fresh download has no progress to protect");
+
+    meta.content_type = "application/octet-stream";
+    meta.content_length = 4096;
+    check(!response_invalidates_saved_progress(meta, 4096, true),
+          "matching length is a valid continuation");
+
+    meta.content_length = 8192;
+    check(response_invalidates_saved_progress(meta, 4096, true),
+          "200 with a different length is rejected");
+
+    meta.content_length_known = false;
+    check(!response_invalidates_saved_progress(meta, 4096, true),
+          "unknown length does not block a continuation");
+
+    meta.status = 403;
+    meta.content_type.clear();
+    check(response_invalidates_saved_progress(meta, 4096, true), "403 preserves progress");
+    check(response_invalidates_saved_progress(meta, 4096, false),
+          "403 reported even without bytes");
+
+    meta.status = 410;
+    check(response_invalidates_saved_progress(meta, 4096, true), "410 preserves progress");
+
+    // The JSON flag used by the Cancel & Delete endpoint.
+    check(extract_json_bool("{\"cancel\":true}", "cancel", false), "explicit true parsed");
+    check(!extract_json_bool("{\"cancel\":false}", "cancel", true), "explicit false parsed");
+    check(extract_json_bool("{}", "cancel", true), "missing flag keeps the fallback");
+}
+
+void test_clear_confirmation()
+{
+    printf("[clear-confirm]\n");
+
+    ClearConfirmState state;
+    check(!state.open, "confirmation starts closed");
+    check(clear_confirm_input(state, 0, true, false) == ClearAction::None,
+          "closed confirmation ignores input");
+
+    clear_confirm_open(state);
+    check(state.open && state.choice == ClearChoice::Back,
+          "opens on the safe [Back] choice");
+
+    check(clear_confirm_input(state, -1, false, false) == ClearAction::None &&
+              state.choice == ClearChoice::Clear,
+          "left selects [Clear]");
+    check(clear_confirm_input(state, 1, false, false) == ClearAction::None &&
+              state.choice == ClearChoice::Back,
+          "right selects [Back]");
+
+    clear_confirm_input(state, -1, false, false);
+    check(clear_confirm_input(state, 0, true, false) == ClearAction::Apply,
+          "CROSS on [Clear] applies");
+    check(!state.open, "modal closes after confirming");
+
+    clear_confirm_open(state);
+    check(clear_confirm_input(state, 0, false, true) == ClearAction::Close,
+          "CIRCLE backs out");
+    check(!state.open, "modal closes on back");
+
+    clear_confirm_open(state);
+    check(clear_confirm_input(state, 0, true, false) == ClearAction::Close,
+          "CROSS on [Back] does not clear");
 }
 
 void test_job_file_locks()
@@ -954,6 +1121,9 @@ int main(int argc, char **argv)
     test_refresh_preserves_state();
     test_chunk_plan();
     test_partitioning();
+    test_storage_fallback();
+    test_link_guard();
+    test_clear_confirmation();
     test_disk_space_policy();
     test_download_state();
     test_filesystem();
