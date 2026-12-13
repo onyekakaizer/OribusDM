@@ -197,6 +197,11 @@ void mark_link_expired(IdmEngine::Job &job)
     {
         job.link_expired_at.store(now_ms());
         job.link_latch_events.fetch_add(1);
+
+        // One toast per latch trip (not per worker): the user must know the
+        // session token died even when the TV HUD is hidden behind a game.
+        if (!job.filename.empty())
+            notify("OribusDM: link expired - " + job.filename + " (progress saved)");
     }
 }
 
@@ -1145,6 +1150,7 @@ std::vector<JobInfo> IdmEngine::jobs() const
         info.custom_headers = !target.referer.empty() || !target.cookie.empty();
         info.link_expired = job->link_expired.load();
         info.active_streams = job->active_fetches.load();
+        info.pause_requested = job->pause_req.load();
         result.push_back(info);
     }
 
@@ -1474,6 +1480,10 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     job->speed.store(0.0);
     job->error.clear();
 
+    // v1.0.25: a toast when a transfer actually starts (initial start, after a
+    // resume, or after a hot refresh re-queues it).
+    notify("OribusDM: downloading " + job->filename);
+
     ORIBUS_LOG_INFO("downloading %s (%s) via %d connection(s), %s already present",
                     job->filename.c_str(),
                     total > 0 ? format_bytes(total).c_str() : "unknown size",
@@ -1483,8 +1493,11 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     // v1.0.24: one dedicated writer thread per job. Network workers never call
     // pwrite() directly; they enqueue 512 KiB blocks and go straight back to
     // sceHttpReadData(). The writer sorts/merges and writes sequentially.
+    // v1.0.25: a PRX running inside ShellCore caps the queue at 24 MiB
+    // (48 x 512 KiB) so an active game keeps maximum memory headroom.
+    const size_t disk_blocks = async_disk_max_blocks(kBackgroundPluginBuild);
     AsyncDiskWriter disk(fd, AsyncDiskWriter::WriteFn(), kAsyncDiskBlockSize,
-                         kAsyncDiskMaxBlocks, &job->durable);
+                         disk_blocks, &job->durable);
     if (!disk.start())
     {
         job->error = disk.error().empty() ? "could not start the disk writer"

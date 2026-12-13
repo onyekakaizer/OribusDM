@@ -15,8 +15,17 @@ namespace oribus {
 // Application metadata
 // ---------------------------------------------------------------------------
 constexpr const char *kAppName    = "OribusDM";
-constexpr const char *kAppVersion = "1.0.24";
+constexpr const char *kAppVersion = "1.0.25";
 constexpr const char *kTitleId    = "ORBD00001";
+
+// v1.0.25: the companion GoldHEN PRX is built from the same engine/web sources
+// with -DORIBUS_PRX. It must not pull in the SDL2/VideoOut/Pad UI and it caps
+// its disk-writer queues so a running game keeps memory headroom.
+#if defined(ORIBUS_PRX)
+constexpr bool kBackgroundPluginBuild = true;
+#else
+constexpr bool kBackgroundPluginBuild = false;
+#endif
 
 // Default destinations.
 constexpr const char *kDataDir = "/data/pkg/";
@@ -162,6 +171,14 @@ std::string local_ip_address();
 
 // Show a system toast notification. Safe to call from any thread.
 void notify(const std::string &message);
+
+// v1.0.25: the background plugin resolves
+// sceSysUtilSendSystemNotificationWithText dynamically from libSceSysUtil.sprx
+// and installs it here. When no handler is installed notify() keeps using the
+// libkernel notification request (the standalone .pkg path).
+using NotifyHandler = void (*)(const char *message);
+void set_notify_handler(NotifyHandler handler);
+NotifyHandler notify_handler();
 
 // Monotonic milliseconds since process start.
 uint64_t now_ms();

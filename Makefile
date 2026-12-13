@@ -3,6 +3,7 @@
 #  Native macOS / Linux build using the OpenOrbis PS4 toolchain.
 #
 #    make            build OribusDM.pkg
+#    make plugin     build releases/OribusDM.prx (GoldHEN background plugin)
 #    make env        print the detected toolchain paths
 #    make assets     regenerate icon0/pic1/pic0 from tools/gen_assets.py
 #    make font       regenerate the bitmap font header
@@ -12,8 +13,8 @@
 
 TITLE       := OribusDM
 # VERSION is what goes into param.sfo (max 8 chars); SEMVER names the artefact.
-VERSION     := 1.24
-SEMVER      := 1.0.24
+VERSION     := 1.25
+SEMVER      := 1.0.25
 TITLE_ID    := ORBD00001
 CONTENT_ID  := IV0000-ORBD00001_00-ORIBUSDM00000000
 
@@ -30,6 +31,16 @@ EBOOT       := eboot.bin
 GP4         := pkg.gp4
 PKG         := OribusDM.pkg
 OBJ_DIR     := $(BUILD_DIR)/obj
+
+# v1.0.25 companion GoldHEN plugin. The PRX is built from the same engine/web
+# sources with -DORIBUS_PRX, excluding the VideoOut/Pad application front end.
+PLUGIN       := releases/OribusDM.prx
+PRX_ASSET    := assets/OribusDM.prx
+PRX_ELF      := $(BUILD_DIR)/OribusDM_prx.elf
+PRX_OELF     := $(BUILD_DIR)/OribusDM_prx.oelf
+PRX_OBJ_DIR  := $(BUILD_DIR)/prx_obj
+PRX_LINK     := tools/prx_link.x
+PRX_EXCLUDE  := src/main.cpp src/ui.cpp src/system_events.cpp src/system_service.cpp
 
 # ---------------------------------------------------------------------------
 # Toolchain / host detection
@@ -70,9 +81,13 @@ CREATEFSELF := $(TOOLS)/$(FSELF_TOOL)
 # ---------------------------------------------------------------------------
 # Sources and flags
 # ---------------------------------------------------------------------------
-SRC_FILES := $(wildcard src/*.cpp)
+SRC_FILES := $(filter-out src/prx_main.cpp,$(wildcard src/*.cpp))
 OBJ_FILES := $(patsubst src/%.cpp,$(OBJ_DIR)/%.o,$(SRC_FILES))
 DEP_FILES := $(OBJ_FILES:.o=.d)
+
+PRX_SRC_FILES := $(filter-out $(PRX_EXCLUDE),$(wildcard src/*.cpp))
+PRX_OBJ_FILES := $(patsubst src/%.cpp,$(PRX_OBJ_DIR)/%.o,$(PRX_SRC_FILES))
+PRX_DEP_FILES := $(PRX_OBJ_FILES:.o=.d)
 
 INCLUDES := -Iinclude
 
@@ -94,7 +109,20 @@ LIBS := -lc -lkernel -lc++ \
         -lSceVideoOut -lSceSysmodule -lScePad -lSceUserService \
         -lSceNet -lSceSsl -lSceHttp -lSceSystemService
 
-ASSETS    := $(wildcard assets/**/*)
+# Background plugin imports only what SceShellUI already has resident. The
+# engine/web/installer entry points are runtime-resolved; libc++ is static.
+PRX_LIBS := -lSceLibcInternal -lc -lc++ -lc++abi -lkernel \
+            -lSceNet -lSceSsl -lSceHttp -lSceSysmodule -lSceUserService
+
+PRX_CXXFLAGS := $(BASE_FLAGS) -isystem $(TOOLCHAIN)/include/c++/v1 \
+                $(INCLUDES) -std=c++17 -O2 -g -Wall -Wextra -Wno-unused-parameter \
+                -D_GNU_SOURCE -DORIBUS_PRX -MMD -MP
+
+PRX_LDFLAGS = -m elf_x86_64 -pie --script $(PRX_LINK) -e _init --eh-frame-hdr \
+              --export-dynamic-symbol=module_start --export-dynamic-symbol=module_stop \
+              -L$(TOOLCHAIN)/lib $(PRX_LIBS)
+
+ASSETS    := $(PRX_ASSET) $(filter-out $(PRX_ASSET),$(wildcard assets/**/*))
 MODULES   := $(wildcard sce_module/*)
 SYSFILES  := sce_sys/param.sfo sce_sys/icon0.png sce_sys/pic1.png sce_sys/pic0.png \
              sce_sys/about/right.sprx
@@ -104,9 +132,36 @@ PKG_FILES := $(EBOOT) $(SYSFILES) $(MODULES) $(ASSETS)
 # ---------------------------------------------------------------------------
 # Targets
 # ---------------------------------------------------------------------------
-.PHONY: all clean distclean env assets font check-tools
+.PHONY: all clean distclean env assets font check-tools plugin
 
 all: $(PKG)
+
+# ---------------------------------------------------------------------------
+# Companion GoldHEN plugin (no SDL2 / VideoOut / Pad dependencies)
+# ---------------------------------------------------------------------------
+plugin: $(PLUGIN)
+
+$(PLUGIN): $(PRX_ELF) $(CREATEFSELF)
+	@echo "==> creating $(PLUGIN)"
+	@mkdir -p $(dir $(PLUGIN))
+	@OO_PS4_TOOLCHAIN=$(TOOLCHAIN) $(CREATEFSELF) -in=$(PRX_ELF) -out=$(PRX_OELF) --lib=$(PLUGIN) --paid 0x3800000000000011
+	@test -f $(PLUGIN) || (echo "create-fself did not produce $(PLUGIN)"; exit 1)
+	@echo "==> $(PLUGIN) built: $$(du -h $(PLUGIN) | cut -f1)"
+
+$(PRX_ELF): $(PRX_OBJ_FILES) $(PRX_LINK)
+	@echo "==> linking $(PRX_ELF)"
+	@$(LD) $(PRX_OBJ_FILES) -o $(PRX_ELF) $(PRX_LDFLAGS)
+
+$(PRX_OBJ_DIR)/%.o: src/%.cpp
+	@mkdir -p $(PRX_OBJ_DIR)
+	@echo "==> compiling [prx] $<"
+	@$(CXX) $(PRX_CXXFLAGS) -c $< -o $@
+
+# The plugin is bundled at /app0/assets/OribusDM.prx inside the .pkg.
+$(PRX_ASSET): $(PLUGIN)
+	@mkdir -p $(dir $(PRX_ASSET))
+	@cp -f $(PLUGIN) $(PRX_ASSET)
+	@echo "==> bundled $(PRX_ASSET)"
 
 # PkgTool.Core names its output after the content id, so rename it afterwards.
 $(PKG): $(GP4) $(PKGTOOL)
@@ -123,7 +178,7 @@ $(GP4): $(ELF_FILE) $(EBOOT) $(SYSFILES) $(MODULES) $(ASSETS)
 
 $(EBOOT): $(ELF_FILE) $(CREATEFSELF)
 	@echo "==> creating eboot.bin"
-	@$(CREATEFSELF) -in=$(ELF_FILE) -out=$(OELF_FILE) --eboot "$(EBOOT)" --paid 0x3800000000000011
+	@OO_PS4_TOOLCHAIN=$(TOOLCHAIN) $(CREATEFSELF) -in=$(ELF_FILE) -out=$(OELF_FILE) --eboot "$(EBOOT)" --paid 0x3800000000000011
 
 $(ELF_FILE): $(OBJ_FILES)
 	@echo "==> linking $(ELF_FILE)"
@@ -180,17 +235,19 @@ env:
 	@echo "ld:          $(LD)"
 	@echo "tools:       $(TOOLS)"
 	@echo "pkg:         $(PKG) ($(CONTENT_ID)) v$(SEMVER)"
-	@echo "sources:     $(words $(SRC_FILES)) file(s)"
+	@echo "plugin:      $(PLUGIN)"
+	@echo "sources:     $(words $(SRC_FILES)) app file(s), $(words $(PRX_SRC_FILES)) prx file(s)"
 
 check-tools: $(PKGTOOL) $(CREATEGP4) $(CREATEFSELF)
 	@echo "toolchain binaries present in $(TOOLS)"
 
 clean:
-	@rm -rf $(BUILD_DIR) $(GP4) $(EBOOT)
+	@rm -rf $(BUILD_DIR) $(GP4) $(EBOOT) $(PRX_ASSET)
 	@echo "==> cleaned build artefacts"
 
 distclean: clean
-	@rm -f $(PKG) sce_sys/param.sfo
-	@echo "==> removed generated package"
+	@rm -f $(PKG) $(PLUGIN) sce_sys/param.sfo
+	@echo "==> removed generated package and plugin"
 
 -include $(DEP_FILES)
+-include $(PRX_DEP_FILES)

@@ -103,35 +103,58 @@ def download_glyph(draw, cx, cy, scale, color):
 
 
 def make_icon(path: Path):
-    size = 512
-    base = vertical_gradient((size, size), (23, 35, 56), (10, 14, 22)).convert("RGB")
-    base = Image.alpha_composite(base.convert("RGBA"),
-                                 rounded_rect((size, size), 96, (11, 15, 22, 255))).convert("RGB")
+    """Full-bleed 512x512 PS4 tile.
 
-    # Accent glows.
-    base = Image.blend(base, glow((size, size), (150, 130), 260, ACCENT, 120), 0.55)
-    base = Image.blend(base, glow((size, size), (400, 430), 230, ACCENT_2, 80), 0.45)
+    The PS4 home screen draws its own rounded mask, so the artwork must be an
+    opaque, edge-to-edge square: no squircle outline, no outer border, no
+    transparent corners. The emblem and wordmark stay inside the central safe
+    zone so the mask never clips them.
+    """
+    size = 512
+    base = vertical_gradient((size, size), (22, 33, 52), (8, 12, 20)).convert("RGB")
+
+    # Accent glows, still edge-to-edge underneath.
+    base = Image.blend(base, glow((size, size), (150, 120), 280, ACCENT, 130), 0.55)
+    base = Image.blend(base, glow((size, size), (392, 420), 250, ACCENT_2, 90), 0.45)
 
     draw = ImageDraw.Draw(base)
 
-    # Inner border.
-    draw.rounded_rectangle([14, 14, size - 15, size - 15], radius=84,
-                           outline=(38, 50, 66), width=3)
+    # Emblem: a clean accent ring with the download glyph, centred.
+    cx, cy, radius = size // 2, 176, 92
+    draw.ellipse([cx - radius, cy - radius, cx + radius, cy + radius],
+                 fill=(13, 20, 32), outline=ACCENT, width=6)
+    download_glyph(draw, cx, cy + 8, 1.18, (245, 250, 255))
 
-    download_glyph(draw, size // 2, 218, 1.6, (245, 250, 255))
-
-    title_font = font(FONT_BOLD, 74)
+    title_font = font(FONT_BOLD, 68)
     title = "OribusDM"
     text_w = draw.textlength(title, font=title_font)
-    draw.text(((size - text_w) / 2, 336), title, font=title_font, fill=(240, 246, 255))
+    draw.text(((size - text_w) / 2, 300), title, font=title_font, fill=(240, 246, 255))
 
-    sub_font = font(FONT_MONO, 30)
+    sub_font = font(FONT_MONO, 23)
     sub = "PS4 DOWNLOADER"
     sub_w = draw.textlength(sub, font=sub_font)
-    draw.text(((size - sub_w) / 2, 424), sub, font=sub_font, fill=(120, 165, 240))
+    draw.text(((size - sub_w) / 2, 392), sub, font=sub_font, fill=(132, 176, 244))
 
-    base.convert("RGB").save(path, "PNG")
-    print(f"wrote {path} ({size}x{size})")
+    # Small accent rule anchors the lockup without touching the tile edges.
+    rule_w = round(max(text_w, sub_w) * 0.42)
+    draw.rectangle([(size - rule_w) // 2, 430, (size + rule_w) // 2, 435], fill=ACCENT_2)
+
+    # The art must stay inside the central safe zone (~88% of the tile).
+    safe = 40
+    content_box = (round((size - max(text_w, sub_w, 2 * radius)) / 2), cy - radius,
+                   round((size + max(text_w, sub_w, 2 * radius)) / 2), 435)
+    assert content_box[0] >= safe and content_box[1] >= safe
+    assert content_box[2] <= size - safe and content_box[3] <= size - safe
+
+    image = base.convert("RGB")
+    assert image.size == (512, 512), "icon must be 512x512"
+    assert image.mode == "RGB", "icon must be opaque RGB (no transparent corners)"
+    for corner in ((0, 0), (size - 1, 0), (0, size - 1), (size - 1, size - 1)):
+        pixel = image.getpixel(corner)
+        assert sum(pixel) > 30, f"corner {corner} must be painted by the gradient, not empty"
+
+    image.save(path, "PNG")
+    print(f"wrote {path} ({size}x{size}, full-bleed RGB)")
 
 
 def render_text(text: str, text_font, color) -> Image.Image:

@@ -9,8 +9,11 @@
 #include "idm_engine.hpp"
 #include "job_locks.hpp"
 #include "oribus.hpp"
+#include "plugin_installer.hpp"
+#include "single_instance.hpp"
 #include "storage_display.hpp"
 #include "system_service.hpp"
+#include "tv_client.hpp"
 #include "ui.hpp"
 #include "web_paste_server.hpp"
 
@@ -206,7 +209,29 @@ private:
     void cancel_selected();
     void extract_selected();
     void open_url_entry();
+    void open_hot_refresh_entry(const JobInfo &job);
     void submit_url();
+    void submit_hot_refresh(const std::string &url, uint64_t job_id);
+    void submit_typed_url();
+    void install_background_plugin_action();
+
+    // Background-plugin client mode / fallback.
+    bool probe_background_plugin();
+    void poll_client_status();
+    bool start_standalone_engine();
+    void fallback_to_standalone();
+
+    bool post_tv_action(TvAction action, uint64_t job_id, const std::string &value,
+                        std::string &error);
+
+    // Snapshot helpers so the same rendering works in both modes.
+    std::string current_target() const;
+    bool current_auto_extract() const;
+    int current_active_count() const;
+    int current_queued_count() const;
+    int current_finished_count() const;
+    double current_total_speed() const;
+    std::string web_display_url() const;
 
     // Rendering.
     void render();
@@ -254,6 +279,19 @@ private:
     std::string activity_cache_;
     uint64_t activity_refresh_at_ = 0;
 
+    // v1.0.25: background GoldHEN plugin.
+    bool client_mode_ = false;
+    bool instance_ready_ = false;
+    bool plugin_installed_ = false;
+    bool plugin_reboot_required_ = false;
+    std::string plugin_status_;
+    SingleInstanceLock instance_lock_;
+    TvHttpClient tv_client_;
+    TvStatus tv_status_;
+    uint64_t tv_status_at_ = 0;
+    int tv_failures_ = 0;
+    std::string client_target_ = kDataDir;
+
     enum class MainView
     {
         Downloads = 0,
@@ -271,6 +309,15 @@ private:
     ClearConfirmState clear_confirm_;
 
     InputMode mode_ = InputMode::Dashboard;
+    // v1.0.25: the built-in keyboard is reused for a fresh signed link.
+    enum class KeyboardPurpose
+    {
+        AddUrl = 0,
+        HotRefresh
+    };
+
+    KeyboardPurpose keyboard_purpose_ = KeyboardPurpose::AddUrl;
+    uint64_t hot_refresh_job_id_ = 0;
     std::string typed_url_;
     int key_row_ = 0;
     int key_column_ = 0;
@@ -374,17 +421,41 @@ bool Application::initialise()
     boot_log_note("HttpClient::init -> %d", net_ready_ ? 1 : 0);
 
     // -----------------------------------------------------------------------
-    // 4. Download engine and paste server.
+    // 4. Background plugin: install/update first, then decide whether the TV
+    //    HUD is a thin client of that already-running plugin or runs its own
+    //    engine. Never start a second engine/listener when the plugin is up.
     // -----------------------------------------------------------------------
-    boot_log_note("download engine");
-    engine_.set_auto_extract(true);
-    const bool engine_ok = engine_.start(kDataDir);
-    boot_log_note("IdmEngine::start -> %d", engine_ok ? 1 : 0);
+    boot_log_note("background plugin install");
+    const PluginInstallResult plugin_install = install_background_plugin();
+    plugin_installed_ = plugin_install.ok;
+    plugin_reboot_required_ = plugin_install.copied;
+    plugin_status_ = background_plugin_status_text(false, plugin_installed_,
+                                                   plugin_reboot_required_);
+    boot_log_note("plugin install -> ok=%d copied=%d up_to_date=%d (%s)",
+                  plugin_install.ok ? 1 : 0, plugin_install.copied ? 1 : 0,
+                  plugin_install.up_to_date ? 1 : 0, plugin_install.detail.c_str());
 
-    boot_log_note("paste server");
-    web_running_ = engine_ok && web_.start(kWebPort, engine_);
-    if (!web_running_)
-        web_error_ = web_.last_error();
+    boot_log_note("background plugin probe");
+    tv_client_.configure(kTvClientHost, kWebPort);
+    client_mode_ = probe_background_plugin();
+
+    bool engine_ok = false;
+    if (client_mode_)
+    {
+        // The plugin owns the engine, the :8080 listener and the .state files.
+        plugin_status_ = background_plugin_status_text(true, plugin_installed_,
+                                                       plugin_reboot_required_);
+        web_running_ = true;
+        web_error_.clear();
+        poll_client_status();
+        boot_log_note("background plugin is serving :8080 - TV HUD client mode");
+    }
+    else
+    {
+        engine_ok = start_standalone_engine();
+    }
+    (void)engine_ok;
+
     boot_log_note("WebPasteServer::start -> %d (%s)", web_running_ ? 1 : 0,
                   web_running_ ? "listening" : (web_error_.empty() ? "skipped" : web_error_.c_str()));
 
@@ -395,8 +466,13 @@ bool Application::initialise()
     boot_log_note("system keyboard deferred until first use");
 
     started_at_ = now_ms();
-    status_message_ = "Ready. Paste links from your PC or phone, or press OPTIONS to type a URL.";
-    status_until_ = started_at_ + 6000;
+    if (client_mode_)
+        status_message_ = "Background plugin active - the TV is now a live client of :8080.";
+    else if (!instance_ready_)
+        status_message_ = "Another OribusDM instance holds the engine lock - downloads are read-only here.";
+    else
+        status_message_ = "Ready. Paste links from your PC or phone, or press OPTIONS to type a URL.";
+    status_until_ = started_at_ + 7000;
 
     activity_cache_ = boot_log_tail(4);
     activity_refresh_at_ = started_at_;
@@ -407,6 +483,274 @@ bool Application::initialise()
 
     refresh_pad();
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Background plugin: detection, client mode and fallback
+// ---------------------------------------------------------------------------
+bool Application::probe_background_plugin()
+{
+    const TvHttpResponse response = tv_client_.get("/api/health", 700);
+    if (!response.ok)
+        return false;
+    return response.body.find("\"app\":\"OribusDM\"") != std::string::npos ||
+           response.body.find("OribusDM") != std::string::npos;
+}
+
+bool Application::start_standalone_engine()
+{
+    if (client_mode_)
+        return true;
+
+    if (!instance_ready_)
+    {
+        std::string lock_error;
+        instance_ready_ = instance_lock_.acquire(kInstanceLockPath, "app", &lock_error);
+
+        if (!instance_ready_)
+        {
+            // The plugin may be between acquiring its lock and binding :8080.
+            // Give it a short grace window before declaring this launch
+            // read-only.
+            for (int attempt = 0; attempt < 16; ++attempt)
+            {
+                if (probe_background_plugin())
+                {
+                    client_mode_ = true;
+                    web_running_ = true;
+                    web_error_.clear();
+                    plugin_status_ = background_plugin_status_text(true, plugin_installed_,
+                                                                   plugin_reboot_required_);
+                    boot_log_note("standalone start backed off: background plugin answered :8080");
+                    return true;
+                }
+                usleep(150 * 1000);
+            }
+
+            // A PRX runs inside SceShellUI, whose PID survives a plugin unload:
+            // PID liveness alone would wedge the app forever. If the lock says
+            // "plugin" and :8080 never answered, reclaim it for a local engine.
+            if (SingleInstanceLock::break_lock(kInstanceLockPath, "plugin"))
+            {
+                boot_log_note("reclaimed a stale plugin instance lock");
+                instance_ready_ =
+                    instance_lock_.acquire(kInstanceLockPath, "app", &lock_error);
+            }
+
+            if (!instance_ready_)
+            {
+                web_error_ = lock_error.empty() ? "instance lock unavailable" : lock_error;
+                boot_log_note("standalone engine skipped: %s", web_error_.c_str());
+                plugin_status_ = background_plugin_status_text(false, plugin_installed_,
+                                                               plugin_reboot_required_);
+                return false;
+            }
+        }
+
+        boot_log_note("download engine (standalone)");
+        engine_.set_auto_extract(true);
+    }
+
+    const bool engine_ok = engine_.start(kDataDir);
+    boot_log_note("IdmEngine::start -> %d", engine_ok ? 1 : 0);
+
+    boot_log_note("paste server");
+    web_running_ = engine_ok && web_.start(kWebPort, engine_);
+    if (!web_running_)
+        web_error_ = web_.last_error();
+
+    plugin_status_ = background_plugin_status_text(false, plugin_installed_,
+                                                   plugin_reboot_required_);
+    return engine_ok;
+}
+
+void Application::poll_client_status()
+{
+    if (!client_mode_)
+        return;
+
+    const uint64_t now = now_ms();
+    if (now - tv_status_at_ < 400)
+        return;
+    tv_status_at_ = now;
+
+    const TvHttpResponse response = tv_client_.get("/api/status", 900);
+    TvStatus status;
+    std::string error;
+    if (response.ok && parse_tv_status(response.body, status, &error))
+    {
+        tv_status_ = status;
+        tv_failures_ = 0;
+
+        const std::vector<JobInfo> jobs = tv_jobs_to_job_info(status);
+        jobs_ = jobs;
+        if (!status.target.empty())
+            client_target_ = status.target;
+
+        if (selected_ >= static_cast<int>(jobs_.size()))
+            selected_ = jobs_.empty() ? 0 : static_cast<int>(jobs_.size()) - 1;
+        return;
+    }
+
+    ++tv_failures_;
+    boot_log_note("client-mode status poll failed (%d): %s", tv_failures_,
+                  error.empty() ? (response.error.empty() ? "no response" : response.error.c_str())
+                                : error.c_str());
+
+    if (tv_failures_ >= 6)
+    {
+        tv_failures_ = 0;
+        fallback_to_standalone();
+    }
+}
+
+void Application::fallback_to_standalone()
+{
+    if (!client_mode_)
+        return;
+
+    boot_log_note("background plugin stopped answering - falling back to local engine");
+
+    // Leave client mode for the duration of the attempt; start_standalone_engine
+    // re-enters it if the plugin answers during the grace window.
+    client_mode_ = false;
+
+    if (start_standalone_engine())
+    {
+        if (client_mode_)
+        {
+            // The plugin answered during the grace window; stay a thin client.
+            status_message_ = "Background plugin is responding again - staying in client mode.";
+        }
+        else
+        {
+            plugin_status_ = background_plugin_status_text(false, plugin_installed_,
+                                                           plugin_reboot_required_);
+            status_message_ = "Background plugin stopped - local download engine started.";
+        }
+    }
+    else
+    {
+        // Keep polling the plugin; it may still be shutting down.
+        client_mode_ = true;
+        status_message_ = "Background plugin stopped and the local engine could not start.";
+    }
+    status_until_ = now_ms() + 8000;
+}
+
+bool Application::post_tv_action(TvAction action, uint64_t job_id, const std::string &value,
+                                 std::string &error)
+{
+    const TvHttpResponse response =
+        tv_client_.post(tv_action_path(action), tv_action_json(action, job_id, value));
+    if (!response.ok)
+    {
+        error = response.error.empty()
+                    ? ("HTTP " + std::to_string(response.status))
+                    : response.error;
+        return false;
+    }
+
+    bool ok = false;
+    std::string message;
+    if (!parse_action_response(response.body, ok, message))
+    {
+        error = "invalid response from the background plugin";
+        return false;
+    }
+
+    if (!ok)
+    {
+        error = message.empty() ? "the background plugin refused the action" : message;
+        return false;
+    }
+    return true;
+}
+
+void Application::install_background_plugin_action()
+{
+    const PluginInstallResult result = install_background_plugin();
+
+    plugin_installed_ = result.ok;
+    if (result.copied)
+        plugin_reboot_required_ = true;
+
+    plugin_status_ = background_plugin_status_text(client_mode_, plugin_installed_,
+                                                   plugin_reboot_required_);
+
+    status_message_ = plugin_status_;
+    if (!result.detail.empty())
+        status_message_ += " - " + result.detail;
+    status_until_ = now_ms() + 9000;
+
+    boot_log_note("manual plugin install -> ok=%d copied=%d (%s)", result.ok ? 1 : 0,
+                  result.copied ? 1 : 0, result.detail.c_str());
+    notify(plugin_status_);
+}
+
+std::string Application::current_target() const
+{
+    if (client_mode_)
+        return client_target_;
+    return engine_.target();
+}
+
+bool Application::current_auto_extract() const
+{
+    // The background plugin keeps auto-extract off to stay light while a game
+    // runs; the HUD reflects what that process is actually doing.
+    return client_mode_ ? false : engine_.auto_extract();
+}
+
+int Application::current_active_count() const
+{
+    int count = 0;
+    for (const JobInfo &job : jobs_)
+    {
+        if (job_state_is_active(job.state))
+            ++count;
+    }
+    return count;
+}
+
+int Application::current_queued_count() const
+{
+    int count = 0;
+    for (const JobInfo &job : jobs_)
+    {
+        if (job.state == JobState::Queued)
+            ++count;
+    }
+    return count;
+}
+
+int Application::current_finished_count() const
+{
+    int count = 0;
+    for (const JobInfo &job : jobs_)
+    {
+        if (job_state_is_finished(job.state))
+            ++count;
+    }
+    return count;
+}
+
+double Application::current_total_speed() const
+{
+    double total = 0.0;
+    for (const JobInfo &job : jobs_)
+        total += job.speed_bps;
+    return total;
+}
+
+std::string Application::web_display_url() const
+{
+    if (!client_mode_)
+        return net_ready_ ? web_.display_url() : std::string();
+
+    const std::string ip = local_ip_address();
+    return "http://" + (ip.empty() ? std::string(kTvClientHost) : ip) + ":" +
+           std::to_string(static_cast<unsigned>(kWebPort));
 }
 
 void Application::refresh_pad()
@@ -483,8 +827,12 @@ bool Application::start_ime()
     setting.posy = 0.0f;
     setting.horizontalAlignment = ORBIS_H_CENTER;
     setting.verticalAlignment = ORBIS_V_CENTER;
-    setting.placeholder = L"https://example.com/file.pkg";
-    setting.title = L"OribusDM - download URL";
+    setting.placeholder = keyboard_purpose_ == KeyboardPurpose::HotRefresh
+                              ? L"https://example.com/file.pkg?token=..."
+                              : L"https://example.com/file.pkg";
+    setting.title = keyboard_purpose_ == KeyboardPurpose::HotRefresh
+                        ? L"OribusDM - fresh signed link"
+                        : L"OribusDM - download URL";
 
     const int32_t rc = g_ime.init(&setting, nullptr);
     boot_log_step("sceImeDialogInit", rc);
@@ -527,7 +875,7 @@ void Application::poll_ime()
             if (!typed.empty())
             {
                 typed_url_ = typed;
-                submit_url();
+                submit_typed_url();
             }
         }
 
@@ -546,6 +894,8 @@ void Application::poll_ime()
 
 void Application::open_url_entry()
 {
+    keyboard_purpose_ = KeyboardPurpose::AddUrl;
+    hot_refresh_job_id_ = 0;
     typed_url_.clear();
     key_row_ = 0;
     key_column_ = 0;
@@ -561,6 +911,26 @@ void Application::open_url_entry()
     status_until_ = now_ms() + 8000;
 }
 
+void Application::open_hot_refresh_entry(const JobInfo &job)
+{
+    keyboard_purpose_ = KeyboardPurpose::HotRefresh;
+    hot_refresh_job_id_ = job.id;
+    typed_url_.clear();
+    key_row_ = 0;
+    key_column_ = 0;
+
+    if (start_ime())
+    {
+        mode_ = InputMode::Dashboard;
+        return;
+    }
+
+    mode_ = InputMode::Keyboard;
+    status_message_ = "Paste the fresh signed link for " + job.filename +
+                      ", then press SQUARE to apply it.";
+    status_until_ = now_ms() + 9000;
+}
+
 void Application::submit_url()
 {
     std::string url = trim(typed_url_);
@@ -570,20 +940,102 @@ void Application::submit_url()
     if (!is_http_url(url))
         url = "https://" + url;
 
-    const uint64_t id = engine_.enqueue(url);
-    if (id != 0)
+    if (client_mode_)
     {
-        status_message_ = "Queued: " + filename_from_url(url);
-        notify("OribusDM: queued " + filename_from_url(url));
+        std::string error;
+        if (post_tv_action(TvAction::AddUrl, 0, url, error))
+        {
+            status_message_ = "Queued on the background plugin: " + filename_from_url(url);
+            notify("OribusDM: queued " + filename_from_url(url));
+        }
+        else
+        {
+            status_message_ = "Could not queue that URL: " + error;
+        }
     }
     else
     {
-        status_message_ = "That URL could not be queued.";
+        const uint64_t id = engine_.enqueue(url);
+        if (id != 0)
+        {
+            status_message_ = "Queued: " + filename_from_url(url);
+            notify("OribusDM: queued " + filename_from_url(url));
+        }
+        else
+        {
+            status_message_ = "That URL could not be queued.";
+        }
     }
 
     status_until_ = now_ms() + 6000;
     typed_url_.clear();
     mode_ = InputMode::Dashboard;
+}
+
+void Application::submit_hot_refresh(const std::string &raw_url, uint64_t job_id)
+{
+    std::string url = trim(raw_url);
+    if (url.empty() || job_id == 0)
+        return;
+
+    if (!is_http_url(url))
+        url = "https://" + url;
+
+    JobInfo current;
+    bool found = false;
+    for (const JobInfo &job : jobs_)
+    {
+        if (job.id == job_id)
+        {
+            current = job;
+            found = true;
+            break;
+        }
+    }
+
+    const bool paused_style = found && (current.state == JobState::Paused ||
+                                        current.state == JobState::Failed);
+
+    if (client_mode_)
+    {
+        const TvAction action = paused_style ? TvAction::Refresh : TvAction::HotRefresh;
+        std::string error;
+        if (post_tv_action(action, job_id, url, error))
+            status_message_ = paused_style ? "Link refreshed - resuming from saved bytes"
+                                           : "Hot-refreshed live - streams keep running";
+        else
+            status_message_ = "Hot refresh failed: " + error;
+    }
+    else if (paused_style)
+    {
+        if (engine_.refresh_url(job_id, url))
+            status_message_ = "Link refreshed - resuming from saved bytes";
+        else
+            status_message_ = "Could not refresh that job.";
+    }
+    else
+    {
+        std::string error;
+        if (engine_.hot_refresh_url(job_id, url, std::string(), std::string(), error))
+            status_message_ = "Hot-refreshed live - streams keep running";
+        else
+            status_message_ = "Hot refresh failed: " + error;
+    }
+
+    status_until_ = now_ms() + 8000;
+    typed_url_.clear();
+    mode_ = InputMode::Dashboard;
+}
+
+void Application::submit_typed_url()
+{
+    if (keyboard_purpose_ == KeyboardPurpose::HotRefresh)
+        submit_hot_refresh(typed_url_, hot_refresh_job_id_);
+    else
+        submit_url();
+
+    keyboard_purpose_ = KeyboardPurpose::AddUrl;
+    hot_refresh_job_id_ = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -604,14 +1056,41 @@ void Application::toggle_pause_selected()
     if (!job)
         return;
 
-    if (job_state_is_active(job->state))
+    if (job_state_is_active(job->state) || job->state == JobState::Queued)
     {
-        engine_.pause(job->id);
+        if (client_mode_)
+        {
+            std::string error;
+            if (!post_tv_action(TvAction::Pause, job->id, std::string(), error))
+            {
+                status_message_ = "Pause failed: " + error;
+                status_until_ = now_ms() + 6000;
+                return;
+            }
+        }
+        else
+        {
+            engine_.pause(job->id);
+        }
         status_message_ = "Paused " + job->filename;
     }
-    else if (job->state == JobState::Paused || job->state == JobState::Failed)
+    else if (job->state == JobState::Paused || job->state == JobState::Failed ||
+             job->state == JobState::LinkExpired || job->state == JobState::Cancelled)
     {
-        engine_.resume(job->id);
+        if (client_mode_)
+        {
+            std::string error;
+            if (!post_tv_action(TvAction::Resume, job->id, std::string(), error))
+            {
+                status_message_ = "Resume failed: " + error;
+                status_until_ = now_ms() + 6000;
+                return;
+            }
+        }
+        else
+        {
+            engine_.resume(job->id);
+        }
         status_message_ = "Resuming " + job->filename;
     }
     else if (job->state == JobState::Completed)
@@ -628,7 +1107,21 @@ void Application::cancel_selected()
     if (!job)
         return;
 
-    engine_.cancel(job->id);
+    if (client_mode_)
+    {
+        std::string error;
+        if (!post_tv_action(TvAction::Cancel, job->id, std::string(), error))
+        {
+            status_message_ = "Cancel failed: " + error;
+            status_until_ = now_ms() + 6000;
+            return;
+        }
+    }
+    else
+    {
+        engine_.cancel(job->id);
+    }
+
     status_message_ = "Cancelled " + job->filename;
     status_until_ = now_ms() + 5000;
 }
@@ -638,6 +1131,13 @@ void Application::extract_selected()
     JobInfo *job = selected_job(jobs_, selected_);
     if (!job)
         return;
+
+    if (client_mode_)
+    {
+        status_message_ = "Extraction runs in the PS4 app, not the background plugin.";
+        status_until_ = now_ms() + 6000;
+        return;
+    }
 
     if (job->state != JobState::Completed)
     {
@@ -698,10 +1198,17 @@ void Application::handle_dashboard_input(uint32_t pressed)
 
         if (action == ClearAction::Apply)
         {
-            engine_.clear_finished();
-            selected_ = 0;
-            scroll_ = 0;
-            status_message_ = "Cleared completed and failed entries. Files on disk were kept.";
+            if (client_mode_)
+            {
+                status_message_ = "Clear finished from the web UI - the background plugin owns the queue.";
+            }
+            else
+            {
+                engine_.clear_finished();
+                selected_ = 0;
+                scroll_ = 0;
+                status_message_ = "Cleared completed and failed entries. Files on disk were kept.";
+            }
             status_until_ = now_ms() + 5000;
         }
         else if (action == ClearAction::Close)
@@ -712,8 +1219,11 @@ void Application::handle_dashboard_input(uint32_t pressed)
         return;
     }
 
-    jobs_ = engine_.jobs();
-    jobs_refresh_at_ = now_ms();
+    if (!client_mode_)
+    {
+        jobs_ = engine_.jobs();
+        jobs_refresh_at_ = now_ms();
+    }
 
     // [L2] switches the main panel between the download queue and the files
     // that actually exist in the selected save folder.
@@ -727,7 +1237,7 @@ void Application::handle_dashboard_input(uint32_t pressed)
             confirm_file_delete_.clear();
         }
         confirm_job_delete_ = 0;
-        status_message_ = (view_ == MainView::Files) ? "Saved files in " + engine_.target()
+        status_message_ = (view_ == MainView::Files) ? "Saved files in " + current_target()
                                                      : "Back to the download queue";
         status_until_ = now_ms() + 4000;
         return;
@@ -769,14 +1279,43 @@ void Application::handle_dashboard_input(uint32_t pressed)
             {
                 use_usb_ = !use_usb_;
                 const std::string target = use_usb_ ? usb : kDataDir;
-                engine_.set_target(target);
+
+                if (client_mode_)
+                {
+                    std::string error;
+                    if (!post_tv_action(TvAction::SetTarget, 0, target, error))
+                    {
+                        status_message_ = "Could not switch the save folder: " + error;
+                        status_until_ = now_ms() + 6000;
+                        return;
+                    }
+                    client_target_ = target;
+                }
+                else
+                {
+                    engine_.set_target(target);
+                }
+
                 status_message_ = "New downloads go to " + target;
                 status_until_ = now_ms() + 5000;
             }
         }
         else if (job->state == JobState::Queued || job_state_is_active(job->state))
         {
-            engine_.cancel(job->id);
+            if (client_mode_)
+            {
+                std::string error;
+                if (!post_tv_action(TvAction::Cancel, job->id, std::string(), error))
+                {
+                    status_message_ = "Cancel failed: " + error;
+                    status_until_ = now_ms() + 6000;
+                    return;
+                }
+            }
+            else
+            {
+                engine_.cancel(job->id);
+            }
             status_message_ = "Cancelled " + job->filename;
             status_until_ = now_ms() + 5000;
         }
@@ -789,6 +1328,29 @@ void Application::handle_dashboard_input(uint32_t pressed)
 
             confirm_job_delete_ = 0;
             confirm_job_until_ = 0;
+
+            if (client_mode_)
+            {
+                // The plugin owns the file and its sidecar; ask it to delete.
+                bool ok = false;
+                std::string error;
+                const TvHttpResponse response = tv_client_.post(
+                    "/api/files/delete", std::string("{\"name\":\"") +
+                                             json_escape(path_basename(filename)) + "\"}");
+                if (response.ok && parse_action_response(response.body, ok, error) && ok)
+                {
+                    status_message_ = "Deleted " + filename + " from disk";
+                }
+                else
+                {
+                    status_message_ = "Delete failed: " +
+                                      (error.empty() ? std::string("background plugin refused")
+                                                     : error);
+                }
+                status_until_ = now_ms() + 6000;
+                refresh_files(true);
+                return;
+            }
 
             if (job->state == JobState::Completed && !path.empty())
             {
@@ -823,26 +1385,84 @@ void Application::handle_dashboard_input(uint32_t pressed)
         cancel_selected();
 
     if (pressed & ORBIS_PAD_BUTTON_TRIANGLE)
-        extract_selected();
+    {
+        JobInfo *job = selected_job(jobs_, selected_);
+        // v1.0.25: TRIANGLE is context-sensitive. A paused/link-expired/live
+        // expired job asks for a fresh signed link; a completed ZIP extracts.
+        if (job != nullptr &&
+            (job->state == JobState::Paused || job->state == JobState::Failed ||
+             job->state == JobState::LinkExpired ||
+             (job->state == JobState::Downloading && job->link_expired)))
+        {
+            open_hot_refresh_entry(*job);
+        }
+        else
+        {
+            extract_selected();
+        }
+    }
 
     if (pressed & ORBIS_PAD_BUTTON_L1)
     {
-        engine_.pause_all();
-        status_message_ = "All downloads paused.";
+        if (client_mode_)
+        {
+            int paused = 0;
+            for (const JobInfo &job : jobs_)
+            {
+                if (job_state_is_active(job.state) || job.state == JobState::Queued)
+                {
+                    std::string error;
+                    if (post_tv_action(TvAction::Pause, job.id, std::string(), error))
+                        ++paused;
+                }
+            }
+            status_message_ = "Paused " + std::to_string(paused) + " job(s) on the plugin.";
+        }
+        else
+        {
+            engine_.pause_all();
+            status_message_ = "All downloads paused.";
+        }
         status_until_ = now_ms() + 5000;
     }
 
     if (pressed & ORBIS_PAD_BUTTON_R1)
     {
-        engine_.resume_all();
-        status_message_ = "Resuming downloads.";
+        if (client_mode_)
+        {
+            int resumed = 0;
+            for (const JobInfo &job : jobs_)
+            {
+                if (job.state == JobState::Paused || job.state == JobState::Failed ||
+                    job.state == JobState::LinkExpired || job.state == JobState::Cancelled)
+                {
+                    std::string error;
+                    if (post_tv_action(TvAction::Resume, job.id, std::string(), error))
+                        ++resumed;
+                }
+            }
+            status_message_ = "Resumed " + std::to_string(resumed) + " job(s) on the plugin.";
+        }
+        else
+        {
+            engine_.resume_all();
+            status_message_ = "Resuming downloads.";
+        }
         status_until_ = now_ms() + 5000;
     }
 
     if (pressed & ORBIS_PAD_BUTTON_L3)
     {
-        engine_.set_auto_extract(!engine_.auto_extract());
-        status_message_ = std::string("Auto-extract ") + (engine_.auto_extract() ? "enabled" : "disabled");
+        if (client_mode_)
+        {
+            status_message_ = "Auto-extract is controlled by the background plugin.";
+        }
+        else
+        {
+            engine_.set_auto_extract(!engine_.auto_extract());
+            status_message_ = std::string("Auto-extract ") +
+                              (engine_.auto_extract() ? "enabled" : "disabled");
+        }
         status_until_ = now_ms() + 5000;
     }
 
@@ -850,14 +1470,27 @@ void Application::handle_dashboard_input(uint32_t pressed)
     {
         // Destructive-looking actions ask first: D-Pad picks [Clear] / [Back],
         // CROSS confirms, CIRCLE backs out. Only the queue is touched.
-        clear_confirm_open(clear_confirm_);
+        if (client_mode_)
+        {
+            status_message_ = "Clear finished from the web UI - the plugin owns the queue.";
+            status_until_ = now_ms() + 5000;
+        }
+        else
+        {
+            clear_confirm_open(clear_confirm_);
+        }
     }
+
+    if (pressed & ORBIS_PAD_BUTTON_R3)
+        install_background_plugin_action();
 
     if (pressed & ORBIS_PAD_BUTTON_OPTIONS)
         open_url_entry();
 
     if (pressed & ORBIS_PAD_BUTTON_TOUCH_PAD)
     {
+        keyboard_purpose_ = KeyboardPurpose::AddUrl;
+        hot_refresh_job_id_ = 0;
         typed_url_.clear();
         key_row_ = 0;
         key_column_ = 0;
@@ -925,7 +1558,7 @@ void Application::handle_keyboard_input(uint32_t pressed)
 
     if (pressed & ORBIS_PAD_BUTTON_R1)
     {
-        submit_url();
+        submit_typed_url();
         return;
     }
 
@@ -954,7 +1587,7 @@ void Application::handle_keyboard_input(uint32_t pressed)
     }
     else if (key == "DONE")
     {
-        submit_url();
+        submit_typed_url();
     }
     else
     {
@@ -1018,13 +1651,16 @@ void Application::render_header()
     }
 
     // Right side: companion web address.
-    const std::string url = net_ready_ ? web_.display_url() : std::string();
+    const std::string url = web_display_url();
     if (!url.empty())
     {
-        ui_.text_right(1920 - kMargin, 30, 1, theme::TextDim, "PASTE LINKS FROM YOUR PC OR PHONE");
+        ui_.text_right(1920 - kMargin, 30, 1, theme::TextDim,
+                       client_mode_ ? "BACKGROUND PLUGIN ACTIVE - LIVE CLIENT OF"
+                                    : "PASTE LINKS FROM YOUR PC OR PHONE");
         ui_.text_right(1920 - kMargin, 52, 2, theme::Accent, url);
         ui_.text_right(1920 - kMargin, 88, 1, theme::TextFaint,
-                       "open it on any PC or phone on this network");
+                       client_mode_ ? "this TV mirrors the plugin without interrupting it"
+                                    : "open it on any PC or phone on this network");
     }
     else if (web_running_)
     {
@@ -1143,8 +1779,8 @@ void Application::render_jobs()
     const std::string heading = "DOWNLOADS  (" + std::to_string(jobs_.size()) + ")";
     ui_.text(kLeftX + 24, kPanelY + 18, 2, theme::Text, heading);
 
-    const int active = engine_.active_count();
-    const int queued = engine_.queued_count();
+    const int active = current_active_count();
+    const int queued = current_queued_count();
     std::string summary = std::to_string(active) + " active   " +
                           std::to_string(queued) + " queued";
     if (static_cast<int>(jobs_.size()) > kMaxVisibleRows)
@@ -1193,13 +1829,13 @@ void Application::render_side_panel()
     ui_.text(x, y, 2, theme::Text, "DOWNLOAD STATUS");
     y += 44;
 
-    render_stat_line(x, y, "TOTAL SPEED", format_speed(engine_.total_speed_bps()));
+    render_stat_line(x, y, "TOTAL SPEED", format_speed(current_total_speed()));
     y += 24;
-    render_stat_line(x, y, "ACTIVE JOBS", std::to_string(engine_.active_count()));
+    render_stat_line(x, y, "ACTIVE JOBS", std::to_string(current_active_count()));
     y += 24;
-    render_stat_line(x, y, "QUEUED", std::to_string(engine_.queued_count()));
+    render_stat_line(x, y, "QUEUED", std::to_string(current_queued_count()));
     y += 24;
-    render_stat_line(x, y, "FINISHED", std::to_string(engine_.finished_count()));
+    render_stat_line(x, y, "FINISHED", std::to_string(current_finished_count()));
     y += 40;
 
     ui_.rect(x, y, stat_width, 1, theme::Line);
@@ -1220,12 +1856,23 @@ void Application::render_side_panel()
     y += 34;
 
     ui_.text(x, y, 1, theme::TextDim, "SAVE TO");
-    ui_.text_right(x + stat_width, y, 1, theme::Accent, engine_.target());
+    ui_.text_right(x + stat_width, y, 1, theme::Accent, current_target());
     y += 20;
     ui_.text(x, y, 1, theme::TextDim, "AUTO EXTRACT ZIP");
-    ui_.text_right(x + stat_width, y, 1, engine_.auto_extract() ? theme::Success : theme::TextDim,
-                   engine_.auto_extract() ? "ON" : "OFF");
-    y += 44;
+    ui_.text_right(x + stat_width, y, 1, current_auto_extract() ? theme::Success : theme::TextDim,
+                   current_auto_extract() ? "ON" : "OFF");
+    y += 20;
+    ui_.text(x, y, 1, theme::TextDim, "BACKGROUND PLUGIN");
+    const uint32_t plugin_color = client_mode_ ? theme::Success
+                                  : plugin_installed_ ? theme::Warning
+                                                      : theme::TextFaint;
+    y += 16;
+    ui_.text_clipped(x, y, 1, stat_width, plugin_color,
+                     plugin_status_.empty()
+                         ? background_plugin_status_text(client_mode_, plugin_installed_,
+                                                         plugin_reboot_required_)
+                         : plugin_status_);
+    y += 24;
 
     ui_.rect(x, y, stat_width, 1, theme::Line);
     y += 18;
@@ -1245,7 +1892,11 @@ void Application::render_side_panel()
         ui_.text_clipped(x, y, 1, stat_width, theme::Text, job->filename);
         y += 20;
         ui_.text_clipped(x, y, 1, stat_width, theme::TextFaint,
-                         job->path.empty() ? job->url : job->path);
+                         job->path.empty()
+                             ? (job->url.empty() && client_mode_
+                                    ? std::string("served by the background plugin")
+                                    : job->url)
+                             : job->path);
         y += 20;
         std::string connection_info = job->ranged ? std::to_string(job->connections) + " parallel connections"
                                                   : "single stream";
@@ -1480,11 +2131,17 @@ void Application::render_footer()
     }
 
     ui_.text(kMargin, y + 22, 1, theme::TextDim,
-             "[D-PAD] select    [CROSS] pause / resume    [SQUARE] cancel    [TRIANGLE] extract ZIP");
+             client_mode_
+                 ? "[D-PAD] select    [CROSS] pause / resume    [SQUARE] cancel    [TRIANGLE] hot-refresh link"
+                 : "[D-PAD] select    [CROSS] pause / resume    [SQUARE] cancel    [TRIANGLE] extract ZIP / hot-refresh");
     ui_.text(kMargin, y + 46, 1, theme::TextDim,
-             "[CIRCLE] cancel / delete (twice) / switch drive    [L2] saved files    [L1] pause all    [R1] resume all    [R2] clear finished");
+             client_mode_
+                 ? "[CIRCLE] cancel / delete (twice) / switch drive    [L1] pause all    [R1] resume all    [R3] install plugin"
+                 : "[CIRCLE] cancel / delete (twice) / switch drive    [L2] saved files    [L1] pause all    [R1] resume all    [R3] install plugin");
     ui_.text(kMargin, y + 70, 1, theme::Accent,
-             "[OPTIONS] type a URL with the system keyboard    [TOUCHPAD] built-in keyboard    [L3] auto-extract");
+             client_mode_
+                 ? "Live client of the background plugin on :8080 - no second engine, no interrupted download."
+                 : "[OPTIONS] type a URL with the system keyboard    [TOUCHPAD] built-in keyboard    [L3] auto-extract    [R2] clear finished");
 
     const std::string clock = std::to_string(static_cast<unsigned long long>(
         (now_ms() - started_at_) / 1000)) + "s";
@@ -1552,9 +2209,13 @@ void Application::render_keyboard()
     ui_.rect(panel_x, panel_y, panel_w, panel_h, theme::Panel);
     ui_.border(panel_x, panel_y, panel_w, panel_h, theme::Line, 2);
 
-    ui_.text(panel_x + 32, panel_y + 26, 3, theme::Text, "DOWNLOAD URL");
+    const bool hot_refresh = keyboard_purpose_ == KeyboardPurpose::HotRefresh;
+    ui_.text(panel_x + 32, panel_y + 26, 3, theme::Text,
+             hot_refresh ? "FRESH SIGNED LINK" : "DOWNLOAD URL");
     ui_.text(panel_x + 34, panel_y + 84, 1, theme::TextDim,
-             "Type the direct link, then press SQUARE to queue it on this console.");
+             hot_refresh
+                 ? "Paste the replacement link for the selected job, then press SQUARE to apply it."
+                 : "Type the direct link, then press SQUARE to queue it on this console.");
 
     // Input field.
     const int field_x = panel_x + 32;
@@ -1616,8 +2277,8 @@ void Application::refresh_files(bool force)
 
     files_refresh_at_ = now;
 
-    const std::vector<JobInfo> jobs = engine_.jobs();
-    files_ = list_saved_files(engine_.target(), active_file_names(jobs),
+    const std::vector<JobInfo> jobs = client_mode_ ? jobs_ : engine_.jobs();
+    files_ = list_saved_files(current_target(), active_file_names(jobs),
                               active_file_progress(jobs));
 
     if (file_selected_ >= static_cast<int>(files_.files.size()))
@@ -1687,6 +2348,29 @@ void Application::delete_selected_file()
         return;
 
     const std::string name = files_.files[static_cast<size_t>(file_selected_)].name;
+
+    if (client_mode_)
+    {
+        bool ok = false;
+        std::string error;
+        const TvHttpResponse response =
+            tv_client_.post("/api/files/delete",
+                            std::string("{\"name\":\"") + json_escape(name) + "\"}");
+        if (!response.ok || !parse_action_response(response.body, ok, error) || !ok)
+        {
+            status_message_ = "Could not delete " + name + ": " +
+                              (error.empty() ? std::string("plugin refused") : error);
+            status_until_ = now_ms() + 7000;
+            return;
+        }
+
+        confirm_file_delete_.clear();
+        confirm_file_until_ = 0;
+        status_message_ = "Deleted " + name + " (" + human_free_space(files_.directory) + ")";
+        status_until_ = now_ms() + 6000;
+        refresh_files(true);
+        return;
+    }
 
     std::string error;
     if (!delete_saved_file(files_.directory, name, active_file_names(engine_.jobs()), error))
@@ -1867,7 +2551,11 @@ int Application::run()
             // HideSplashScreen failure otherwise.
             reveal_dashboard();
 
-            if (now_ms() - jobs_refresh_at_ > 120)
+            if (client_mode_)
+            {
+                poll_client_status();
+            }
+            else if (now_ms() - jobs_refresh_at_ > 120)
             {
                 jobs_ = engine_.jobs();
                 jobs_refresh_at_ = now_ms();

@@ -31,6 +31,12 @@ uint64_t boot_now_ms()
 }
 
 const char *const kCandidates[] = {
+#if defined(ORIBUS_PRX)
+    // The background plugin and the .pkg app can be open at the same time; a
+    // separate trace keeps the app's boot log from truncating the plugin's.
+    "/data/OribusDM_plugin.log",
+    "/data/pkg/OribusDM_plugin.log",
+#endif
     "/data/OribusDM_boot.log",
     "/data/pkg/OribusDM_boot.log",
     "/tmp/OribusDM_boot.log",

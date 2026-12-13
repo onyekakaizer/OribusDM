@@ -1,0 +1,374 @@
+/* OribusDM - PS4 download manager
+ * plugin_installer.hpp - zero-FTP installation of the companion GoldHEN
+ *                        background plugin (OribusDM.prx).
+ *
+ * The .pkg carries the plugin at /app0/assets/OribusDM.prx. On every launch the
+ * application compares that bundled copy against
+ * /data/GoldHEN/plugins/OribusDM.prx and copies it only when it is missing or
+ * byte-different, then ensures the plugin is listed exactly once under
+ * [default] in /data/GoldHEN/plugins.ini.
+ *
+ * All helpers are header-only and parameterised by path so the host test suite
+ * can exercise the byte-diff and INI idempotency rules without touching /data.
+ */
+#ifndef ORIBUS_PLUGIN_INSTALLER_HPP
+#define ORIBUS_PLUGIN_INSTALLER_HPP
+
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "oribus.hpp"
+
+namespace oribus {
+
+constexpr const char *kBundledPluginPath = "/app0/assets/OribusDM.prx";
+constexpr const char *kGoldhenPluginsDir = "/data/GoldHEN/plugins/";
+constexpr const char *kGoldhenPluginPath = "/data/GoldHEN/plugins/OribusDM.prx";
+constexpr const char *kGoldhenPluginsIni = "/data/GoldHEN/plugins.ini";
+constexpr const char *kBackgroundPluginName = "OribusDM.prx";
+
+inline bool read_binary_file(const std::string &path, std::vector<uint8_t> &out)
+{
+    FILE *file = fopen(path.c_str(), "rb");
+    if (file == nullptr)
+        return false;
+
+    out.clear();
+    uint8_t buffer[16 * 1024];
+    size_t read_bytes = 0;
+    while ((read_bytes = fread(buffer, 1, sizeof(buffer), file)) > 0)
+        out.insert(out.end(), buffer, buffer + read_bytes);
+
+    const bool ok = ferror(file) == 0;
+    fclose(file);
+    return ok;
+}
+
+inline bool write_binary_file(const std::string &path, const std::vector<uint8_t> &data)
+{
+    FILE *file = fopen(path.c_str(), "wb");
+    if (file == nullptr)
+        return false;
+
+    const size_t written = data.empty() ? 0 : fwrite(data.data(), 1, data.size(), file);
+    const bool flushed = fflush(file) == 0;
+    fclose(file);
+    return written == data.size() && flushed;
+}
+
+inline bool binary_files_equal(const std::string &left, const std::string &right)
+{
+    std::vector<uint8_t> a;
+    std::vector<uint8_t> b;
+    if (!read_binary_file(left, a) || !read_binary_file(right, b))
+        return false;
+    return a == b;
+}
+
+enum class PluginInstallAction
+{
+    NoSource = 0,
+    UpToDate,
+    Copied
+};
+
+struct PluginInstallPlan
+{
+    PluginInstallAction action = PluginInstallAction::NoSource;
+    bool source_exists = false;
+    bool destination_exists = false;
+    uint64_t source_size = 0;
+    uint64_t destination_size = 0;
+};
+
+// Decide whether the bundled plugin must be copied. Missing destination and any
+// byte/size difference both require a copy; an identical file is a no-op.
+inline PluginInstallPlan plan_plugin_install(const std::string &source, const std::string &destination)
+{
+    PluginInstallPlan plan;
+
+    std::vector<uint8_t> source_bytes;
+    if (!read_binary_file(source, source_bytes) || source_bytes.empty())
+        return plan;
+
+    plan.source_exists = true;
+    plan.source_size = source_bytes.size();
+
+    std::vector<uint8_t> destination_bytes;
+    if (!read_binary_file(destination, destination_bytes))
+    {
+        plan.action = PluginInstallAction::Copied;
+        return plan;
+    }
+
+    plan.destination_exists = true;
+    plan.destination_size = destination_bytes.size();
+    plan.action = (source_bytes == destination_bytes) ? PluginInstallAction::UpToDate
+                                                      : PluginInstallAction::Copied;
+    return plan;
+}
+
+// True when the trimmed line is a plugin entry for `entry` (optionally followed
+// by whitespace and an argument, e.g. "path --flag").
+inline bool plugins_ini_line_is_entry(const std::string &line, const std::string &entry)
+{
+    const std::string trimmed = trim(line);
+    if (trimmed.empty() || trimmed[0] == '#' || trimmed[0] == ';')
+        return false;
+
+    if (trimmed.size() < entry.size() || trimmed.compare(0, entry.size(), entry) != 0)
+        return false;
+
+    if (trimmed.size() == entry.size())
+        return true;
+
+    const char next = trimmed[entry.size()];
+    return next == ' ' || next == '\t' || next == '\r';
+}
+
+inline bool plugins_ini_is_section(const std::string &line, const std::string &name)
+{
+    const std::string trimmed = trim(line);
+    if (trimmed.size() < 3 || trimmed.front() != '[' || trimmed.back() != ']')
+        return false;
+    return to_lower(trim(trimmed.substr(1, trimmed.size() - 2))) == to_lower(name);
+}
+
+// Insert `entry` exactly once under [default], preserving every other line and
+// section. If the entry already exists in place the returned string is
+// byte-identical to the input (modulo CRLF normalisation), which makes the
+// operation safe to run on every boot.
+inline std::string ensure_plugins_ini_entry(const std::string &content, const std::string &entry)
+{
+    std::vector<std::string> lines;
+    std::string current;
+    for (char ch : content)
+    {
+        if (ch == '\n')
+        {
+            if (!current.empty() && current.back() == '\r')
+                current.pop_back();
+            lines.push_back(current);
+            current.clear();
+        }
+        else
+        {
+            current.push_back(ch);
+        }
+    }
+    if (!current.empty())
+    {
+        if (current.back() == '\r')
+            current.pop_back();
+        lines.push_back(current);
+    }
+
+    std::vector<std::string> output;
+    output.reserve(lines.size() + 2);
+
+    bool in_default = false;
+    bool saw_default = false;
+    bool inserted = false;
+
+    for (const std::string &line : lines)
+    {
+        const std::string trimmed = trim(line);
+        const bool is_section =
+            trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']';
+
+        if (is_section)
+        {
+            if (in_default && !inserted)
+            {
+                output.push_back(entry);
+                inserted = true;
+            }
+
+            in_default = plugins_ini_is_section(line, "default");
+            if (in_default)
+                saw_default = true;
+
+            output.push_back(line);
+            continue;
+        }
+
+        if (in_default && plugins_ini_line_is_entry(line, entry))
+        {
+            if (!inserted)
+            {
+                // Keep the first occurrence exactly where the user put it.
+                output.push_back(line);
+                inserted = true;
+            }
+            // Drop every duplicate under [default].
+            continue;
+        }
+
+        output.push_back(line);
+    }
+
+    if (in_default && !inserted)
+    {
+        output.push_back(entry);
+        inserted = true;
+    }
+
+    if (!saw_default)
+    {
+        output.insert(output.begin(), entry);
+        output.insert(output.begin(), "[default]");
+    }
+    else if (!inserted)
+    {
+        // Defensive: a malformed file with no reachable end-of-[default] block.
+        output.push_back(entry);
+    }
+
+    // Normalise to one trailing newline (but never add one to an empty file).
+    while (!output.empty() && trim(output.back()).empty())
+        output.pop_back();
+
+    std::string result;
+    for (const std::string &line : output)
+    {
+        result += line;
+        result.push_back('\n');
+    }
+    return result;
+}
+
+struct PluginInstallResult
+{
+    bool ok = false;
+    bool copied = false;
+    bool up_to_date = false;
+    bool reboot_required = false;
+    bool ini_updated = false;
+    bool source_found = false;
+    std::string source;
+    std::string destination;
+    std::string status;
+    std::string detail;
+};
+
+// The single status line shown on the TV HUD and in the web UI.
+inline std::string background_plugin_status_text(bool active, bool installed,
+                                                 bool reboot_required)
+{
+    if (active)
+    {
+        return reboot_required
+                   ? "Background Plugin: Active (reboot to load the update)"
+                   : "Background Plugin: Active";
+    }
+    if (installed)
+        return "Installed (reboot once to enable)";
+    return "Background Plugin: Not installed";
+}
+
+// Copy the bundled PRX when needed and make plugins.ini idempotently correct.
+// `source` / `destination` / `ini` are parameterised for the host tests.
+inline PluginInstallResult install_background_plugin_at(const std::string &source,
+                                                         const std::string &destination,
+                                                         const std::string &ini,
+                                                         bool write_changes = true)
+{
+    PluginInstallResult result;
+    result.source = source;
+    result.destination = destination;
+
+    std::vector<uint8_t> source_bytes;
+    if (!read_binary_file(source, source_bytes) || source_bytes.empty())
+    {
+        result.status = "Background Plugin: bundled OribusDM.prx is missing";
+        result.detail = "expected at " + source;
+        return result;
+    }
+    result.source_found = true;
+
+    std::vector<uint8_t> destination_bytes;
+    const bool destination_exists = read_binary_file(destination, destination_bytes);
+    const bool differs = !destination_exists || destination_bytes != source_bytes;
+
+    if (differs && write_changes)
+    {
+        const std::string directory = path_dirname(destination);
+        make_dirs(directory);
+
+        const std::string temporary = destination + ".tmp";
+        if (!write_binary_file(temporary, source_bytes))
+        {
+            remove_file(temporary);
+            result.status = "Background Plugin: could not write " + destination;
+            result.detail = "copy failed";
+            return result;
+        }
+
+        if (!rename_file(temporary, destination))
+        {
+            remove_file(temporary);
+            result.status = "Background Plugin: could not replace " + destination;
+            result.detail = "rename failed";
+            return result;
+        }
+
+        result.copied = true;
+        result.reboot_required = true;
+    }
+    else if (differs)
+    {
+        result.copied = true;
+        result.reboot_required = true;
+    }
+    else
+    {
+        result.up_to_date = true;
+    }
+
+    // plugins.ini: inject once under [default], preserving every other line.
+    std::string ini_content;
+    const bool ini_exists = read_text_file(ini, ini_content);
+    const std::string updated = ensure_plugins_ini_entry(ini_content, destination);
+
+    if (updated != ini_content)
+    {
+        result.ini_updated = true;
+        if (write_changes)
+        {
+            make_dirs(path_dirname(ini));
+
+            if (ini_exists)
+                write_text_file(ini + ".bak", ini_content);
+
+            const std::string temporary = ini + ".tmp";
+            if (!write_text_file(temporary, updated) || !rename_file(temporary, ini))
+            {
+                remove_file(temporary);
+                result.status = "Background Plugin: could not update plugins.ini";
+                result.detail = "plugins.ini write failed (" + ini + ")";
+                return result;
+            }
+        }
+    }
+
+    result.ok = true;
+    result.status = background_plugin_status_text(false, true, result.reboot_required);
+    if (result.up_to_date)
+        result.detail = "bundled and installed plugin are identical";
+    else
+        result.detail = result.copied ? "installed the bundled plugin" : "plugin already current";
+    return result;
+}
+
+// Default-path wrapper used by main.cpp.
+inline PluginInstallResult install_background_plugin(bool write_changes = true)
+{
+    return install_background_plugin_at(kBundledPluginPath, kGoldhenPluginPath,
+                                        kGoldhenPluginsIni, write_changes);
+}
+
+} // namespace oribus
+
+#endif // ORIBUS_PLUGIN_INSTALLER_HPP

@@ -1,0 +1,337 @@
+/* OribusDM - PS4 download manager
+ * prx_main.cpp - companion GoldHEN background plugin (OribusDM.prx).
+ *
+ * Loaded by GoldHEN into SceShellUI, this module starts the same IdmEngine and
+ * WebPasteServer (:8080) as the standalone app, on a background pthread, so a
+ * download keeps running while a PS4 game is in the foreground. It deliberately
+ * links no SDL2 / VideoOut / Pad code: there is no TV UI in the plugin.
+ *
+ * A single-instance lock (/data/pkg/.oribusdm.lock) arbitrates between this PRX
+ * and the .pkg application: whichever starts second stands down instead of
+ * fighting over :8080 and the .state sidecars.
+ *
+ * Notifications use sceSysUtilSendSystemNotificationWithText, resolved at
+ * runtime from libSceSysUtil.sprx, so a firmware without that module still
+ * loads the plugin (engine notifications fall back to libkernel).
+ */
+#include "boot_log.hpp"
+#include "idm_engine.hpp"
+#include "oribus.hpp"
+#include "ps4_modules.hpp"
+#include "single_instance.hpp"
+#include "web_paste_server.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <new>
+
+#include <pthread.h>
+
+#include <orbis/libkernel.h>
+
+using namespace oribus;
+
+// ---------------------------------------------------------------------------
+// Minimal PRX startup: module_start / module_stop are the exported entry
+// points; _init/_fini are what the loader calls. crtlib.o is intentionally not
+// linked (it defines hidden module_start/module_stop), so this file also emits
+// the module parameter block and the C++ runtime's __dso_handle.
+// ---------------------------------------------------------------------------
+extern "C" void (*__init_array_start[])(void);
+extern "C" void (*__init_array_end[])(void);
+
+__asm__(
+    ".intel_syntax noprefix \n"
+    ".align 0x8 \n"
+    ".section \".data.sce_module_param\" \n"
+    "_sceProcessParam: \n"
+    "	.quad 	0x18 \n"
+    "	.quad   0x13C13F4BF \n"
+    "	.quad 	0x4508101 \n"
+    ".att_syntax prefix \n");
+
+__asm__(
+    ".intel_syntax noprefix \n"
+    ".align 0x8 \n"
+    ".data \n"
+    "__dso_handle: \n"
+    "	.quad 	0 \n"
+    "_sceLibc: \n"
+    "	.quad 	0 \n"
+    ".att_syntax prefix \n");
+
+namespace {
+
+constexpr uint16_t kPluginWebPort = 8080;
+constexpr uint64_t kPluginStartTimeoutMs = 5000;
+
+using SysUtilNotifyFn = int32_t (*)(int32_t type, const char *message);
+
+SysUtilNotifyFn g_sysutil_notify = nullptr;
+bool g_crt_initialized = false;
+
+void plugin_notify(const char *message)
+{
+    if (g_sysutil_notify != nullptr && message != nullptr)
+        g_sysutil_notify(0, message);
+}
+
+bool resolve_sysutil_notification()
+{
+    static const char *const kCandidates[] = {
+        "libSceSysUtil.sprx",
+        "/system/common/lib/libSceSysUtil.sprx",
+        "/system/priv/lib/libSceSysUtil.sprx",
+    };
+
+    std::string resolved_name;
+    std::string error;
+    const int32_t handle =
+        load_system_module(kCandidates, sizeof(kCandidates) / sizeof(kCandidates[0]),
+                           "SysUtil", 0, resolved_name, error);
+    if (handle <= 0)
+    {
+        boot_log_note("libSceSysUtil unavailable (%s); using libkernel notifications",
+                      error.empty() ? "not found" : error.c_str());
+        return false;
+    }
+
+    void *symbol = module_symbol(handle, "sceSysUtilSendSystemNotificationWithText");
+    if (symbol == nullptr)
+    {
+        boot_log_note("sceSysUtilSendSystemNotificationWithText not exported by %s",
+                      resolved_name.c_str());
+        return false;
+    }
+
+    g_sysutil_notify = reinterpret_cast<SysUtilNotifyFn>(symbol);
+    set_notify_handler(&plugin_notify);
+    boot_log_note("notifications via %s!sceSysUtilSendSystemNotificationWithText",
+                  resolved_name.c_str());
+    return true;
+}
+
+struct PluginRuntime
+{
+    IdmEngine engine;
+    WebPasteServer web;
+    SingleInstanceLock lock;
+    pthread_t thread{};
+    bool thread_started = false;
+    std::atomic<bool> running{false};
+    std::atomic<bool> ready{false};
+    std::atomic<bool> failed{false};
+};
+
+PluginRuntime *g_runtime = nullptr;
+
+void *plugin_thread(void *argument)
+{
+    PluginRuntime *runtime = static_cast<PluginRuntime *>(argument);
+
+    try
+    {
+        runtime->engine.set_auto_extract(false);
+
+        if (!runtime->engine.start(kDataDir))
+        {
+            boot_log_note("plugin engine failed to start");
+            runtime->failed.store(true);
+            return nullptr;
+        }
+
+        if (!runtime->web.start(kPluginWebPort, runtime->engine))
+        {
+            boot_log_note("plugin web server failed: %s", runtime->web.last_error().c_str());
+            runtime->engine.stop();
+            runtime->failed.store(true);
+            return nullptr;
+        }
+
+        // The app may have reclaimed a lock it judged stale while this thread
+        // was still binding. Never keep a second engine alive in that case.
+        if (!runtime->lock.still_owned())
+        {
+            boot_log_note("plugin lost the instance lock while starting; standing down");
+            runtime->web.stop();
+            runtime->engine.stop();
+            runtime->failed.store(true);
+            return nullptr;
+        }
+
+        runtime->ready.store(true);
+        boot_log_note("plugin serving :%u in the background",
+                      static_cast<unsigned>(kPluginWebPort));
+        ORIBUS_LOG_INFO("background plugin serving :%u", static_cast<unsigned>(kPluginWebPort));
+
+        notify("OribusDM background plugin ready");
+    }
+    catch (...)
+    {
+        boot_log_note("plugin thread threw");
+        runtime->failed.store(true);
+        return nullptr;
+    }
+
+    while (runtime->running.load())
+        sceKernelUsleep(250 * 1000);
+
+    runtime->web.stop();
+    runtime->engine.stop();
+    runtime->ready.store(false);
+    return nullptr;
+}
+
+bool start_runtime()
+{
+    if (g_runtime != nullptr)
+        return true;
+
+    PluginRuntime *runtime = new (std::nothrow) PluginRuntime();
+    if (runtime == nullptr)
+    {
+        boot_log_note("plugin runtime allocation failed");
+        return false;
+    }
+
+    // Lock synchronously: if the .pkg app is already running we must not even
+    // create an engine, let alone open a second listener.
+    std::string lock_error;
+    if (!runtime->lock.acquire(kInstanceLockPath, "plugin", &lock_error))
+    {
+        boot_log_note("plugin not starting: %s", lock_error.c_str());
+        delete runtime;
+        return false;
+    }
+
+    runtime->running.store(true);
+
+    pthread_attr_t attributes;
+    bool have_attributes = (pthread_attr_init(&attributes) == 0);
+    if (have_attributes)
+    {
+        pthread_attr_setstacksize(&attributes, 2 * 1024 * 1024);
+        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_JOINABLE);
+    }
+
+    const int rc = pthread_create(&runtime->thread, have_attributes ? &attributes : nullptr,
+                                  &plugin_thread, runtime);
+    if (have_attributes)
+        pthread_attr_destroy(&attributes);
+
+    if (rc != 0)
+    {
+        boot_log_note("plugin pthread_create failed (%d)", rc);
+        runtime->running.store(false);
+        runtime->lock.release();
+        delete runtime;
+        return false;
+    }
+
+    runtime->thread_started = true;
+    g_runtime = runtime;
+
+    // Keep module_start from returning before :8080 is usable, so opening the
+    // .pkg immediately after boot always sees the plugin and enters client
+    // mode instead of starting a competing engine.
+    const uint64_t deadline = now_ms() + kPluginStartTimeoutMs;
+    while (!runtime->ready.load() && !runtime->failed.load() && now_ms() < deadline)
+        sceKernelUsleep(20 * 1000);
+
+    if (!runtime->ready.load())
+    {
+        boot_log_note("plugin did not become ready within %llu ms",
+                      static_cast<unsigned long long>(kPluginStartTimeoutMs));
+        runtime->running.store(false);
+        pthread_join(runtime->thread, nullptr);
+        runtime->thread_started = false;
+        runtime->lock.release();
+        g_runtime = nullptr;
+        delete runtime;
+        return false;
+    }
+
+    return true;
+}
+
+void stop_runtime()
+{
+    if (g_runtime == nullptr)
+        return;
+
+    PluginRuntime *runtime = g_runtime;
+    g_runtime = nullptr;
+
+    runtime->running.store(false);
+    if (runtime->thread_started)
+    {
+        pthread_join(runtime->thread, nullptr);
+        runtime->thread_started = false;
+    }
+
+    runtime->web.stop();
+    runtime->engine.stop();
+    runtime->lock.release();
+    delete runtime;
+
+    notify("OribusDM background plugin stopped");
+}
+
+} // namespace
+
+extern "C" {
+
+__attribute__((visibility("default"))) int32_t module_start(size_t argc, const void *argv)
+{
+    (void)argc;
+    (void)argv;
+
+    // .init_array entry points are executed here because crtlib.o (which does
+    // this for eboot.bin) is not linked into the PRX. Guarded: some loaders call
+    // _init and the exported module_start in the same load.
+    if (!g_crt_initialized)
+    {
+        g_crt_initialized = true;
+        for (void (**entry)(void) = __init_array_start; entry != __init_array_end; ++entry)
+            (*entry)();
+    }
+
+    boot_log_open();
+    boot_log_note("OribusDM.prx module_start (v%s)", kAppVersion);
+
+    resolve_sysutil_notification();
+
+    if (!start_runtime())
+    {
+        boot_log_note("plugin runtime did not start; module idle");
+        return 0;
+    }
+
+    boot_log_note("OribusDM.prx module_start complete");
+    return 0;
+}
+
+__attribute__((visibility("default"))) int32_t module_stop(size_t argc, const void *argv)
+{
+    (void)argc;
+    (void)argv;
+
+    boot_log_note("OribusDM.prx module_stop");
+    stop_runtime();
+    set_notify_handler(nullptr);
+    boot_log_close();
+    return 0;
+}
+
+__attribute__((visibility("default"))) int32_t _init(size_t argc, const void *argv)
+{
+    return module_start(argc, argv);
+}
+
+__attribute__((visibility("default"))) int32_t _fini(size_t argc, const void *argv)
+{
+    return module_stop(argc, argv);
+}
+
+} // extern "C"

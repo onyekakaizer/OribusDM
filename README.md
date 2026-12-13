@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 24-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.24`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.25`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 895](https://img.shields.io/badge/host%20tests-908%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.24-4C8DFF)
+![Host tests: 1007](https://img.shields.io/badge/host%20tests-1020%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.25-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -34,9 +34,13 @@ GoldHEN's package installer already watches.
 * **Direct PKG installation** — drag a `.pkg` onto the web UI and the console
   installs it from the browser's own bytes, no second copy on disk.
 * **Two first-class interfaces** — a DualShock 4 dashboard on the TV and a
-  responsive web UI at `http://<PS4-IP>:8080`.
-* **A single `eboot.bin` inside a standard homebrew `.pkg`** — no daemon, no
-  background service, no telemetry.
+  responsive web UI at `http://<PS4-IP>:8080`, including **Pause / Resume /
+  Cancel** on every job card.
+* **A companion GoldHEN background plugin** — `OribusDM.prx` keeps downloading
+  while you play a PS4 game, and the `.pkg` app automatically installs it and
+  turns into a live TV client of the running plugin.
+* **A single `.pkg`** — the background plugin is bundled inside it at
+  `/app0/assets/OribusDM.prx`; no FTP, no separate download step, no telemetry.
 
 ### What it does well
 
@@ -57,9 +61,14 @@ GoldHEN's package installer already watches.
 | Redirects | `301`/`302`/`303`/`307`/`308` followed on probe and every range request (5 hops, cross-host), HTML-for-binary rejected |
 | Diagnostics | one-click **View** for `oribusdm.log` (64 KiB tail), live `storage_diag` in `/api/status` |
 | Direct install | drag & drop a `.pkg`: BGFT/ShellCore streams it from the browser through a loopback Range relay into `/user/app` |
+| Background downloads | optional GoldHEN plugin (`OribusDM.prx`) runs the engine + `:8080` in ShellCore while a game is in the foreground; **24 MiB** disk-writer pool per job |
+| Auto-install | the `.pkg` copies its bundled plugin to `/data/GoldHEN/plugins/OribusDM.prx` only when missing/byte-different, then idempotently ensures it is listed once under `[default]` in `plugins.ini` |
+| TV client mode | if the plugin already serves `127.0.0.1:8080`, the app polls `/api/status` and forwards controls instead of starting a second engine |
+| Remote controls | browser **Pause / Resume / Cancel** on every job card via `POST /api/{pause,resume,cancel}` |
 | Startup/retry | worker connects staggered by **35 ms** per slot and retries jittered by `(slot * 37) % 150 ms` to avoid `0x804101C9` bursts |
 | Session-gated hosts | custom `Referer` / `Cookie` injection on probe and chunks |
 | Archives | streaming ZIP extraction on console (zip-slip safe) |
+| Home-screen tile | full-bleed, opaque **512×512** square edge-to-edge; the PS4 draws its own mask, so the artwork has no squircle outline, border, padding or transparent corners |
 
 ---
 
@@ -514,6 +523,9 @@ same network, paste direct links, and tap **Download on PS4**.
 | `GET /api/status` | queue, progress, speed, ETA, `link_expired`, `active_streams` as JSON |
 | `GET /api/health` | liveness probe |
 | `POST /api/add` | queue URLs (JSON, form, or raw paste) |
+| `POST /api/pause` | pause a job (`{"job_id":7}`); returns the updated job status JSON |
+| `POST /api/resume` | resume a paused / link-expired / failed job, preserving its offsets |
+| `POST /api/cancel` | cancel a job and remove its partial file + `.state` sidecar |
 | `POST /api/refresh` | replace an expired URL on a settled job, preserving offsets |
 | `POST /api/hot-refresh` | rotate the URL/headers of an actively Downloading job in place; drains healthy sockets, wakes parked workers, clears `link_expired` |
 | `GET /api/files` | saved files + real free space + downloaded bytes for active jobs |
@@ -527,7 +539,16 @@ same network, paste direct links, and tap **Download on PS4**.
 | `POST /api/target` | switch the save destination (`/data/pkg` ↔ `/mnt/usb0`) |
 
 A **Storage** strip reports real free/total space for internal and USB storage
-and switches the save destination from the browser. Top-level cards and the
+and switches the save destination from the browser. Every job card carries
+**Pause** (while `Downloading`/`Queued`/`Probing`), **Resume** (when `Paused`,
+`Link expired`, `Failed` or `Cancelled`) and **Cancel** buttons, so a download can
+be driven entirely from a phone or PC without touching the TV HUD. The control
+endpoints validate the request: a missing/invalid `job_id` is **HTTP 400**, an
+unknown job is **HTTP 404**, and a successful call returns
+`{"ok":true,"action":"pause","job":{…}}` with the latest job snapshot.
+Because a downloading job settles only after its workers drain, the snapshot
+carries `pause_requested:true` and the card shows **Pausing…** until the state
+flips to `Paused`. Top-level cards and the
 storage bar share a consistent **16 px** vertical gap, so their borders never
 touch. An active job whose token expires grows an inline amber
 **Hot-Refresh Link** field and **Apply** button; submitting it calls
@@ -555,13 +576,14 @@ worker so the accept loop can keep serving the browser's pulls and pushes.
 | D-Pad ↑ / ↓ | select a download |
 | **CROSS** | pause / resume the selected download |
 | **SQUARE** | cancel the selected download |
-| **TRIANGLE** | extract the selected completed ZIP |
+| **TRIANGLE** | a paused / failed / link-expired job asks for a fresh signed link (hot refresh); otherwise extract the selected completed ZIP |
 | **CIRCLE** | cancel an active job; press twice on a finished job to delete it from disk (with its `.state`); with no job selected, switch save location between `/data/pkg` and `/mnt/usb0` |
 | **L1** | pause all |
 | **R1** | resume all |
 | **R2** | clear completed/failed entries — asks **[Clear] / [Back]** first |
 | **L2** | toggle the saved-files view |
 | **L3** | toggle auto-extract |
+| **R3** | **Install / Update Background Plugin** (copy `OribusDM.prx`, repair `plugins.ini`, show the status line) |
 | **OPTIONS** | type a URL with the system keyboard |
 | **TOUCHPAD** | built-in on-screen keyboard |
 
@@ -576,9 +598,74 @@ so the fix is visible on the TV before the transfer stalls.
 
 ---
 
+## Background plugin — downloads while a game runs
+
+The standalone app is still the primary interface, but v1.0.25 adds a companion
+GoldHEN plugin: **`releases/OribusDM.prx`**. Loaded by GoldHEN into SceShellUI, it
+runs the same `IdmEngine` and `WebPasteServer` (`:8080`) on a background pthread,
+so a multi-gigabyte download continues while a PS4 game owns the foreground.
+
+### Zero-FTP installation
+
+`OribusDM.prx` is bundled inside the `.pkg` at `/app0/assets/OribusDM.prx`. On
+every launch the app:
+
+1. Compares the bundled PRX with `/data/GoldHEN/plugins/OribusDM.prx`.
+2. Copies it over only when the destination is missing or **byte-different**
+   (write to `.tmp`, then atomic rename).
+3. Reads `/data/GoldHEN/plugins.ini`, ensures the plugin path appears **exactly
+   once under `[default]`**, preserves every other section/comment, writes a
+   `.bak` of the previous file and atomically replaces it. Running the repair
+   twice produces a byte-identical file.
+
+The TV HUD reports the result in the **BACKGROUND PLUGIN** line:
+
+* `Background Plugin: Active` — the plugin is serving `:8080` right now.
+* `Installed (reboot once to enable)` — copied/updated; GoldHEN loads it on the
+  next boot.
+* `Background Plugin: Not installed` — no bundled asset or the copy failed.
+
+Press **R3** in the TV UI to run the same install/update repair manually at any
+time; the status line and a toast confirm the outcome.
+
+### Live TV client mode
+
+When the app opens and `/api/health` identifies the plugin on
+`127.0.0.1:8080`, it does **not** start its own engine or listener. The TV HUD
+becomes a thin client: it polls `/api/status` (jobs, speeds, ETA,
+`link_expired`, `active_streams`, target folder) and forwards controller actions
+— pause, resume, cancel, add URL, hot-refresh, switch drive, delete file — to the
+running plugin. Opening the app therefore never interrupts an active background
+download. If the plugin stops answering (six consecutive poll failures), the app
+acquires the lock and falls back to its own engine automatically.
+
+### Locking, memory and notifications
+
+* **Single instance.** `/data/pkg/.oribusdm.lock` is an `O_EXCL` PID file with
+  stale-owner reclamation. The plugin and the app can never both write `.state`
+  sidecars or bind `:8080`.
+* **Memory.** In PRX mode each active job's async disk writer is capped at
+  **48 × 512 KiB = 24 MiB** instead of the standalone 64 MiB, leaving headroom
+  for the running game.
+* **Notifications.** The plugin resolves
+  `sceSysUtilSendSystemNotificationWithText` at runtime from
+  `libSceSysUtil.sprx` and sends a PS4 system toast when a download starts, when
+  a link trips `link_expired`, when a job finishes, and when a browser drop
+  triggers a Direct PKG Install. If the module is unavailable, notifications
+  fall back to the libkernel request used by the app.
+* **No UI dependencies.** The PRX deliberately excludes `src/main.cpp`,
+  `src/ui.cpp`, `src/system_events.cpp` and `src/system_service.cpp`; it links no
+  SDL2, VideoOut or Pad code.
+
+Build it with `make plugin` (outputs `releases/OribusDM.prx`). Enable plugin
+loading in GoldHEN's Plugins menu; the auto-installed `plugins.ini` entry is
+enough.
+
+---
+
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.24.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.25.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -616,8 +703,9 @@ make env                  # confirm toolchain, clang, LLD and source discovery
 make distclean && make release
 ```
 
-`make release` produces `OribusDM.pkg` and a versioned snapshot at
-`releases/OribusDM-v1.0.24.pkg`. Validate it with the toolchain's own checker:
+`make release` produces `OribusDM.pkg`, the background plugin at
+`releases/OribusDM.prx`, and a versioned snapshot at
+`releases/OribusDM-v1.0.25.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -626,9 +714,10 @@ make distclean && make release
 ~/OpenOrbis/bin/linux/PkgTool.Core   pkg_validate OribusDM.pkg
 ```
 
-Other useful targets: `make assets` (regenerate `icon0`/`pic0`/`pic1`),
-`make font` (rebuild the bitmap font header), `make clean` (keep the package),
-`make distclean` (remove everything generated).
+Other useful targets: `make plugin` (rebuild `releases/OribusDM.prx`),
+`make assets` (regenerate the full-bleed square `icon0` and the `pic0`/`pic1`
+backgrounds), `make font` (rebuild the bitmap font header), `make clean` (keep the
+package), `make distclean` (remove everything generated).
 
 ### Host test suite
 
@@ -646,9 +735,12 @@ recreation on network error/EOF/host change), the v1.0.24 **async disk writer**
 (concurrent out-of-order enqueueing, ascending batch sort/coalescing, 64 MiB
 backpressure, free-list reuse, `flush_and_stop` before close, durable
 watermarks, and ENOSPC/error propagation), the 24-slot stagger/jitter bounds,
-and the **clean storage readout** (no `unavailable`, no `0 B free`) — builds and
-runs on a workstation under
-`-DORIBUS_HOST_BUILD`:
+the **clean storage readout** (no `unavailable`, no `0 B free`), and the v1.0.25
+**remote-control / background-plugin** logic (`POST /api/pause|resume|cancel`
+status codes and JSON, idempotent `plugins.ini` injection under `[default]`,
+bundled-vs-installed PRX byte-diff planning, single-instance PID lock
+arbitration, and the TV HUD client-mode JSON parser) — builds and runs on a
+workstation under `-DORIBUS_HOST_BUILD`:
 
 ```bash
 /usr/bin/clang++ -std=c++17 -O1 -Iinclude -DORIBUS_HOST_BUILD \
@@ -657,8 +749,8 @@ runs on a workstation under
 /tmp/oribus_host_test
 ```
 
-**908 assertions across 38 host test groups.** Without an archive fixture the
-extraction group is skipped (895 assertions); to run all of them, generate the
+**1020 assertions across 46 host test groups.** Without an archive fixture the
+extraction group is skipped (1007 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash
@@ -681,13 +773,14 @@ A clean run ends with `ALL CHECKS PASSED (0 failures)`.
 
 ```
 .
-├── src/                    # engine, HTTP client, console UI, web server
+├── src/                    # engine, HTTP client, console UI, web server, PRX entry
 ├── include/                # project headers (+ vendored miniz.h)
-├── tools/                  # host tests, asset/font generators, UI preview
+├── assets/                 # generated OribusDM.prx bundled into the .pkg
+├── tools/                  # host tests, PRX linker script, asset/font generators
 ├── docs/                   # screenshots and example boot/probe traces
 ├── sce_module/             # OpenOrbis runtime modules (libc, libSceFios2)
 ├── sce_sys/                # package metadata, icons, attribution screen
-├── releases/               # validated .pkg snapshots
+├── releases/               # validated .pkg snapshots + OribusDM.prx
 ├── Makefile
 └── LICENSE
 ```
@@ -697,6 +790,13 @@ A clean run ends with `ALL CHECKS PASSED (0 failures)`.
 ## Compatibility and limitations
 
 * **Requires a JB-enabled PS4** (GoldHEN or equivalent) to install and run.
+* **Background downloads require GoldHEN plugin loading.** The bundled PRX is
+  auto-installed and registered, but GoldHEN must have its plugin loader enabled;
+  after the first install a reboot is needed before the plugin runs. The app and
+  the plugin never run two engines at once (single-instance lock).
+* **The plugin lives inside SceShellUI.** A game with an unusually tight memory
+  budget can still evict it; downloads resume from their `.state` sidecars when
+  the plugin or app starts again.
 * **ZIP only** on-console extraction. `.rar`/`.7z` are detected and refused —
   shipping a RAR decompressor in a homebrew PKG is a licensing minefield.
 * **One download at a time.** The queue is sequential; 24 streams already saturate

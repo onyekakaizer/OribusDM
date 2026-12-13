@@ -55,6 +55,23 @@ static_assert(kAsyncDiskMaxBlocks == 128, "64 MiB / 512 KiB must be 128 blocks")
 static_assert(kAsyncDiskMaxBlocks > static_cast<size_t>(kMaxWorkers),
               "the queue must hold more than one block per live stream");
 
+// v1.0.25 background-plugin mode: while a game owns the console's memory the
+// PRX must stay lean, so each active job's writer queue is capped at 48 blocks
+// (24 MiB) instead of the standalone 64 MiB. The budget is still comfortably
+// above kMaxWorkers so every stream can hold at least one block in flight.
+constexpr uint64_t kAsyncDiskPrxBudgetBytes = 24ULL * 1024 * 1024;
+constexpr size_t kAsyncDiskPrxMaxBlocks =
+    static_cast<size_t>(kAsyncDiskPrxBudgetBytes / kAsyncDiskBlockSize);   // 48
+static_assert(kAsyncDiskPrxMaxBlocks == 48, "24 MiB / 512 KiB must be 48 blocks");
+static_assert(kAsyncDiskPrxMaxBlocks > static_cast<size_t>(kMaxWorkers),
+              "24 MiB still holds one block per live stream");
+
+// Select the queue depth for the process that owns the writer.
+inline size_t async_disk_max_blocks(bool plugin_mode)
+{
+    return plugin_mode ? kAsyncDiskPrxMaxBlocks : kAsyncDiskMaxBlocks;
+}
+
 // A single pwrite() is fed from a reusable scratch buffer no larger than this;
 // larger contiguous runs are written as several sequential segments.
 constexpr uint64_t kAsyncMergeMaxBytes = 2ULL * 1024 * 1024;

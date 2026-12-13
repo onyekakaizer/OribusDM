@@ -24,6 +24,9 @@ eboot.bin
 # ---------------------------------------------------------------------------
 sce_sys/param.sfo
 
+# Plugin copied into the package payload (rebuild with `make plugin`)
+assets/OribusDM.prx
+
 # ---------------------------------------------------------------------------
 # Logs and temporary test output
 # ---------------------------------------------------------------------------

@@ -1105,11 +1105,35 @@ std::string local_ip_address()
 #endif
 }
 
+namespace {
+NotifyHandler g_notify_handler = nullptr;
+} // namespace
+
+void set_notify_handler(NotifyHandler handler)
+{
+    g_notify_handler = handler;
+}
+
+NotifyHandler notify_handler()
+{
+    return g_notify_handler;
+}
+
 void notify(const std::string &message)
 {
 #ifdef ORIBUS_HOST_BUILD
-    (void)message;
+    if (g_notify_handler != nullptr)
+        g_notify_handler(message.c_str());
 #else
+    // v1.0.25: the background plugin installs the libSceSysUtil entry point
+    // after resolving it with dlsym. The standalone app leaves this null and
+    // keeps the libkernel request below.
+    if (g_notify_handler != nullptr)
+    {
+        g_notify_handler(message.c_str());
+        return;
+    }
+
     OrbisNotificationRequest request;
     memset(&request, 0, sizeof(request));
 

@@ -13,6 +13,7 @@
 #include "chunk_plan.hpp"
 #include "chunk_writer.hpp"
 #include "clear_confirmation.hpp"
+#include "control_api.hpp"
 #include "disk_space.hpp"
 #include "download_state.hpp"
 #include "file_manager.hpp"
@@ -26,12 +27,15 @@
 #include "log_tail.hpp"
 #include "oribus.hpp"
 #include "pkg_header.hpp"
+#include "plugin_installer.hpp"
 #include "ps4_statfs.hpp"
 #include "range_scheduler.hpp"
+#include "single_instance.hpp"
 #include "storage_diag.hpp"
 #include "storage_display.hpp"
 #include "storage_info.hpp"
 #include "stream_bridge.hpp"
+#include "tv_client.hpp"
 #include "worker_startup.hpp"
 
 #include <algorithm>
@@ -3365,6 +3369,396 @@ void test_filesystem()
     check(remove_file("/tmp/oribus_host_test_dirs/a/moved.txt"), "remove_file");
 }
 
+void test_control_api()
+{
+    printf("[control-api]\n");
+
+    struct FakeBackend : ControlBackend
+    {
+        std::vector<JobInfo> jobs;
+        int pause_calls = 0;
+        int resume_calls = 0;
+        int cancel_calls = 0;
+
+        bool job_info(uint64_t id, JobInfo &out) const override
+        {
+            for (const JobInfo &job : jobs)
+            {
+                if (job.id == id)
+                {
+                    out = job;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void pause(uint64_t id) override
+        {
+            ++pause_calls;
+            for (JobInfo &job : jobs)
+            {
+                if (job.id == id)
+                {
+                    job.state = JobState::Paused;
+                    job.pause_requested = false;
+                }
+            }
+        }
+
+        void resume(uint64_t id) override
+        {
+            ++resume_calls;
+            for (JobInfo &job : jobs)
+            {
+                if (job.id == id)
+                {
+                    job.state = JobState::Queued;
+                    job.pause_requested = false;
+                }
+            }
+        }
+
+        void cancel(uint64_t id) override
+        {
+            ++cancel_calls;
+            for (JobInfo &job : jobs)
+            {
+                if (job.id == id)
+                {
+                    job.state = JobState::Cancelled;
+                    job.pause_requested = false;
+                }
+            }
+        }
+    };
+
+    FakeBackend backend;
+    JobInfo job;
+    job.id = 7;
+    job.filename = "game.pkg";
+    job.state = JobState::Downloading;
+    job.pause_requested = true;
+    backend.jobs.push_back(job);
+
+    ControlAction action;
+    check(control_action_from_path("/api/pause", action) && action == ControlAction::Pause,
+          "control route maps /api/pause");
+    check(control_action_from_path("/api/resume", action) && action == ControlAction::Resume,
+          "control route maps /api/resume");
+    check(control_action_from_path("/api/cancel", action) && action == ControlAction::Cancel,
+          "control route maps /api/cancel");
+    check(!control_action_from_path("/api/add", action), "control route rejects /api/add");
+
+    ControlResponse response = handle_control_request(ControlAction::Pause, "{}", backend);
+    check(response.status == 400, "POST /api/pause without job_id is 400");
+    check(response.body.find("missing job_id") != std::string::npos,
+          "missing job_id has a clear error");
+
+    response = handle_control_request(ControlAction::Pause, "{\"job_id\":0}", backend);
+    check(response.status == 400, "job_id 0 is rejected with 400");
+
+    response = handle_control_request(ControlAction::Pause, "{\"job_id\":\"abc\"}", backend);
+    check(response.status == 400, "non-numeric job_id is rejected with 400");
+
+    response = handle_control_request(ControlAction::Pause, "{\"job_id\":7.5}", backend);
+    check(response.status == 400, "fractional job_id is rejected with 400");
+
+    response = handle_control_request(ControlAction::Pause, "{\"job_id\":99}", backend);
+    check(response.status == 404, "POST /api/pause with an unknown job is 404");
+    check(response.body.find("unknown job_id") != std::string::npos,
+          "unknown job has a clear error");
+
+    response = handle_control_request(ControlAction::Pause, "{\"job_id\":7}", backend);
+    check(response.status == 200, "POST /api/pause returns 200");
+    check(backend.pause_calls == 1, "POST /api/pause calls IdmEngine::pause");
+    check(response.body.find("\"ok\":true") != std::string::npos, "pause response has ok=true");
+    check(response.body.find("\"action\":\"pause\"") != std::string::npos,
+          "pause response names the action");
+    check(response.body.find("\"state\":\"Paused\"") != std::string::npos,
+          "pause response carries the updated job state");
+    check(response.body.find("\"job\":{") != std::string::npos,
+          "pause response embeds the job status object");
+
+    response = handle_control_request(ControlAction::Resume, "{\"job_id\":\"7\"}", backend);
+    check(response.status == 200, "POST /api/resume accepts a quoted job_id");
+    check(backend.resume_calls == 1, "POST /api/resume calls IdmEngine::resume");
+    check(response.body.find("\"state\":\"Queued\"") != std::string::npos,
+          "resume response carries the queued state");
+
+    response = handle_control_request(ControlAction::Cancel, "{\"job_id\":7}", backend);
+    check(response.status == 200, "POST /api/cancel returns 200");
+    check(backend.cancel_calls == 1, "POST /api/cancel calls IdmEngine::cancel");
+    check(response.body.find("\"action\":\"cancel\"") != std::string::npos,
+          "cancel response names the action");
+    check(response.body.find("\"state\":\"Cancelled\"") != std::string::npos,
+          "cancel response carries the cancelled state");
+
+    // The immediate pause snapshot must report the latent request.
+    JobInfo snapshot = job;
+    snapshot.state = JobState::Downloading;
+    snapshot.pause_requested = true;
+    check(job_status_json(snapshot).find("\"pause_requested\":true") != std::string::npos,
+          "status JSON exposes pause_requested while workers drain");
+    snapshot.pause_requested = false;
+    check(job_status_json(snapshot).find("\"pause_requested\":false") != std::string::npos,
+          "status JSON clears pause_requested after the settle");
+
+    ControlResponse ignored;
+    check(!handle_control_path("/api/target", "{}", backend, ignored),
+          "control dispatcher ignores non-control routes");
+}
+
+void test_plugin_installer()
+{
+    printf("[plugin-installer]\n");
+
+    const std::string root = "/tmp/oribus_plugin_install_test";
+    if (system(("rm -rf " + root).c_str()) != 0)
+        printf("    (cleanup warning)\n");
+    check(make_dirs(root), "plugin test directory created");
+
+    const std::string source = root + "/bundled.prx";
+    const std::string destination = root + "/GoldHEN/plugins/OribusDM.prx";
+    const std::string ini = root + "/GoldHEN/plugins.ini";
+
+    const std::vector<uint8_t> plugin = {'P', 'R', 'X', 1, 0, 0xFF, 0x42};
+    check(write_binary_file(source, plugin), "write bundled plugin");
+
+    const PluginInstallResult first =
+        install_background_plugin_at(source, destination, ini);
+    check(first.ok && first.copied, "missing destination is copied");
+    check(first.reboot_required, "first install requires a reboot");
+    check(binary_files_equal(source, destination), "installed PRX is byte-identical");
+    check(first.status == "Installed (reboot once to enable)",
+          "first install reports the reboot status line");
+
+    std::string ini_content;
+    check(read_text_file(ini, ini_content), "plugins.ini was created");
+    check(ini_content == std::string("[default]\n") + destination + "\n",
+          "plugins.ini lists the plugin once under [default]");
+
+    const PluginInstallResult second =
+        install_background_plugin_at(source, destination, ini);
+    check(second.ok && second.up_to_date && !second.copied,
+          "identical bundled/installed PRX is a no-op");
+    check(!second.reboot_required, "no-op install does not ask for a reboot");
+
+    std::string ini_after;
+    check(read_text_file(ini, ini_after) && ini_after == ini_content,
+          "plugins.ini is idempotent");
+
+    std::vector<uint8_t> changed = plugin;
+    changed[3] = 9;
+    check(write_binary_file(source, changed), "rewrite bundled plugin");
+    const PluginInstallResult third =
+        install_background_plugin_at(source, destination, ini);
+    check(third.ok && third.copied, "byte-different PRX is replaced");
+    check(binary_files_equal(source, destination), "binary diff install wrote the new bytes");
+
+    const PluginInstallResult missing =
+        install_background_plugin_at(source + ".missing", destination, ini);
+    check(!missing.ok && !missing.source_found, "missing bundled PRX is reported");
+    check(missing.status.find("missing") != std::string::npos,
+          "missing bundled PRX has a clear status line");
+
+    const std::string entry = "/data/GoldHEN/plugins/OribusDM.prx";
+
+    auto count_entry_before = [&entry](const std::string &text) {
+        const size_t end = text.find("[game]");
+        const std::string head = end == std::string::npos ? text : text.substr(0, end);
+        size_t count = 0;
+        size_t pos = 0;
+        while ((pos = head.find(entry, pos)) != std::string::npos)
+        {
+            ++count;
+            pos += entry.size();
+        }
+        return count;
+    };
+
+    const std::string duplicates = "[default]\n" + entry + "\n" + entry + "\n[game]\n" +
+                                   entry + "\n";
+    const std::string deduped = ensure_plugins_ini_entry(duplicates, entry);
+    check(count_entry_before(deduped) == 1, "duplicate [default] entries collapse to one");
+    check(deduped.find("[game]\n" + entry + "\n") != std::string::npos,
+          "entries in other sections are preserved");
+
+    const std::string with_other = "[game]\nfoo.prx\n";
+    const std::string injected = ensure_plugins_ini_entry(with_other, entry);
+    check(injected.find("[default]\n" + entry + "\n") == 0,
+          "missing [default] section is prepended with the plugin");
+    check(injected.find("[game]\nfoo.prx\n") != std::string::npos,
+          "existing sections survive injection");
+
+    const std::string crlf = "[default]\r\n" + entry + "\r\n";
+    const std::string normalised = ensure_plugins_ini_entry(crlf, entry);
+    check(normalised == "[default]\n" + entry + "\n", "CRLF plugins.ini is normalised");
+
+    const std::string comments = "; keep me\n[default]\n# note\nother.prx  --flag\n[game]\n";
+    const std::string commented = ensure_plugins_ini_entry(comments, entry);
+    check(commented.find("; keep me\n") == 0, "leading comments are preserved");
+    check(commented.find("# note\n") != std::string::npos, "inline comments are preserved");
+    check(commented.find("other.prx  --flag\n") != std::string::npos,
+          "unrelated plugin entries are preserved");
+    check(count_entry_before(commented) == 1, "plugin injected into a populated [default]");
+
+    check(background_plugin_status_text(true, true, false) == "Background Plugin: Active",
+          "active plugin status line");
+    check(background_plugin_status_text(false, true, true) ==
+              "Installed (reboot once to enable)",
+          "installed-but-not-running status line");
+    check(background_plugin_status_text(false, false, false) ==
+              "Background Plugin: Not installed",
+          "missing plugin status line");
+}
+
+void test_single_instance()
+{
+    printf("[single-instance]\n");
+
+    const std::string root = "/tmp/oribus_instance_lock_test";
+    if (system(("rm -rf " + root).c_str()) != 0)
+        printf("    (cleanup warning)\n");
+    check(make_dirs(root), "instance lock directory created");
+    const std::string path = root + "/.oribusdm.lock";
+
+    SingleInstanceLock first;
+    std::string error;
+    check(first.acquire(path, "app", &error), "first instance acquires the lock");
+    check(first.held(), "first instance reports held");
+    check(SingleInstanceLock::owner_pid(path) == static_cast<int>(getpid()),
+          "lock file records the owning PID");
+
+    SingleInstanceLock second;
+    check(!second.acquire(path, "plugin", &error), "second instance is refused");
+    check(error.find("another OribusDM instance") != std::string::npos,
+          "refusal names the competing instance");
+
+    first.release();
+    check(!first.held(), "release clears held");
+    check(!file_exists(path), "release removes the lock file");
+    check(second.acquire(path, "plugin", &error), "lock can be acquired after release");
+    second.release();
+
+    check(write_text_file(path, "pid 99999999\nrole app\n"),
+          "write a stale lock file");
+    SingleInstanceLock stale;
+    check(stale.acquire(path, "app", &error), "stale PID lock is reclaimed");
+    stale.release();
+
+    check(write_text_file(path, "garbage without a pid\n"), "write a malformed lock file");
+    SingleInstanceLock malformed;
+    check(malformed.acquire(path, "app", &error), "malformed lock file is reclaimed");
+    malformed.release();
+
+    // Role-aware reclamation: a crashed/unloaded plugin leaves a live
+    // SceShellUI PID behind, so the app must be able to break a "plugin" lock
+    // without ever displacing a live "app" lock.
+    SingleInstanceLock plugin_lock;
+    check(plugin_lock.acquire(path, "plugin", &error), "plugin lock acquired");
+    check(plugin_lock.still_owned(), "plugin lock reports still_owned");
+    std::string role;
+    check(SingleInstanceLock::lock_role(path, role) && role == "plugin",
+          "lock role is readable");
+    check(!SingleInstanceLock::break_lock(path, "app"),
+          "an app role never breaks a plugin lock");
+    check(plugin_lock.still_owned(), "refused break leaves ownership intact");
+    check(SingleInstanceLock::break_lock(path, "plugin"),
+          "a stale plugin lock can be reclaimed");
+    check(!plugin_lock.still_owned(), "broken lock no longer reports ownership");
+    plugin_lock.release();
+}
+
+void test_tv_client()
+{
+    printf("[tv-client]\n");
+
+    const std::string status_body =
+        "{\"jobs\":["
+        "{\"id\":7,\"name\":\"Game \\\"Pack\\\".pkg\",\"state\":\"Downloading\","
+        "\"done\":1048576,\"total\":4194304,\"speed\":2097152,"
+        "\"connections\":24,\"error\":\"\",\"link_expired\":true,"
+        "\"active_streams\":3,\"pause_requested\":false},"
+        "{\"id\":8,\"name\":\"paused.pkg\",\"state\":\"Paused\","
+        "\"done\":0,\"total\":0,\"speed\":0,\"connections\":1,\"error\":\"\","
+        "\"link_expired\":false,\"active_streams\":0,\"pause_requested\":false}"
+        "],\"target\":\"/mnt/usb0/\",\"usb_available\":true,"
+        "\"usb_path\":\"/mnt/usb0/\",\"version\":\"1.0.25\"}";
+
+    TvStatus status;
+    std::string error;
+    check(parse_tv_status(status_body, status, &error), "client-mode status JSON parses");
+    check(status.ok, "parsed status is marked ok");
+    check(status.version == "1.0.25", "status version parsed");
+    check(status.target == "/mnt/usb0/", "status target parsed");
+    check(status.usb_available && status.usb_path == "/mnt/usb0/", "USB fields parsed");
+    check(status.jobs.size() == 2, "both jobs parsed");
+    check(status.jobs[0].name == "Game \"Pack\".pkg", "escaped job name decoded");
+    check(status.jobs[0].state_enum == JobState::Downloading, "Downloading state mapped");
+    check(status.jobs[0].done == 1048576 && status.jobs[0].total == 4194304,
+          "job byte counters parsed");
+    check(status.jobs[0].speed == 2097152 && status.jobs[0].connections == 24,
+          "job speed and connection count parsed");
+    check(status.jobs[0].link_expired && status.jobs[0].active_streams == 3,
+          "hot-refresh latch fields parsed");
+    check(status.jobs[1].state_enum == JobState::Paused, "Paused state mapped");
+    check(status.active == 1 && status.queued == 0 && status.finished == 0,
+          "client-side job counters are correct");
+    check(status.total_speed == 2097152, "client-side total speed is correct");
+
+    const std::vector<JobInfo> jobs = tv_jobs_to_job_info(status);
+    check(jobs.size() == 2, "TV jobs convert to JobInfo");
+    check(jobs[0].id == 7 && jobs[0].filename == "Game \"Pack\".pkg",
+          "JobInfo id/name conversion");
+    check(jobs[0].link_expired && jobs[0].active_streams == 3,
+          "JobInfo latch conversion");
+
+    check(!parse_tv_status("not json", status, &error), "malformed JSON is rejected");
+    check(!parse_tv_status("{\"target\":\"/data/pkg/\"}", status, &error),
+          "status without a jobs array is rejected");
+    check(!parse_tv_status("{\"jobs\":[}", status, &error), "truncated jobs array is rejected");
+
+    check(job_state_from_name("Link expired") == JobState::LinkExpired,
+          "state name mapping handles the server label");
+    check(job_state_from_name("link_expired") == JobState::LinkExpired,
+          "state name mapping handles the underscore label");
+
+    check(tv_action_path(TvAction::Pause) == std::string("/api/pause"), "pause action path");
+    check(tv_action_path(TvAction::Resume) == std::string("/api/resume"), "resume action path");
+    check(tv_action_path(TvAction::Cancel) == std::string("/api/cancel"), "cancel action path");
+    check(tv_action_path(TvAction::AddUrl) == std::string("/api/add"), "add action path");
+    check(tv_action_path(TvAction::HotRefresh) == std::string("/api/hot-refresh"),
+          "hot-refresh action path");
+
+    check(tv_action_json(TvAction::Pause, 7) == "{\"job_id\":7}", "pause action JSON");
+    check(tv_action_json(TvAction::AddUrl, 0, "https://x/y.pkg") ==
+              "{\"url\":\"https://x/y.pkg\"}",
+          "add action JSON");
+    check(tv_action_json(TvAction::HotRefresh, 7, "https://x/y.pkg?t=1") ==
+              "{\"job_id\":7,\"url\":\"https://x/y.pkg?t=1\"}",
+          "hot-refresh action JSON");
+
+    bool ok = false;
+    check(parse_action_response("{\"ok\":true}", ok, error) && ok,
+          "action response ok=true parses");
+    check(parse_action_response("{\"ok\":false,\"error\":\"unknown job_id\"}", ok, error) &&
+              !ok && error == "unknown job_id",
+          "action response error parses");
+}
+
+void test_plugin_buffer_cap()
+{
+    printf("[plugin-buffer-cap]\n");
+    check(kAsyncDiskPrxMaxBlocks == 48, "PRX writer pool is 48 blocks");
+    check(kAsyncDiskPrxMaxBlocks * kAsyncDiskBlockSize == 24ULL * 1024 * 1024,
+          "PRX writer pool is exactly 24 MiB");
+    check(kAsyncDiskPrxMaxBlocks > static_cast<size_t>(kMaxWorkers),
+          "PRX pool still holds one block per live stream");
+    check(async_disk_max_blocks(true) == 48, "plugin mode selects 48 blocks");
+    check(async_disk_max_blocks(false) == 128, "standalone mode keeps 128 blocks");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -3408,6 +3802,11 @@ int main(int argc, char **argv)
     test_disk_space_policy();
     test_download_state();
     test_filesystem();
+    test_control_api();
+    test_plugin_installer();
+    test_single_instance();
+    test_tv_client();
+    test_plugin_buffer_cap();
 
     if (argc > 1)
         test_extraction(argv[1]);

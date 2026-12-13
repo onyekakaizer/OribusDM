@@ -86,6 +86,10 @@ struct JobInfo
     // requests currently inside HttpClient::fetch() (including probes).
     bool link_expired = false;
     int active_streams = 0;
+    // A pause request landed while the job was still downloading. The state
+    // stays Downloading until the workers settle, so the API/UI use this flag
+    // to show "Pausing..." instead of offering a duplicate Pause.
+    bool pause_requested = false;
 
     double fraction() const
     {

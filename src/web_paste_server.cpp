@@ -4,6 +4,7 @@
 #include "web_paste_server.hpp"
 
 #include "boot_log.hpp"
+#include "control_api.hpp"
 #include "file_manager.hpp"
 #include "hot_refresh.hpp"
 #include "http_request_framer.hpp"
@@ -181,6 +182,10 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
     background: #24344a; color: #cfe0ff; box-shadow: none; font-weight: 600;
   }
   button.mini.primary { background: linear-gradient(145deg, #4c8dff, #2f6fe0); color: #fff; }
+  button.mini.warn { background: #3a2c12; color: #ffb020; }
+  button.mini:disabled { opacity: .5; cursor: not-allowed; }
+  /* v1.0.25 job controls: Pause / Resume / Cancel on every card */
+  .job-actions.ctl { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
   .refresh {
     margin-top: 10px; padding: 12px; border: 1px dashed var(--line);
     border-radius: 12px; background: #0d1420;
@@ -470,6 +475,14 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
       // without pausing the transfer.
       var hotExpired = (j.state === 'Downloading' && j.link_expired === true);
       var activeStreams = Number(j.active_streams || 0);
+      // v1.0.25 controls. `pause_requested` is returned by the control API the
+      // moment a pause lands, before the workers have drained their sockets.
+      var pausing = (j.pause_requested === true);
+      var canPause = !pausing && (j.state === 'Downloading' || j.state === 'Queued' ||
+                                  j.state === 'Probing');
+      var canResume = (j.state === 'Paused' || j.state === 'Link expired' ||
+                       j.state === 'Failed' || j.state === 'Cancelled');
+      var canCancel = !(j.state === 'Completed' || j.state === 'Cancelled');
       if (hotExpired) hotOpen[j.id] = true;
 
       // A link that expired with saved bytes should put the refresh form in
@@ -497,6 +510,25 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
                ? '<div class="meta"><span style="color:#ffb020">Streams still draining on the ' +
                  'expired token: ' + esc(activeStreams) + ' active</span></div>'
                : (j.error ? '<div class="meta"><span style="color:#ff5f6d">' + esc(j.error) + '</span></div>' : '')));
+
+      if (pausing || canPause || canResume || canCancel) {
+        html += '<div class="job-actions ctl">';
+        if (pausing) {
+          html += '<button class="mini warn" type="button" disabled>Pausing…</button>';
+        } else if (canPause) {
+          html += '<button class="mini" type="button" data-control="pause" data-job="' +
+            j.id + '">Pause</button>';
+        }
+        if (canResume) {
+          html += '<button class="mini primary" type="button" data-control="resume" data-job="' +
+            j.id + '">Resume</button>';
+        }
+        if (canCancel) {
+          html += '<button class="mini danger" type="button" data-control="cancel" data-job="' +
+            j.id + '">Cancel</button>';
+        }
+        html += '</div>';
+      }
 
       if (hotExpired) {
         var hotValue = (hotDraft[j.id] || {}).url || '';
@@ -1021,10 +1053,38 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
       .catch(function () { flash('Could not reach the PS4', true); });
   }
 
+  // v1.0.25: Pause / Resume / Cancel from the browser, without the TV HUD.
+  function submitControl(action, id) {
+    var labels = { pause: 'Pause requested', resume: 'Resuming download',
+                   cancel: 'Download cancelled' };
+    fetch('api/' + action, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ job_id: Number(id) })
+    }).then(function (r) {
+      return r.json().then(function (data) { return { status: r.status, data: data }; });
+    }).then(function (result) {
+      var data = result.data || {};
+      if (!data.ok) {
+        flash(data.error || ('Could not ' + action + ' this job'), true);
+        return;
+      }
+      flash(labels[action] || 'Updated');
+      refresh();
+    }).catch(function () { flash('Could not reach the PS4', true); });
+  }
+
   jobsHost.addEventListener('click', function (event) {
+    var control = event.target.closest('[data-control]');
     var toggle = event.target.closest('[data-refresh]');
     var send = event.target.closest('[data-send]');
     var hotApply = event.target.closest('[data-hot-apply]');
+
+    if (control) {
+      if (!control.disabled)
+        submitControl(control.getAttribute('data-control'), control.getAttribute('data-job'));
+      return;
+    }
 
     if (hotApply) {
       submitHotRefresh(hotApply.getAttribute('data-hot-apply'),
@@ -1261,6 +1321,61 @@ bool parse_request(const std::string &raw, HttpRequest &request)
     }
 
     return true;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// POST /api/pause | /api/resume | /api/cancel
+//
+// The parsing/status-code/JSON rules live in control_api.hpp so they can be
+// unit tested on the host; this adapter is the only console-specific part.
+// ---------------------------------------------------------------------------
+namespace {
+
+class EngineControlBackend final : public ControlBackend
+{
+public:
+    explicit EngineControlBackend(IdmEngine *engine) : engine_(engine) {}
+
+    bool job_info(uint64_t id, JobInfo &out) const override
+    {
+        return engine_ != nullptr && engine_->job_info(id, out);
+    }
+
+    void pause(uint64_t id) override
+    {
+        if (engine_ != nullptr)
+            engine_->pause(id);
+    }
+
+    void resume(uint64_t id) override
+    {
+        if (engine_ != nullptr)
+            engine_->resume(id);
+    }
+
+    void cancel(uint64_t id) override
+    {
+        if (engine_ != nullptr)
+            engine_->cancel(id);
+    }
+
+private:
+    IdmEngine *engine_;
+};
+
+const char *http_status_text(int status)
+{
+    switch (status)
+    {
+    case 200: return "OK";
+    case 400: return "Bad Request";
+    case 404: return "Not Found";
+    case 409: return "Conflict";
+    case 503: return "Service Unavailable";
+    default:  return "Internal Server Error";
+    }
 }
 
 } // namespace
@@ -1680,6 +1795,9 @@ struct WebPasteServer::Impl : public std::enable_shared_from_this<WebPasteServer
                         "Installing on the PS4 - keep this tab open until it finishes.");
                     ORIBUS_LOG_INFO("[install] BGFT streaming %s from %s", filename_copy.c_str(),
                                     stream_url.c_str());
+                    // v1.0.25: one toast when a browser drop actually hands the
+                    // package to the console's installer.
+                    notify("OribusDM: installing " + filename_copy);
                     attempt->state.store(1);
                 }
                 else if (!self->begin_save_fallback(session, extra, filename_copy,
@@ -2053,6 +2171,48 @@ struct WebPasteServer::Impl : public std::enable_shared_from_this<WebPasteServer
         else if (request.method == "GET" && path == "/api/health")
         {
             send_json(fd, 200, "OK", "{\"ok\":true,\"app\":\"OribusDM\",\"version\":\"" + std::string(kAppVersion) + "\"}");
+        }
+        else if (request.method == "POST" &&
+                 (path == "/api/pause" || path == "/api/resume" || path == "/api/cancel"))
+        {
+            if (engine == nullptr)
+            {
+                send_json(fd, 503, "Service Unavailable",
+                          "{\"ok\":false,\"error\":\"engine unavailable\"}");
+            }
+            else
+            {
+                EngineControlBackend backend(engine);
+                ControlResponse response = handle_control_request(
+                    path == "/api/pause" ? ControlAction::Pause
+                                         : (path == "/api/resume" ? ControlAction::Resume
+                                                                  : ControlAction::Cancel),
+                    request.body, backend);
+
+                if (response.status == 200)
+                {
+                    uint64_t job_id = 0;
+                    std::string ignored;
+                    JobInfo info;
+                    if (parse_control_job_id(request.body, job_id, ignored) &&
+                        engine->job_info(job_id, info))
+                    {
+                        const char *verb = path == "/api/pause"
+                                               ? "paused"
+                                               : (path == "/api/resume" ? "resuming" : "cancelled");
+                        notify("OribusDM: " + std::string(verb) + " " + info.filename);
+                        boot_log_note("[web] %s job %llu (%s)", verb,
+                                      static_cast<unsigned long long>(job_id),
+                                      info.filename.c_str());
+                        ORIBUS_LOG_INFO("[web] %s job %llu (%s)", verb,
+                                        static_cast<unsigned long long>(job_id),
+                                        info.filename.c_str());
+                    }
+                }
+
+                send_json(fd, response.status, http_status_text(response.status),
+                          response.body);
+            }
         }
         else if (request.method == "GET" && path == kLogEndpointPath)
         {
