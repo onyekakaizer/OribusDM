@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 16-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.14`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.15`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 302](https://img.shields.io/badge/host%20tests-302%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.14-4C8DFF)
+![Host tests: 302](https://img.shields.io/badge/host%20tests-320%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.15-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -213,12 +213,14 @@ treated as resumable conditions:
 
 ### Storage that tells the truth
 
-`statvfs()` is a stub on the console, which is how every readout turned into
-`0 B free`. OribusDM calls FreeBSD's `statfs()` and, if a leaf reports nothing,
-walks up to the parent mount (`/data/pkg` → `/data` → `/`) before giving up. The
-console shows **free of total** for both destinations, and the web UI adds a
-storage strip plus a `/data/pkg` ↔ `/mnt/usb0` save-destination switch, so the
-same numbers and controls are available from a browser.
+On retail hardware the OpenOrbis libc's `statvfs()`/`statfs()` do not line up
+with the FreeBSD 9 kernel ABI, so every counter read back as zero. OribusDM
+issues `SYS_statfs` (396) directly against the kernel layout (field offsets are
+compile-time asserted) and, if a leaf reports nothing, walks up
+`/data/pkg → /data → /user → /` before giving up. The console shows **free of
+total** for both destinations, and the web UI adds a storage strip plus a
+`/data/pkg` ↔ `/mnt/usb0` save-destination switch, so the same numbers and
+controls are available from a browser.
 
 ---
 
@@ -275,7 +277,7 @@ download cannot be deleted.
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.14.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.15.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -314,7 +316,7 @@ make distclean && make release
 ```
 
 `make release` produces `OribusDM.pkg` and a versioned snapshot at
-`releases/OribusDM-v1.0.14.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.15.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -340,8 +342,8 @@ runs on a workstation under `-DORIBUS_HOST_BUILD`:
 /tmp/oribus_host_test
 ```
 
-**302 assertions across 18 host test groups.** Without an archive fixture the
-extraction group is skipped (289 assertions); to run all of them, generate the
+**320 assertions across 19 host test groups.** Without an archive fixture the
+extraction group is skipped (307 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash

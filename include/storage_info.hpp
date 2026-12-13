@@ -13,8 +13,10 @@
 #ifndef ORIBUS_STORAGE_INFO_HPP
 #define ORIBUS_STORAGE_INFO_HPP
 
+#include <algorithm>
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "oribus.hpp"
 
@@ -40,24 +42,44 @@ inline std::string parent_of(const std::string &path)
     return trimmed.substr(0, slash);
 }
 
-// Resolve `path`, then each parent, returning the first probe that reports a
-// mounted filesystem with a non-zero total. `info.mount` names the path that
-// actually answered. Returns a default (ok == false) when nothing resolves.
-inline StorageInfo resolve_storage(const std::string &path, const StorageProbe &probe)
+// Resolve `path`, then each parent, then any `before_root` extras (for example
+// "/user" on the PS4), and finally "/". Returns the first probe that reports a
+// mounted filesystem with a non-zero total; `info.mount` names the path that
+// answered. Returns a default (ok == false) when nothing resolves.
+inline StorageInfo resolve_storage(const std::string &path, const StorageProbe &probe,
+                                   const std::vector<std::string> &before_root = {})
 {
+    std::vector<std::string> chain;
     std::string candidate = path.empty() ? std::string("/") : path;
 
-    while (!candidate.empty())
+    while (!candidate.empty() && candidate != "/")
     {
-        StorageInfo info = probe(candidate);
+        chain.push_back(candidate);
+        candidate = parent_of(candidate);
+    }
+
+    for (const std::string &extra : before_root)
+    {
+        if (!extra.empty() && extra != "/")
+            chain.push_back(extra);
+    }
+
+    chain.push_back("/");
+
+    std::vector<std::string> tried;
+    for (const std::string &current : chain)
+    {
+        if (std::find(tried.begin(), tried.end(), current) != tried.end())
+            continue;
+        tried.push_back(current);
+
+        StorageInfo info = probe(current);
         if (info.ok && info.total_bytes > 0)
         {
             if (info.mount.empty())
-                info.mount = candidate;
+                info.mount = current;
             return info;
         }
-
-        candidate = parent_of(candidate);
     }
 
     return StorageInfo{};

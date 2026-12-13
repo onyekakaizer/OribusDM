@@ -19,6 +19,7 @@
 #include "http_util.hpp"
 #include "link_guard.hpp"
 #include "oribus.hpp"
+#include "ps4_statfs.hpp"
 #include "storage_info.hpp"
 
 #include <algorithm>
@@ -509,10 +510,86 @@ void test_storage_fallback()
     const StorageProbe nothing = [](const std::string &) { return StorageInfo{}; };
     check(!resolve_storage("/data/pkg", nothing).ok, "unresolvable path reports unavailable");
 
+    // On the console, "/user" is the main user-data partition and is tried
+    // before the root filesystem.
+    const StorageProbe user_only = [](const std::string &candidate) {
+        StorageInfo info;
+        if (candidate == "/user")
+        {
+            info.ok = true;
+            info.free_bytes = 7;
+            info.total_bytes = 9;
+            info.mount = candidate;
+        }
+        return info;
+    };
+
+    info = resolve_storage("/data/pkg", user_only, {"/user"});
+    check(info.ok && info.mount == "/user", "/user fallback resolves internal storage");
+
+    const StorageProbe user_and_root = [](const std::string &candidate) {
+        StorageInfo info;
+        if (candidate == "/user" || candidate == "/")
+        {
+            info.ok = true;
+            info.free_bytes = (candidate == "/user") ? 7 : 1;
+            info.total_bytes = (candidate == "/user") ? 9 : 2;
+            info.mount = candidate;
+        }
+        return info;
+    };
+    info = resolve_storage("/data/pkg", user_and_root, {"/user"});
+    check(info.mount == "/user", "/user is preferred over the root filesystem");
+
+    int probes = 0;
+    const StorageProbe counting = [&probes](const std::string &) {
+        ++probes;
+        return StorageInfo{};
+    };
+    resolve_storage("/data/pkg", counting, {"/user"});
+    check(probes == 4, "chain is /data/pkg -> /data -> /user -> / without duplicates");
+
+    check(!resolve_storage("/data/pkg", user_only).ok, "extra fallback is opt-in");
+
     // The real host probe must resolve a normal directory.
     const StorageInfo live = storage_info("/tmp");
     check(live.ok && live.total_bytes > 0, "live probe resolves /tmp");
     check(free_space("/tmp") > 0, "free_space uses the resolved probe");
+}
+
+void test_ps4_statfs_abi()
+{
+    printf("[ps4-statfs]\n");
+
+    // The kernel writes this layout; every offset is part of the syscall ABI.
+    check(offsetof(ps4_statfs, f_version) == 0, "f_version at offset 0");
+    check(offsetof(ps4_statfs, f_type) == 4, "f_type at offset 4");
+    check(offsetof(ps4_statfs, f_flags) == 8, "f_flags at offset 8");
+    check(offsetof(ps4_statfs, f_bsize) == 16, "f_bsize at offset 16");
+    check(offsetof(ps4_statfs, f_iosize) == 24, "f_iosize at offset 24");
+    check(offsetof(ps4_statfs, f_blocks) == 32, "f_blocks at offset 32");
+    check(offsetof(ps4_statfs, f_bfree) == 40, "f_bfree at offset 40");
+    check(offsetof(ps4_statfs, f_bavail) == 48, "f_bavail at offset 48");
+    check(sizeof(ps4_statfs) == 568, "56-byte header followed by 512 bytes of pad");
+
+    ps4_statfs st{};
+    st.f_bsize = 4096;
+    st.f_blocks = 1024 * 1024;          // 4 GiB total
+    st.f_bfree = 300 * 1024;
+    st.f_bavail = 250 * 1024;           // 1000 MiB available
+    check(ps4_statfs_total(st) == 4096ULL * 1024 * 1024, "total = f_blocks * f_bsize");
+    check(ps4_statfs_free(st) == 4096ULL * 250 * 1024, "free = f_bavail * f_bsize");
+
+    st.f_bavail = -1;
+    check(ps4_statfs_free(st) == 0, "negative f_bavail clamps to zero");
+    st.f_bavail = 0;
+    check(ps4_statfs_free(st) == 0, "zero f_bavail reports zero");
+
+    ps4_statfs big{};
+    big.f_bsize = 32768;
+    big.f_blocks = 64ULL * 1024 * 1024 * 1024;
+    check(ps4_statfs_total(big) == 32768ULL * 64ULL * 1024 * 1024 * 1024,
+          "multi-terabyte totals stay 64-bit");
 }
 
 void test_link_guard()
@@ -1122,6 +1199,7 @@ int main(int argc, char **argv)
     test_chunk_plan();
     test_partitioning();
     test_storage_fallback();
+    test_ps4_statfs_abi();
     test_link_guard();
     test_clear_confirmation();
     test_disk_space_policy();

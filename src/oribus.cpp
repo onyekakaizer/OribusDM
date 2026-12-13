@@ -3,6 +3,7 @@
  */
 #include "oribus.hpp"
 
+#include "ps4_statfs.hpp"
 #include "storage_info.hpp"
 
 #include <cstdarg>
@@ -24,15 +25,14 @@
 #if defined(ORIBUS_HOST_BUILD)
 #include <sys/statvfs.h>
 #else
-// The console libc's statvfs() is a stub that reports 0 bytes free on both
-// /data/pkg/ and /mnt/usb0/. FreeBSD's statfs() is the real call. Note that this
-// toolchain does NOT define __ORBIS__ (only __FreeBSD__), so the project's own
-// host-build macro is what separates the two implementations.
+// On retail hardware the OpenOrbis libc's statvfs()/statfs() do not surface the
+// kernel counters (the struct the libc declares does not line up with the
+// FreeBSD 9 kernel ABI, so every field reads back as zero). Issue SYS_statfs
+// directly instead and read the reply through the documented PS4 layout.
 //
-// FreeBSD normally exposes struct statfs through <sys/mount.h>, but OpenOrbis'
-// mount.h carries only the mount/ioctl macros - the structure and prototype
-// live in <sys/statfs.h> (which pulls in <bits/statfs.h>).
-#include <sys/statfs.h>
+// The toolchain does NOT define __ORBIS__ (only __FreeBSD__), so the project's
+// own host-build macro separates the two implementations.
+#include <sys/syscall.h>
 #endif
 
 #ifndef ORIBUS_HOST_BUILD
@@ -439,28 +439,43 @@ StorageInfo storage_info(const std::string &path)
         return info;
     };
 #else
-    // PS4: libc's statvfs() is a stub (success, all-zero counters). statfs()
-    // reports the real numbers; f_bsize is the fragment size on this
-    // filesystem. A zero-block or failing leaf is retried on its parent mount.
+    // SYS_statfs (396) copies the kernel's full FreeBSD 9 struct (~2168 bytes:
+    // header + fstypename/mntfromname/mntonname arrays). ps4_statfs only models
+    // the leading counters, so the syscall writes into this larger zeroed
+    // backing buffer and the ABI header is copied back out of it. That keeps the
+    // documented offsets authoritative without risking a copyout overrun.
     const StorageProbe probe = [](const std::string &candidate) -> StorageInfo {
         StorageInfo info;
-        struct statfs st;
-        if (statfs(candidate.c_str(), &st) != 0 || st.f_blocks == 0)
+
+        alignas(8) unsigned char raw[4096] = {};
+        if (syscall(SYS_statfs, candidate.c_str(), raw) != 0)
             return info;
 
-        info.total_bytes = static_cast<uint64_t>(st.f_blocks) *
-                           static_cast<uint64_t>(st.f_bsize);
-        info.free_bytes = st.f_bavail > 0
-                              ? static_cast<uint64_t>(st.f_bavail) *
-                                    static_cast<uint64_t>(st.f_bsize)
-                              : 0;
-        info.ok = true;
+        ps4_statfs st;
+        std::memcpy(&st, raw, sizeof(st));
+
+        if (st.f_blocks == 0 || st.f_bsize == 0)
+            return info;
+
+        info.total_bytes = ps4_statfs_total(st);
+        info.free_bytes = ps4_statfs_free(st);
+        info.ok = info.total_bytes > 0;
         info.mount = candidate;
         return info;
     };
 #endif
 
+#if defined(ORIBUS_HOST_BUILD)
     return resolve_storage(path, probe);
+#else
+    // /user is the console's main user-data partition; when /data is not mounted
+    // yet it is a better answer than the root filesystem.
+    const bool internal = path == "/" || path.rfind("/data", 0) == 0 ||
+                          path.rfind("/user", 0) == 0;
+    return resolve_storage(path, probe,
+                           internal ? std::vector<std::string>{"/user"}
+                                    : std::vector<std::string>{});
+#endif
 }
 
 uint64_t free_space(const std::string &path)
