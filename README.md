@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 24-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.34`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.35`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 1406](https://img.shields.io/badge/host%20tests-1419%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.34-4C8DFF)
+![Host tests: 1423](https://img.shields.io/badge/host%20tests-1436%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.35-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -68,9 +68,11 @@ GoldHEN's package installer already watches.
   HUD show **“Fresh link will boost speed”** with a one-click **Refresh Link**
   action, before the transfer hard-stops.
 * **OrbisOS-native injection** — `SceShellUI` is found with
-  `sceKernelGetProcessName` (resolved through `sceKernelDlsym`) instead of the
-  `sysctl(KERN_PROC_PROC)` that returns `ENOSYS` on retail firmware, with a
-  `/mnt/proc` → `/proc` status-file fallback.
+  `sceKernelGetProcessTitleId`/`sceKernelGetProcessName` (resolved through
+  `sceKernelDlsym`) instead of the `sysctl` that returns `ENOSYS` on retail
+  firmware. The app first checks its **parent** (`getppid()`, usually
+  `NPXS20001`), then scans the full **PID_MAX = 99999** range, with a
+  `/mnt/proc` → `/proc` directory fallback and transparent candidate logging.
 * **No symbol collisions, no relocation-time syscalls** — `OribusDM.prx` is
   built with `-fvisibility=hidden` plus a version script (only
   `module_start`/`module_stop` are exported), links `-Bsymbolic`, and has **no**
@@ -726,16 +728,24 @@ heap-allocated or the instance lock is touched.
 When the app starts and `:8080` is not already answering, it loads the plugin into
 the running `SceShellUI` itself (`include/shellui_injector.hpp`):
 
-1. Locate `SceShellUI` by scanning PIDs `1..4096` with both
-   **`sceKernelGetProcessTitleId`** and `sceKernelGetProcessName`, resolved from
-   the resident `libkernel`/`libkernel_sys` through `sceKernelDlsym`. On real
-   OrbisOS the process is named `eboot.bin`, so the **Title ID `NPXS20001`** is
-   what identifies it (a `SceShellUI`/`ShellUI` process name is also accepted).
-   Every discovered `(pid, name, titleId)` candidate is written to
-   `.oribusdm_inject.log` and `oribusdm.log` when nothing matches. `sysctl`
-   returns `errno 78` (`ENOSYS`) on retail firmware, so it is not used. If the
-   exports are unavailable, `/mnt/proc/<pid>/status` and `/proc/<pid>/status`
-   are scanned for a `Name:`/`comm:` field instead.
+1. Locate `SceShellUI` in three steps:
+   * **parent fast path** — `getppid()` is checked first: an app launched from
+     the Home Screen is a direct child of `SceShellUI`, so its Title ID
+     `NPXS20001` (or a `SceShellUI`/`ShellUI` name) is accepted immediately;
+   * **full PID_MAX scan** — `sceKernelGetProcessTitleId` and
+     `sceKernelGetProcessName` (resolved from the resident
+     `libkernel`/`libkernel_sys` through `sceKernelDlsym`) are queried for
+     PIDs `1..99999`. On real OrbisOS the process is named `eboot.bin`, so the
+     **Title ID `NPXS20001`** is what identifies it, and its PID is commonly
+     above 4096 (e.g. 18420);
+   * **procfs fallback** — `/mnt/proc` and `/proc` are iterated by directory
+     entry and each `<pid>/status` is parsed for a `Name:`/`comm:` field.
+
+   When nothing matches, the first **25** discovered `(pid, name, titleId)`
+   entries — including `getpid()` and `getppid()` — are written to
+   `.oribusdm_inject.log` and mirrored into `oribusdm.log`, so the firmware's
+   actual process table is visible without FTP. `sysctl` returns `errno 78`
+   (`ENOSYS`) on retail firmware, so it is not used.
 2. `PT_ATTACH` the process and wait for the stop.
 3. Resolve `sceKernelLoadStartModule` / `sceKernelMmap` and verify the bytes at
    that address inside the target (re-deriving from the target's libkernel
@@ -830,7 +840,7 @@ enough.
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.34.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.35.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -870,7 +880,7 @@ make distclean && make release
 
 `make release` produces `OribusDM.pkg`, the background plugin at
 `releases/OribusDM.prx`, and a versioned snapshot at
-`releases/OribusDM-v1.0.34.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.35.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -924,8 +934,10 @@ procfs `SceShellUI` PID scans, the fresh-link telemetry policy with its 35% /
 **full-speed / title-id** release (the restored v1.0.31 transport and scheduler
 parameters — 1 MiB window, four standbys, 2 s / 35%, 4 MiB bisection, 16 MiB
 tail racing — plus `NPXS20001`-first registration and the marker-gated
-`[default]` section) — builds and runs on a workstation under
-`-DORIBUS_HOST_BUILD`:
+`[default]` section), and the v1.0.35 **PID_MAX discovery** release (the
+`getppid()` fast path, the `1..99999` title-id/name scan including a PID of
+18420, the 25-entry diagnostic list and the procfs directory fallback) — builds
+and runs on a workstation under `-DORIBUS_HOST_BUILD`:
 
 ```bash
 /usr/bin/clang++ -std=c++17 -O1 -Iinclude -DORIBUS_HOST_BUILD \
@@ -934,8 +946,8 @@ tail racing — plus `NPXS20001`-first registration and the marker-gated
 /tmp/oribus_host_test
 ```
 
-**1419 assertions across 54 host test groups.** Without an archive fixture the
-extraction group is skipped (1406 assertions); to run all of them, generate the
+**1436 assertions across 54 host test groups.** Without an archive fixture the
+extraction group is skipped (1423 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash

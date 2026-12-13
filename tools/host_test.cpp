@@ -4401,8 +4401,10 @@ void test_shellui_injector()
     check(code[32] == 0xFF && code[33] == 0xD0, "the stub calls rax");
     check(code[34] == 0xCC, "the stub traps after the call returns");
 
-    // ---- OrbisOS PID discovery (sceKernelGetProcessName / procfs) ------
-    check(kShelluiScanMaxPid == 4096, "the PID scan covers 1..4096");
+    // ---- OrbisOS PID discovery (title-id / name / procfs) --------------
+    check(kShelluiScanMaxPid == 99999, "the PID scan covers the full PID_MAX range");
+    check(kShelluiDiagnosticCandidates == 25,
+          "a failed lookup logs at most 25 diagnostic entries");
     check(shellui_process_is_shellui("SceShellUI") &&
               shellui_process_is_shellui("ShellUI") &&
               shellui_process_is_shellui("NPXS20001") &&
@@ -4426,7 +4428,7 @@ void test_shellui_injector()
             const auto found = native_table.find(pid);
             return found == native_table.end() ? ShelluiProcessInfo() : found->second;
         },
-        4096, &scan);
+        kShelluiScanMaxPid, &scan);
     check(native_pid == 34,
           "the Title ID NPXS20001 finds SceShellUI even though its name is eboot.bin");
     check(scan.pid == 34, "the scan result records the matched pid");
@@ -4450,8 +4452,55 @@ void test_shellui_injector()
                   const auto found = legacy_table.find(pid);
                   return found == legacy_table.end() ? ShelluiProcessInfo() : found->second;
               },
-              4096) == 5,
+              kShelluiScanMaxPid) == 5,
           "the first matching PID wins (lowest pid)");
+
+    // v1.0.35: SceShellUI commonly runs above the old 4096 ceiling.
+    const std::map<int, ShelluiProcessInfo> high_pid_table = {
+        {3, {3, "SceSysCore", ""}},
+        {18420, {18420, "eboot.bin", "NPXS20001"}},
+        {21001, {21001, "eboot.bin", "CUSA12345"}}};
+    ShelluiPidScan high_scan;
+    const int high_pid = scan_pids_for_shellui(
+        [&high_pid_table](int pid) {
+            const auto found = high_pid_table.find(pid);
+            return found == high_pid_table.end() ? ShelluiProcessInfo() : found->second;
+        },
+        kShelluiScanMaxPid, &high_scan);
+    check(high_pid == 18420,
+          "a SceShellUI PID above 4096 (18420) is found by its Title ID");
+    check(high_scan.pid == 18420, "the high-PID scan records the match");
+
+    // v1.0.35 parent fast path: Home Screen launches are children of SceShellUI.
+    check(shellui_fast_path_parent(18420, {18420, "eboot.bin", "NPXS20001"}) == 18420,
+          "the getppid() fast path accepts a parent titled NPXS20001");
+    check(shellui_fast_path_parent(77, {77, "SceShellUI", ""}) == 77,
+          "the fast path also accepts a ShellUI parent name");
+    check(shellui_fast_path_parent(21001, {21001, "eboot.bin", "CUSA12345"}) == -1,
+          "a game parent is not accepted by the fast path");
+    check(shellui_fast_path_parent(0, {0, "SceShellUI", ""}) == -1,
+          "a missing parent pid is rejected");
+
+    // Diagnostics: self and parent first, de-duplicated, capped at 25.
+    const ShelluiProcessInfo self_info{900, "eboot.bin", "ORBD00001"};
+    const ShelluiProcessInfo parent_info{18420, "eboot.bin", "NPXS20001"};
+    std::vector<ShelluiProcessInfo> scanned_entries;
+    for (int pid = 1; pid <= 40; ++pid)
+        scanned_entries.push_back({pid, "proc" + std::to_string(pid), ""});
+    scanned_entries.push_back({900, "eboot.bin", "ORBD00001"});   // duplicate self
+
+    const std::vector<ShelluiProcessInfo> diagnostics =
+        build_shellui_diagnostics(self_info, parent_info, scanned_entries);
+    check(diagnostics.size() == 25, "the diagnostic list is capped at 25 entries");
+    check(diagnostics[0].pid == 900 && diagnostics[1].pid == 18420,
+          "self and parent come first in the diagnostics");
+    check(diagnostics[2].pid == 1, "scan candidates follow self/parent in pid order");
+    int duplicate_count = 0;
+    for (size_t left = 0; left < diagnostics.size(); ++left)
+        for (size_t right = left + 1; right < diagnostics.size(); ++right)
+            if (diagnostics[left].pid == diagnostics[right].pid)
+                ++duplicate_count;
+    check(duplicate_count == 0, "the diagnostic list is de-duplicated by pid");
 
     ShelluiPidScan miss_scan;
     check(scan_pids_for_shellui(
@@ -4499,6 +4548,23 @@ void test_shellui_injector()
           "a missing procfs mount returns -1");
     check(scan_procfs_for_shellui(proc_root, 20) == -1,
           "a PID ceiling excludes later entries");
+
+    // v1.0.35: directory iteration finds a high PID without probing 99999 paths.
+    const std::string high_proc_root = "/tmp/oribus_procfs_high_test";
+    if (system(("rm -rf " + high_proc_root).c_str()) != 0)
+        printf("    (cleanup warning)\n");
+    check(make_dirs(high_proc_root + "/18420"), "high-PID procfs fixture created");
+    check(write_text_file(high_proc_root + "/18420/status",
+                          "Name:\teboot.bin\nTitleId:\tNPXS20001\n"),
+          "high-PID procfs status written");
+    check(scan_procfs_directory_for_shellui(high_proc_root) == -1,
+          "the procfs name fallback does not infer the title id");
+    check(write_text_file(high_proc_root + "/18420/status", "Name:\tSceShellUI\n"),
+          "high-PID procfs name rewritten");
+    check(scan_procfs_directory_for_shellui(high_proc_root) == 18420,
+          "directory iteration finds a ShellUI entry above 4096");
+    check(scan_procfs_directory_for_shellui("/tmp/oribus_no_such_proc") == -1,
+          "a missing procfs directory returns -1");
 
     // ---- lock + plan policy -------------------------------------------
     const ShelluiLockState plugin_lock = parse_shellui_lock("pid 777\nrole plugin\n");
