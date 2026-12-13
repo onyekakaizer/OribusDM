@@ -82,6 +82,48 @@ public:
     // between sequential Range requests. Call this from the worker thread
     // before it exits so the conn_id is returned to the libSceHttp pool.
     static void release_thread_connection();
+
+    // v1.0.30 warm standby pool.
+    //
+    // prewarm_standby() opens up to `count` TLS connections for `url` (a 1-byte
+    // ranged GET each) and parks the resulting keep-alive conn_ids in a
+    // process-wide pool. A worker thread that starts a request with no cached
+    // connection adopts one of them instead of paying the 150-400 ms
+    // TCP/TLS handshake, which is what removes the mid-download and tail speed
+    // drop when a throttled CDN edge is rotated out.
+    //
+    // Must run on a dedicated thread: the per-thread keep-alive tracker is used
+    // and then released. Returns the number of connections warmed.
+    static int prewarm_standby(const std::string &url, const HttpAuth &auth,
+                               int count, const CancelCheck &cancelled = CancelCheck());
+
+    // Number of fresh warm sockets currently parked for `url`. Stale entries
+    // are deleted as a side effect. Used by the engine's top-up loop.
+    static int standby_available(const std::string &url);
+
+    // Delete every pooled standby handle (job end / shutdown).
+    static void clear_standby_connections();
+
+    // Drop this worker thread's cached keep-alive connection *now*, so the next
+    // request re-handshakes. Called by a worker after the monitor rotated its
+    // stream out; never called from another thread while the socket is in use.
+    static void discard_thread_connection();
+
+private:
+    static bool fetch_with_standby(const std::string &url,
+                                   uint64_t range_start,
+                                   int64_t range_end,
+                                   const DataSink &on_data,
+                                   const CancelCheck &cancelled,
+                                   int *status_out,
+                                   uint64_t *bytes_out,
+                                   std::string *error_out,
+                                   const HttpAuth &auth,
+                                   bool *range_dropped,
+                                   std::string *content_type_out,
+                                   bool *content_length_known_out,
+                                   uint64_t *content_length_out,
+                                   bool allow_standby);
 };
 
 } // namespace oribus

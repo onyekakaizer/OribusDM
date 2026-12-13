@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 24-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.29`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.30`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 1122](https://img.shields.io/badge/host%20tests-1135%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.29-4C8DFF)
+![Host tests: 1231](https://img.shields.io/badge/host%20tests-1244%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.30-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -46,9 +46,18 @@ GoldHEN's package installer already watches.
   `/data/pkg/.oribusdm_prx.log`; the TV HUD surfaces it in the
   `Background Plugin:` line.
 * **Universal background plugin** — `plugins.ini` registers the PRX under
-  `[default]`, `[SceShellUI]` and `[ShellUI]`, covering both GoldHEN section
-  schemes. `module_start` blocks only ORBD00001; games and ShellUI share one
-  engine through the instance lock.
+  `[NPXS20001]` (the home-screen `SceShellUI` Title ID), `[SceShellUI]`,
+  `[ShellUI]`, `[global]` and `[default]`, so `:8080` binds on the home screen as
+  well as in-game on every GoldHEN section scheme. `module_start` blocks only
+  ORBD00001; games and ShellUI share one engine through the instance lock.
+* **Warm standby rotation** — four pre-TLS-handshaked sockets wait next to the 24
+  workers. A stream below **35% of the active cohort median** is bisected and
+  replaced in the same monitor tick, so a throttled CDN edge never costs the
+  150-400 ms handshake or the tail speed drop.
+* **No symbol collisions** — `OribusDM.prx` is built with `-fvisibility=hidden`
+  plus a version script; only `module_start`/`module_stop` are exported, and the
+  ORBD00001 guard runs before `.init_array`, so reopening the `.pkg` app never
+  crashes.
 * **A companion GoldHEN background plugin** — `OribusDM.prx` keeps downloading
   while you play a PS4 game, and the `.pkg` app automatically installs it and
   turns into a live TV client of the running plugin.
@@ -59,12 +68,12 @@ GoldHEN's package installer already watches.
 
 | Capability | Detail |
 | --- | --- |
-| Parallel ranged downloads | **24 primary** `Range:` streams + **4 hedged reserves** (28 connections max), re-split on completion |
-| Connection reuse | one HTTP/1.1 keep-alive `conn_id` per worker across sequential `Range` requests and work-steal bisections; recreated on network error, early EOF or a URL/host change |
+| Parallel ranged downloads | **24 primary** `Range:` streams + **4 reserves** + **4 pre-warmed standbys** (32 connections peak), re-split on completion |
+| Connection reuse | one HTTP/1.1 keep-alive `conn_id` per worker across sequential `Range` requests and work-steal bisections; recreated on network error, early EOF or a URL/host change, plus **4 pre-warmed standby** sockets that are adopted without a TLS handshake |
 | Receive window | **1 MiB** libSceHttp receive block (`sceHttpSetRecvBlockSize`), plus `SO_RCVBUF`/`TCP_NODELAY` on raw libSceNet sockets |
-| Straggler handling | after 2 s, any stream under 60% of the 2 s pool average is raced by one of four reserves; throttled streams are replaced in ~2-3 s |
+| Straggler handling | after 2 s, any stream under **35% of the 2 s active-cohort median** with 4 MiB left is bisected and rotated onto a pre-warmed standby socket; ~2 s detection, no handshake dead time |
 | Tail end | steals continue down to **512 KiB**; below 16 MiB remaining, up to **4 sockets** race the largest range and only the first delivery commits |
-| Disk I/O | **256 KiB** `sceHttpReadData` chunks feeding a **512 KiB** arena; a bounded **64 MiB** async queue and one writer thread sort/merge blocks into sequential `pwrite()` calls |
+| Disk I/O | **256 KiB** `sceHttpReadData` chunks feeding a **512 KiB** arena; a bounded **128 MiB** offset-sorted async queue and one writer thread `pwrite()` every out-of-order block at its own offset — no contiguous frontier, no head-of-line stall |
 | Pre-allocation | `ftruncate()` reserves the extent before the first byte |
 | Free-space guard | `fstatfs()`/`getfsstat()` pre-flight with a **64 MiB** safety margin |
 | Resume | persistent `.state` sidecar, offset-exact across reboots |
@@ -74,8 +83,8 @@ GoldHEN's package installer already watches.
 | Redirects | `301`/`302`/`303`/`307`/`308` followed on probe and every range request (5 hops, cross-host), HTML-for-binary rejected |
 | Diagnostics | one-click **View** for `oribusdm.log` (64 KiB tail), live `storage_diag` in `/api/status` |
 | Direct install | drag & drop a `.pkg`: BGFT/ShellCore streams it from the browser through a loopback Range relay into `/user/app` |
-| Background downloads | optional GoldHEN plugin (`OribusDM.prx`) runs the engine + `:8080` in ShellCore while a game is in the foreground; **24 MiB** disk-writer pool per job |
-| Auto-install | the `.pkg` copies its bundled plugin to `/data/GoldHEN/plugins/OribusDM.prx` only when missing/byte-different, then idempotently ensures it is listed once under `[default]`, `[SceShellUI]` and `[ShellUI]`, covering default-only and ShellUI-capable GoldHEN builds |
+| Background downloads | optional GoldHEN plugin (`OribusDM.prx`) runs the engine + `:8080` in `SceShellUI`/games; the same **128 MiB** async writer ceiling, allocated on demand |
+| Auto-install | the `.pkg` copies its bundled plugin to `/data/GoldHEN/plugins/OribusDM.prx` only when missing/byte-different, then idempotently ensures it is listed once under `[NPXS20001]`, `[SceShellUI]`, `[ShellUI]`, `[global]` and `[default]`, preserving every other line and writing a `.bak` |
 | TV client mode | if the plugin already serves `127.0.0.1:8080`, the app polls `/api/status` and forwards controls instead of starting a second engine |
 | Remote controls | browser **Pause / Resume / Cancel** on every job card via `POST /api/{pause,resume,cancel}` |
 | Saved-file install | **Install** on any saved `.pkg` via `POST /api/install`; BGFT's `RegisterTaskByStorageEx` installs the existing file without a second copy |
@@ -95,7 +104,7 @@ GoldHEN's package installer already watches.
         └────┬────┘
              │  plan_chunks(total, connections)
              ▼
-        ┌─────────┐   16 claims + 4 reserve hedge slots:
+        ┌─────────┐   24 claims + 4 reserve probes + 4 warm standbys:
         │ ENGINE  │     • a 256 KiB read buffer (heap) per worker
         │ claims  │     • 512 KiB block → bounded async queue → sorted pwrite()
         └────┬────┘     • finished workers bisect the largest claim
@@ -136,15 +145,16 @@ GoldHEN's package installer already watches.
 
 ### 24-stream range engine with adaptive back-off
 
-The engine opens 24 primary TLS connections and can hold four hedged reserves
-(`kMaxWorkers = 28`), each requesting its own `Range: bytes=start-end`. The
-libSceHttp response-header budget is a compile-time invariant rather than a
-comment:
+The engine opens 24 primary TLS connections, holds four reserve slots
+(`kMaxWorkers = 28`) and parks four more pre-handshaked **standby** sockets, so
+the peak is 32 libSceHttp connections. The pool budget is a compile-time
+invariant rather than a comment:
 
 ```cpp
-static_assert(kResponseHeaderLimit * kMaxWorkers <= kHttpPoolSize / 4,
+constexpr size_t kPeakHttpConnections = kMaxWorkers + kStandbySocketCount; // 32
+static_assert(kResponseHeaderLimit * kPeakHttpConnections <= kHttpPoolSize / 4,
               "response header buffers would starve the libSceHttp pool");
-// 20 * 16 KiB = 320 KiB  <=  4 MiB / 4 = 1 MiB
+// 32 * 16 KiB = 512 KiB  <=  64 MiB / 4 = 16 MiB
 ```
 
 When a host answers a ranged request with **HTTP 429 or 503**, that is treated as
@@ -158,7 +168,7 @@ job restored from an older sidecar.
 
 ### Work stealing, hedged reserves and tail duplication
 
-A fixed 16-way split is only optimal while every stream runs at the same speed.
+A fixed 24-way split is only optimal while every stream runs at the same speed.
 Two mechanisms adapt to stragglers without ever risking a live socket:
 
 * **Work stealing.** When a worker finishes its range it finds the active claim
@@ -167,20 +177,29 @@ Two mechanisms adapt to stragglers without ever risking a live socket:
   `end` (the victim's socket stays open and simply stops at the new boundary) and
   takes the upper half. The 512 KiB floor keeps all 24 streams working almost to
   the last byte instead of parking workers next to a 2 MiB tail.
-* **Hedged reserve (16 + 4).** After a **2 s** warmup, every worker whose rolling
-  **2 s** speed is below **60%** of the active pool's per-worker average (with at
-  least **2 MiB** left) gets a reserve probe: a fresh request at its current
-  offset while the slow socket keeps running. Four reserves mean several
-  throttled CDN streams are raced in the same monitor tick instead of queueing
-  behind a single hedge slot. Only when a probe returns `206` **and** delivers its
-  first clean chunk does OribusDM clamp the victim and hand the remaining span to
-  the reserve; the old socket closes, so the active count returns to 16. A probe
-  that fails (timeout, `5xx`, or a `200` mismatch) is abandoned with a **2 s**
-  cooldown and the live socket is left completely untouched; `401`/`403`/`410`
-  still latch `link_expired` on the first strike. The commit also verifies the
-  victim still owns the same claim, so a worker that finished and moved on during
-  the probe can never be clamped by mistake. Together, warmup + one window means
-  a throttled stream is normally replaced within **2-3 seconds**.
+* **Warm standby rotation (24 + 4).** Four reserve sockets are handshaked in the
+  background (a one-byte ranged `GET` each, spaced 120 ms apart) and parked in a
+  process-wide pool keyed by URL. After a **2 s** warmup, the monitor compares
+  each live worker's rolling **2 s** rate against the **median** of the active
+  cohort — not the average, which throttled flows drag down with them. A stream
+  below **35% of that median** with at least **4 MiB** left is rotated
+  immediately: its stalled chunk is bisected at the midpoint, the slow socket
+  keeps the lower half, and the reserve streams the upper half through the
+  already-handshaked standby connection. Both transfer slots stay busy, no byte is
+  duplicated, and the 150-400 ms TLS handshake never enters the critical path. The
+  warm-up thread tops the pool back to four after every rotation, and the
+  rotated-out worker drops its own degraded keep-alive between requests (never
+  from another thread) so its next `Range` request starts on a healthy flow.
+* **Hedged probe fallback (2 MiB-4 MiB).** A chunk too small to bisect is raced by
+  the same reserve with the original hand-over probe: a fresh request at the
+  victim's current offset while the slow socket keeps running. Only when the probe
+  returns `206` **and** delivers its first clean chunk does OribusDM clamp the
+  victim and hand the remainder to the reserve. A probe that fails (timeout,
+  `5xx`, or a `200` mismatch) is abandoned with a **2 s** cooldown and the live
+  socket is left untouched; `401`/`403`/`410` still latch `link_expired` on the
+  first strike. The commit verifies the victim still owns the same claim, so a
+  worker that finished and moved on during the probe can never be clamped by
+  mistake.
 * **Tail duplication (< 16 MiB).** When no idle worker can acquire or bisect
   anything and the whole job has less than **16 MiB** left, any idle slot (primary
   or reserve) may race the largest remaining range. Up to **four sockets** total
@@ -214,9 +233,14 @@ speeds completely:
 * a full (or claim-boundary) arena is pushed as `{offset, length, block}` onto a
   thread-safe **`AsyncDiskWriter`** queue and the worker immediately returns to
   `sceHttpReadData()` — no `pwrite()` and no HDD seek on the network path;
-* the queue is bounded at **128 × 512 KiB = 64 MiB**, recycled through a free
-  list. A producer waits only when every buffer is in flight (clean TCP
-  backpressure), never on disk I/O itself;
+* the queue is bounded at **256 × 512 KiB = 128 MiB**, allocated lazily and
+  recycled through a free list. A producer waits only when every buffer is in
+  flight (clean TCP backpressure), never on disk I/O itself;
+* there is **no contiguous-frontier barrier**. Each queued block is `pwrite()`d to
+  its own file offset as the ascending batch reaches it, even when every earlier
+  offset is still missing. A single stalled connection therefore cannot pin the
+  other 23 workers behind it — with the old frontier rule one slow flow could
+  freeze the whole queue mid-download and at the tail;
 * one **dedicated writer thread per job** drains each wake-up batch, sorts it by
   ascending file offset, merges adjacent contiguous blocks into a reusable
   scratch buffer, and writes forward across the file. That turns 24-way random
@@ -353,7 +377,7 @@ server calls `sceNetSetsockopt()` for both `SO_RCVBUF` and `TCP_NODELAY` through
 itself, so its receive block is the supported knob there.
 
 The primary pool scales from 16 to **24** staggered streams (plus the same four
-hedged reserves, 28 connections total). The startup window becomes
+reserve slots, 28 worker connections). The startup window becomes
 `0..805 ms` and the retry jitter remains `(slot * 37) % 150 ms`; both schedules
 are host-tested for all 24 slots. **The live speed calculation is untouched**:
 the monitor still samples `ranges.total_done()` and applies the same `0.55/0.45`
@@ -394,7 +418,7 @@ some answer `303`. OribusDM follows up to **five** hops, reusing `conn_id` for a
 same-origin hop and opening a fresh connection only when the host changes;
 absolute, protocol-relative and relative `Location` values are resolved, and a
 chain that does not terminate is rejected. The initial `HEAD`/ranged `GET`
-probe walks the chain first and records the final URL, so the 16 workers connect
+probe walks the chain first and records the final URL, so the 24 workers connect
 straight to the CDN instead of re-walking the redirect five times each.
 
 A redirect that lands on a login page is the classic silent failure: a 200 OK
@@ -624,10 +648,12 @@ so the fix is visible on the TV before the transfer stalls.
 The standalone app is still the primary interface, but v1.0.25 introduced a
 companion GoldHEN plugin: **`releases/OribusDM.prx`**. v1.0.26 added
 saved-package installs and Auto-Install; v1.0.27/v1.0.28 hardened startup and
-added on-console diagnostics; v1.0.29 registers it for every GoldHEN section
-scheme. It runs the same `IdmEngine` and `WebPasteServer` (`:8080`) on a
-background pthread, so a multi-gigabyte download continues while a PS4 game
-owns the foreground.
+added on-console diagnostics; v1.0.29 registered every GoldHEN section scheme;
+v1.0.30 makes it load cleanly on the home screen and in-game (hidden symbols,
+pre-constructor ORBD00001 guard) and gives it the warm standby rotation and
+128 MiB async writer. It runs the same `IdmEngine` and `WebPasteServer`
+(`:8080`) on a background pthread, so a multi-gigabyte download continues while a
+PS4 game owns the foreground.
 
 ### Zero-FTP installation
 
@@ -638,17 +664,30 @@ every launch the app:
 2. Copies it over only when the destination is missing or **byte-different**
    (write to `.tmp`, then atomic rename).
 3. Reads `/data/GoldHEN/plugins.ini`, ensures the plugin path appears **exactly
-   once under `[default]`, `[SceShellUI]` and `[ShellUI]`**, preserves every
-   other section/comment, writes a `.bak` of the previous file and atomically
-   replaces it. Running the repair twice produces a byte-identical file.
+   once under `[NPXS20001]`, `[SceShellUI]`, `[ShellUI]`, `[global]` and
+   `[default]`**, preserves every other section/comment, writes a `.bak` of the
+   previous file and atomically replaces it. Running the repair twice produces a
+   byte-identical file.
 
-This covers both deployment models. ShellUI-capable GoldHEN builds keep the
-PRX alive in `SceShellUI` 24/7; `[default]`-only builds load it whenever a game
-or app is open. Game/app loads are safe: `module_start` blocks only
-`ORBD00001` (the OribusDM `.pkg` app itself), and `/data/pkg/.oribusdm.lock`
-makes any second load yield to the existing engine instead of starting a
-competing one. An atomic `started` gate also makes double
-`module_start`/`_init` calls a no-op.
+This covers every GoldHEN matching rule at once: `[NPXS20001]` is the PS4 home
+screen (`SceShellUI`) matched by **Title ID**, `[SceShellUI]`/`[ShellUI]` are the
+ShellUI **keywords** used by current and legacy builds, and `[global]`/`[default]`
+load the PRX in every title, so `:8080` is bound on the home screen **and** while a
+game is running.
+
+Game/app loads are safe. v1.0.30 builds the PRX with `-fvisibility=hidden` **and**
+a version script (`tools/prx_exports.map`) that localises everything except
+`module_start`/`module_stop`, including the statically linked libc++/miniz
+archives, and links with `-Bsymbolic`; the plugin's C++/engine globals can never
+interpose on `eboot.bin` or any other host binary. The ORBD00001 check runs in a
+`__attribute__((constructor(101)))` **and** at the very top of `module_start`
+before `.init_array`, with the verdict cached in plain `.bss` POD state. A rejected
+host returns before a single dynamic C++ constructor runs, before the engine/web
+runtime is heap-allocated, and before the instance lock is touched — reopening the
+OribusDM `.pkg` app can no longer collide with the plugin. `/data/pkg/.oribusdm.lock`
+then makes any second load yield to the existing engine instead of starting a
+competing one, and an atomic `started` gate makes double `module_start`/`_init`
+calls a no-op.
 
 The guard result is written as one line to `/data/pkg/.oribusdm_prx.log`
 (process, title, verdict, `server=running|not-started`). The `.pkg` app reads
@@ -682,9 +721,12 @@ acquires the lock and falls back to its own engine automatically.
 * **Single instance.** `/data/pkg/.oribusdm.lock` is an `O_EXCL` PID file with
   stale-owner reclamation. The plugin and the app can never both write `.state`
   sidecars or bind `:8080`.
-* **Memory.** In PRX mode each active job's async disk writer is capped at
-  **48 × 512 KiB = 24 MiB** instead of the standalone 64 MiB, leaving headroom
-  for the running game.
+* **Memory.** The async writer's high-water mark is **256 × 512 KiB = 128 MiB**
+  for the app and the plugin alike, but blocks are allocated lazily and recycled:
+  a healthy HDD never approaches it, and only a disk that has actually fallen
+  behind a 24-stream download holds the full budget — exactly when throttling the
+  transfer would be worse. The HTTP pool stays at 64 MiB with 32 MiB of headroom
+  even if the firmware charges a 1 MiB receive block to all 32 peak connections.
 * **Notifications.** The plugin resolves
   `sceSysUtilSendSystemNotificationWithText` at runtime from
   `libSceSysUtil.sprx` and sends a PS4 system toast when a download starts, when
@@ -716,7 +758,7 @@ enough.
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.29.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.30.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -756,7 +798,7 @@ make distclean && make release
 
 `make release` produces `OribusDM.pkg`, the background plugin at
 `releases/OribusDM.prx`, and a versioned snapshot at
-`releases/OribusDM-v1.0.29.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.30.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -783,9 +825,10 @@ extraction and free-space policy — plus the v1.0.22 **live hot-refresh** polic
 size rejection, `/api/status` serialization), the v1.0.23 **HTTP keep-alive**
 state machine (origin matching, `conn_id` reuse across Range requests,
 recreation on network error/EOF/host change), the v1.0.24 **async disk writer**
-(concurrent out-of-order enqueueing, ascending batch sort/coalescing, 64 MiB
-backpressure, free-list reuse, `flush_and_stop` before close, durable
-watermarks, and ENOSPC/error propagation), the 24-slot stagger/jitter bounds,
+(concurrent out-of-order enqueueing, ascending batch sort/coalescing, the
+128 MiB / 256-block ceiling, out-of-order writes with no contiguous frontier,
+free-list reuse, `flush_and_stop` before close, durable watermarks, and
+ENOSPC/error propagation), the 24-slot stagger/jitter bounds,
 the **clean storage readout** (no `unavailable`, no `0 B free`), the v1.0.25
 **remote-control / background-plugin** logic (`POST /api/pause|resume|cancel`
 status codes and JSON, bundled-vs-installed PRX byte-diff planning,
@@ -796,10 +839,13 @@ missing/non-`.pkg` responses, `.oribusdm.conf` persistence, the one-shot
 completion gate, and the `/api/status` settings fragment), and the v1.0.27
 **PRX host guard**, the v1.0.28 **dual-section / diagnostic** behaviour
 (`[SceShellUI]`/`[ShellUI]` generation, `.oribusdm_prx.log`
-formatting/parsing), and the v1.0.29 **universal registration** rules
-(`[default]` + `[SceShellUI]` + `[ShellUI]` generation, idempotency,
-ORBD-only blocking and HUD status wording) — builds and runs on a workstation
-under `-DORIBUS_HOST_BUILD`:
+formatting/parsing), the v1.0.29 **universal registration** rules, and the
+v1.0.30 **home-screen / global** release (`[NPXS20001]` + `[SceShellUI]` + `[ShellUI]` + `[global]` +
+`[default]` generation with `.bak`, the POD pre-constructor ORBD00001 guard and
+early abort, the 4-socket warm standby pool with 30 s expiry, 35%-of-median
+slow-stream rotation, 4 MiB stalled-chunk bisection, and the 128 MiB
+offset-sorted writer with no contiguous-frontier barrier) — builds and runs on a
+workstation under `-DORIBUS_HOST_BUILD`:
 
 ```bash
 /usr/bin/clang++ -std=c++17 -O1 -Iinclude -DORIBUS_HOST_BUILD \
@@ -808,8 +854,8 @@ under `-DORIBUS_HOST_BUILD`:
 /tmp/oribus_host_test
 ```
 
-**1135 assertions across 50 host test groups.** Without an archive fixture the
-extraction group is skipped (1122 assertions); to run all of them, generate the
+**1244 assertions across 48 host test groups.** Without an archive fixture the
+extraction group is skipped (1231 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash

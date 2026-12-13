@@ -10,6 +10,14 @@
  * and the .pkg application: whichever starts second stands down instead of
  * fighting over :8080 and the .state sidecars.
  *
+ * v1.0.30 hardening: the module is built with -fvisibility=hidden so none of
+ * its internal C++/engine symbols can interpose on the host process (that
+ * collision is what used to crash a second load of the OribusDM .pkg). Only
+ * module_start/module_stop are exported. The ORBD00001 host check runs in a
+ * priority-101 constructor and, more importantly, at the very top of
+ * module_start before .init_array: a rejected host returns before any dynamic
+ * C++ constructor, static engine state or heap allocation exists.
+ *
  * Notifications use sceSysUtilSendSystemNotificationWithText, resolved at
  * runtime from libSceSysUtil.sprx, so a firmware without that module still
  * loads the plugin (engine notifications fall back to libkernel).
@@ -79,6 +87,11 @@ SysUtilNotifyFn g_sysutil_notify = nullptr;
 bool g_crt_initialized = false;
 std::atomic<bool> g_module_started{false};
 
+// v1.0.30: the decoded host verdict, stored as plain .bss data. It is written
+// by the priority-101 constructor and by the top of module_start, both before
+// any runtime C++ state is allowed to exist.
+PrxEarlyGuardState g_host_guard = {};
+
 void plugin_notify(const char *message)
 {
     if (g_sysutil_notify != nullptr && message != nullptr)
@@ -118,11 +131,26 @@ PrxHostVerdict evaluate_host_guard(PrxHostIdentity &identity)
 {
     identity = read_host_identity();
     const PrxHostVerdict verdict = classify_prx_host(identity);
+    prx_guard_state_record(g_host_guard, identity, verdict);
 
     boot_log_note("host guard: process='%s' title='%s' -> %s",
                   identity.process_name.c_str(), identity.title_id.c_str(),
                   prx_host_verdict_text(verdict));
     return verdict;
+}
+
+// Run the ORBD00001 check once, without any CRT/engine dependency, and cache
+// the verdict in POD state. Returns true when the host may run the plugin.
+// Idempotent: the priority-101 constructor and module_start may both call it.
+bool evaluate_host_guard_early()
+{
+    if (prx_guard_state_evaluated(g_host_guard))
+        return prx_guard_state_allows(g_host_guard);
+
+    const PrxHostIdentity identity = read_host_identity();
+    const PrxHostVerdict verdict = classify_prx_host(identity);
+    prx_guard_state_record(g_host_guard, identity, verdict);
+    return verdict == PrxHostVerdict::AllowShellUI;
 }
 
 // Single overwrite-only diagnostic line consumed by the .pkg app's TV HUD.
@@ -367,6 +395,22 @@ void stop_runtime()
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// v1.0.30 early host guard
+//
+// Priority 101 is lower than every default-priority constructor (65535), so this
+// runs first inside .init_array. Some loaders execute .init_array themselves
+// before calling module_start; in that case the verdict is already cached by the
+// time module_start looks at it. module_start also calls
+// evaluate_host_guard_early() *before* running .init_array, which is the
+// primary path: a rejected ORBD00001 host never executes a single dynamic C++
+// constructor from the engine, web server or installer.
+// ---------------------------------------------------------------------------
+__attribute__((constructor(101))) static void prx_early_host_guard()
+{
+    evaluate_host_guard_early();
+}
+
 extern "C" {
 
 __attribute__((visibility("default"))) int32_t module_start(size_t argc, const void *argv)
@@ -383,6 +427,25 @@ __attribute__((visibility("default"))) int32_t module_start(size_t argc, const v
         return 0;
     }
 
+    // v1.0.30: the host guard runs BEFORE .init_array. If this is ORBD00001 we
+    // must not construct the engine, the web server, the single-instance lock
+    // or any std::string-bearing static: that is what made reopening the
+    // OribusDM .pkg app collide with the PRX and crash. Only plain libc/fopen
+    // and the status line are used on this path.
+    if (!evaluate_host_guard_early())
+    {
+        boot_log_open();
+        boot_log_note("OribusDM.prx module_start (v%s)", kAppVersion);
+
+        const PrxHostVerdict verdict = prx_guard_state_verdict(g_host_guard);
+        const PrxHostIdentity identity = prx_guard_state_identity(g_host_guard);
+        write_prx_status(identity, verdict, false);
+        boot_log_note("module_start aborted before CRT init: %s",
+                      prx_host_verdict_text(verdict));
+        boot_log_close();
+        return 0;
+    }
+
     // .init_array entry points are executed here because crtlib.o (which does
     // this for eboot.bin) is not linked into the PRX. Guarded: some loaders call
     // _init and the exported module_start in the same load.
@@ -396,8 +459,8 @@ __attribute__((visibility("default"))) int32_t module_start(size_t argc, const v
     boot_log_open();
     boot_log_note("OribusDM.prx module_start (v%s)", kAppVersion);
 
-    // Never let a [default] misconfiguration start a second engine inside the
-    // OribusDM .pkg app or a game process.
+    // Log the cached early verdict (and re-evaluate only if a loader skipped
+    // .init_array entirely and the cache is still empty).
     PrxHostIdentity host_identity;
     const PrxHostVerdict host_verdict = evaluate_host_guard(host_identity);
     if (host_verdict != PrxHostVerdict::AllowShellUI)
@@ -408,8 +471,18 @@ __attribute__((visibility("default"))) int32_t module_start(size_t argc, const v
         return 0;
     }
 
+    // Belt and braces: an unevaluated or rejected state never authorises the
+    // runtime, even if a loader managed to skip the early check.
+    if (!prx_guard_permits_runtime(g_host_guard))
+    {
+        write_prx_status(host_identity, host_verdict, false);
+        boot_log_note("module_start aborted before allocating the runtime");
+        return 0;
+    }
+
     resolve_sysutil_notification();
 
+    // Heap-allocated lazily only after the guard approved the host process.
     const bool server_started = start_runtime();
     write_prx_status(host_identity, host_verdict, server_started);
 
@@ -436,12 +509,15 @@ __attribute__((visibility("default"))) int32_t module_stop(size_t argc, const vo
     return 0;
 }
 
-__attribute__((visibility("default"))) int32_t _init(size_t argc, const void *argv)
+// _init/_fini stay hidden (the build uses -fvisibility=hidden) so the host's own
+// DT_INIT/DT_FINI symbols can never be interposed by this module. The ELF entry
+// point still resolves to _init through the linker script.
+__attribute__((used)) int32_t _init(size_t argc, const void *argv)
 {
     return module_start(argc, argv);
 }
 
-__attribute__((visibility("default"))) int32_t _fini(size_t argc, const void *argv)
+__attribute__((used)) int32_t _fini(size_t argc, const void *argv)
 {
     return module_stop(argc, argv);
 }

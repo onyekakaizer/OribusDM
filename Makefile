@@ -13,8 +13,8 @@
 
 TITLE       := OribusDM
 # VERSION is what goes into param.sfo (max 8 chars); SEMVER names the artefact.
-VERSION     := 1.29
-SEMVER      := 1.0.29
+VERSION     := 1.30
+SEMVER      := 1.0.30
 TITLE_ID    := ORBD00001
 CONTENT_ID  := IV0000-ORBD00001_00-ORIBUSDM00000000
 
@@ -40,6 +40,7 @@ PRX_ELF      := $(BUILD_DIR)/OribusDM_prx.elf
 PRX_OELF     := $(BUILD_DIR)/OribusDM_prx.oelf
 PRX_OBJ_DIR  := $(BUILD_DIR)/prx_obj
 PRX_LINK     := tools/prx_link.x
+PRX_EXPORTS  := tools/prx_exports.map
 PRX_EXCLUDE  := src/main.cpp src/ui.cpp src/system_events.cpp src/system_service.cpp
 
 # ---------------------------------------------------------------------------
@@ -114,12 +115,25 @@ LIBS := -lc -lkernel -lc++ \
 PRX_LIBS := -lSceLibcInternal -lc -lc++ -lc++abi -lkernel \
             -lSceNet -lSceSsl -lSceHttp -lSceSysmodule -lSceUserService
 
+# v1.0.30: every internal symbol is hidden. Before this, the PRX exported its
+# C++/engine symbols into the host process; loading it inside OribusDM's own
+# eboot.bin (which links the same sources) let the dynamic linker bind host
+# references to the plugin's copies and crashed the app on reopen. Only the
+# module entry points below are marked visibility("default").
 PRX_CXXFLAGS := $(BASE_FLAGS) -isystem $(TOOLCHAIN)/include/c++/v1 \
                 $(INCLUDES) -std=c++17 -O2 -g -Wall -Wextra -Wno-unused-parameter \
-                -D_GNU_SOURCE -DORIBUS_PRX -MMD -MP
+                -D_GNU_SOURCE -DORIBUS_PRX -fvisibility=hidden \
+                -fvisibility-inlines-hidden -MMD -MP
 
+# v1.0.30: the version script localises every symbol except the two module
+# entry points (including the statically linked libc++ archives), and
+# -Bsymbolic binds the plugin's own references locally so the host can never
+# interpose them. This is what stops a second load inside OribusDM's eboot.bin
+# from colliding on libc++/engine globals.
 PRX_LDFLAGS = -m elf_x86_64 -pie --script $(PRX_LINK) -e _init --eh-frame-hdr \
-              --export-dynamic-symbol=module_start --export-dynamic-symbol=module_stop \
+              --version-script=$(PRX_EXPORTS) -Bsymbolic \
+              --export-dynamic-symbol=module_start \
+              --export-dynamic-symbol=module_stop \
               -L$(TOOLCHAIN)/lib $(PRX_LIBS)
 
 ASSETS    := $(PRX_ASSET) $(filter-out $(PRX_ASSET),$(wildcard assets/**/*))
@@ -148,7 +162,9 @@ $(PLUGIN): $(PRX_ELF) $(CREATEFSELF)
 	@test -f $(PLUGIN) || (echo "create-fself did not produce $(PLUGIN)"; exit 1)
 	@echo "==> $(PLUGIN) built: $$(du -h $(PLUGIN) | cut -f1)"
 
-$(PRX_ELF): $(PRX_OBJ_FILES) $(PRX_LINK)
+# Makefile itself is a prerequisite: a change to the visibility or export
+# flags must relink, not reuse an ELF built with the old ones.
+$(PRX_ELF): $(PRX_OBJ_FILES) $(PRX_LINK) $(PRX_EXPORTS) Makefile
 	@echo "==> linking $(PRX_ELF)"
 	@$(LD) $(PRX_OBJ_FILES) -o $(PRX_ELF) $(PRX_LDFLAGS)
 
@@ -180,7 +196,7 @@ $(EBOOT): $(ELF_FILE) $(CREATEFSELF)
 	@echo "==> creating eboot.bin"
 	@OO_PS4_TOOLCHAIN=$(TOOLCHAIN) $(CREATEFSELF) -in=$(ELF_FILE) -out=$(OELF_FILE) --eboot "$(EBOOT)" --paid 0x3800000000000011
 
-$(ELF_FILE): $(OBJ_FILES)
+$(ELF_FILE): $(OBJ_FILES) Makefile
 	@echo "==> linking $(ELF_FILE)"
 	@$(LD) $(OBJ_FILES) -o $(ELF_FILE) $(LDFLAGS)
 

@@ -63,23 +63,29 @@ static_assert(kFirstReserveSlot == 24 && kLastReserveSlot == 27,
               "slots 0..23 are primaries, 24..27 are hedged reserves");
 
 //----------------------------------------------------------------------------
-// Straggler (hedged reserve) policy
+// Straggler / slow-stream policy
 //----------------------------------------------------------------------------
-// The monitor samples each live worker's position and keeps a rolling speed
-// window. A worker is replaced once its windowed speed falls under 60% of the
-// active pool's per-worker average with at least kHedgeMinBytes left, and never
-// during the first 2 seconds of the job (connection setup is not a straggler).
-// A reserve whose probe fails is parked for 2 seconds so a flapping CDN does not
-// burn a slot per monitor tick; a probe that returns 401/403/410 latches
-// job.link_expired immediately instead (see http_status_is_link_expired()).
+// The monitor samples each live worker's position and keeps a rolling 2 s speed
+// window. v1.0.30 replaces the old "60% of the pool average" rule with "below
+// 35% of the active cohort MEDIAN": an average is dragged down by the throttled
+// flows themselves (and by the many short claims at the end of a download),
+// which hid exactly the streams rotation is meant to catch. The median is the
+// behaviour of the healthy majority, so 35% of it is a real outlier.
 //
-// The 2 s / 2 s / 60% / 2 s ladder replaces a throttled stream in roughly 2-3 s
-// (warmup + one window), which is what keeps the sustained floor near the
-// 20-25 MB/s ceiling instead of dipping for 7-17 s.
+// A rotation only happens when the stalled chunk still has at least
+// kSlowStreamMinBytes (4 MiB) left, so bisecting it leaves both halves worth a
+// connection. A reserve that cannot bisect falls back to the probing hand-over
+// path (kHedgeMinBytes = 2 MiB) and, if that probe fails, the pool is parked for
+// 2 seconds; a 401/403/410 latches job.link_expired immediately (see
+// http_status_is_link_expired()).
 constexpr uint32_t kHedgeWarmupMs    = 2000;
 constexpr uint32_t kWorkerSpeedWindowMs = 2000;
-constexpr double   kStragglerRatio   = 0.60;
+constexpr double   kStragglerRatio   = 0.35;
 constexpr uint32_t kHedgeCooldownMs  = 2000;
+
+// v1.0.30: minimum remaining bytes a stalled chunk needs before a warm standby
+// bisects it instead of racing it.
+constexpr uint64_t kSlowStreamMinBytes = 4ULL * 1024 * 1024;
 
 inline bool hedge_slot_is_reserve(int slot)
 {
@@ -91,18 +97,46 @@ inline bool hedge_warmup_elapsed(uint64_t now, uint64_t started_at)
     return now >= started_at && now - started_at >= kHedgeWarmupMs;
 }
 
-// "Slower than 60% of the pool": a worker at exactly the threshold is kept, so
-// only genuinely sluggish streams are replaced.
-inline bool hedge_is_straggler(double worker_bps, double pool_average_bps)
+// Median of `count` samples. The caller passes only live, window-ready worker
+// samples, so a cohort of one returns that sample. Unsorted input is copied and
+// sorted: the monitor runs this once per tick, never on the packet path.
+inline double cohort_median(const double *values, int count)
 {
-    return worker_bps < pool_average_bps * kStragglerRatio;
+    if (values == nullptr || count <= 0)
+        return 0.0;
+
+    std::vector<double> sorted(values, values + count);
+    std::sort(sorted.begin(), sorted.end());
+
+    const int middle = count / 2;
+    if (count % 2 == 1)
+        return sorted[static_cast<size_t>(middle)];
+    return (sorted[static_cast<size_t>(middle - 1)] + sorted[static_cast<size_t>(middle)]) / 2.0;
+}
+
+// "Slower than 35% of the active cohort median": a worker at exactly the
+// threshold is kept, so only genuinely throttled streams are rotated.
+inline bool hedge_is_straggler(double worker_bps, double pool_reference_bps)
+{
+    return worker_bps < pool_reference_bps * kStragglerRatio;
 }
 
 inline bool hedge_is_candidate(bool window_ready, uint64_t remaining, double worker_bps,
-                               double pool_average_bps)
+                               double pool_reference_bps)
 {
     return window_ready && remaining >= kHedgeMinBytes &&
-           hedge_is_straggler(worker_bps, pool_average_bps);
+           hedge_is_straggler(worker_bps, pool_reference_bps);
+}
+
+// v1.0.30 warm-standby rotation: a live stream below 35% of the cohort median
+// with at least 4 MiB still to read is replaced immediately by a pre-warmed
+// standby socket and its stalled chunk is bisected so no transfer slot idles.
+inline bool standby_rotation_candidate(bool window_ready, uint64_t remaining,
+                                       double worker_bps, double cohort_median_bps)
+{
+    return window_ready && remaining >= kSlowStreamMinBytes &&
+           cohort_median_bps > 1.0 &&
+           hedge_is_straggler(worker_bps, cohort_median_bps);
 }
 
 // An idle worker may only join the tail race while the whole job is small and
@@ -443,11 +477,36 @@ public:
             }
         }
 
-        if (victim < 0 || best_remaining < kStealMinBytes)
+        if (victim < 0)
+            return false;
+
+        return steal_from(victim, slot, kStealMinBytes);
+    }
+
+    // v1.0.30 warm-standby bisection: split the stalled worker's remaining span
+    // at its midpoint. The victim keeps streaming the lower half and the
+    // pre-warmed standby takes the upper half, so both transfer slots stay busy
+    // instead of one slow connection being clamped and parked. Returns false
+    // when the span is too small to be worth splitting.
+    bool steal_from(int victim, int slot, uint64_t min_bytes = kSlowStreamMinBytes)
+    {
+        if (total_ == 0 || victim < 0 || victim >= kMaxWorkers || slot < 0 ||
+            slot >= kMaxWorkers || victim == slot)
+            return false;
+        if (remaining(slot) > 0 || claims_[slot].probing)
+            return false;
+        if (claims_[victim].owner != victim || claims_[victim].probing)
+            return false;
+
+        // A probing hedge/racer on the victim is allowed: moving the victim's
+        // end invalidates its commit identity, so commit_hedge() refuses it and
+        // the probe aborts without touching the bisected claims.
+        const uint64_t left = remaining(victim);
+        if (left < min_bytes)
             return false;
 
         const uint64_t old_end = claims_[victim].end;
-        const uint64_t mid = position(victim) + best_remaining / 2;
+        const uint64_t mid = position(victim) + left / 2;
         if (mid <= claims_[victim].begin || mid >= old_end)
             return false;
 

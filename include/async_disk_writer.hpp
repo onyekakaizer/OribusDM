@@ -1,7 +1,7 @@
 /* OribusDM - PS4 download manager
  * async_disk_writer.hpp - bounded, offset-sorted disk writer queue.
  *
- * v1.0.24 moves every positional write off the 24+ network worker threads. A
+ * v1.0.24 moved every positional write off the 24+ network worker threads. A
  * worker fills its 512 KiB coalescing block, pushes {offset, length, block}
  * onto this queue, and immediately returns to sceHttpReadData(). One dedicated
  * writer thread per job drains a wake-up batch, sorts it by ascending file
@@ -9,10 +9,17 @@
  * 5400 rpm PS4 HDD that turns 24-way random head thrashing into a forward
  * sweep.
  *
- * Memory is bounded: at most kAsyncDiskMaxBlocks (128) blocks of 512 KiB =
- * 64 MiB, recycled through a free list so the download path never pays heap
- * churn. A producer waits on the condition variable only when every block is
- * already in flight (clean backpressure).
+ * v1.0.30 raises the high-water budget to 128 MiB (256 x 512 KiB) and makes the
+ * out-of-order contract explicit: a queued block is written to its own file
+ * offset as soon as the writer reaches it in the ascending batch, with no
+ * contiguous-frontier barrier. A single stalled connection therefore cannot
+ * pin the other 23 workers behind a missing earlier block - the only
+ * backpressure is the 256-block queue itself, which is 4x more than the seven
+ * blocks a 24-stream burst can produce between two writer wake-ups.
+ *
+ * Blocks are allocated lazily up to the ceiling and recycled through a free
+ * list, so the download path never pays heap churn and the plugin reaches
+ * 128 MiB only when the disk is genuinely behind.
  *
  * Durability is tracked separately from live network progress:
  *   - the engine's RangeScheduler still advances on enqueue, so the UI speed
@@ -47,29 +54,29 @@
 
 namespace oribus {
 
-constexpr uint64_t kAsyncDiskBudgetBytes = 64ULL * 1024 * 1024;
+// v1.0.30: 128 MiB high-water mark (256 x 512 KiB). See the header comment for
+// why the queue, not a contiguous frontier, is the only backpressure.
+constexpr uint64_t kAsyncDiskBudgetBytes = 128ULL * 1024 * 1024;
 constexpr size_t kAsyncDiskBlockSize = kWriteBufferSize;   // 512 KiB
 constexpr size_t kAsyncDiskMaxBlocks =
-    static_cast<size_t>(kAsyncDiskBudgetBytes / kAsyncDiskBlockSize);   // 128
-static_assert(kAsyncDiskMaxBlocks == 128, "64 MiB / 512 KiB must be 128 blocks");
-static_assert(kAsyncDiskMaxBlocks > static_cast<size_t>(kMaxWorkers),
-              "the queue must hold more than one block per live stream");
+    static_cast<size_t>(kAsyncDiskBudgetBytes / kAsyncDiskBlockSize);   // 256
+static_assert(kAsyncDiskMaxBlocks == 256, "128 MiB / 512 KiB must be 256 blocks");
+static_assert(kAsyncDiskMaxBlocks >= 8 * static_cast<size_t>(kMaxWorkers),
+              "the queue must absorb several blocks per live stream");
 
-// v1.0.25 background-plugin mode: while a game owns the console's memory the
-// PRX must stay lean, so each active job's writer queue is capped at 48 blocks
-// (24 MiB) instead of the standalone 64 MiB. The budget is still comfortably
-// above kMaxWorkers so every stream can hold at least one block in flight.
-constexpr uint64_t kAsyncDiskPrxBudgetBytes = 24ULL * 1024 * 1024;
-constexpr size_t kAsyncDiskPrxMaxBlocks =
-    static_cast<size_t>(kAsyncDiskPrxBudgetBytes / kAsyncDiskBlockSize);   // 48
-static_assert(kAsyncDiskPrxMaxBlocks == 48, "24 MiB / 512 KiB must be 48 blocks");
-static_assert(kAsyncDiskPrxMaxBlocks > static_cast<size_t>(kMaxWorkers),
-              "24 MiB still holds one block per live stream");
+// The background plugin uses the same 128 MiB ceiling. Blocks are allocated on
+// demand and recycled, so a healthy HDD never approaches it; only a disk that
+// has fallen behind a 24-stream download holds the whole budget, which is
+// exactly when dropping the transfer rate would be worse. Keeping one constant
+// means app and plugin behave identically when a job resumes in the other.
+constexpr uint64_t kAsyncDiskPrxBudgetBytes = kAsyncDiskBudgetBytes;
+constexpr size_t kAsyncDiskPrxMaxBlocks = kAsyncDiskMaxBlocks;
 
 // Select the queue depth for the process that owns the writer.
 inline size_t async_disk_max_blocks(bool plugin_mode)
 {
-    return plugin_mode ? kAsyncDiskPrxMaxBlocks : kAsyncDiskMaxBlocks;
+    (void)plugin_mode;
+    return kAsyncDiskMaxBlocks;
 }
 
 // A single pwrite() is fed from a reusable scratch buffer no larger than this;

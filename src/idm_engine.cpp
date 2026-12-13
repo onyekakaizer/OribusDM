@@ -17,6 +17,7 @@
 #include "link_guard.hpp"
 #include "range_scheduler.hpp"
 #include "oribus.hpp"
+#include "standby_pool.hpp"
 #include "thread_util.hpp"
 #include "worker_startup.hpp"
 
@@ -1564,6 +1565,15 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     const uint64_t process_latch_events = job->link_latch_events.load();
 
     std::vector<WorkerCode> outcomes(kMaxWorkers, WorkerCode::Ok);
+
+    // v1.0.30: set when the monitor rotated this slot's stalled chunk onto a
+    // pre-warmed standby. Only the owning worker touches its keep-alive handle,
+    // so this flag is how the monitor asks it to recycle the degraded socket at
+    // the next request boundary (never from another thread while it is in use).
+    std::atomic<bool> recycle_connection[kMaxWorkers];
+    for (int slot = 0; slot < kMaxWorkers; ++slot)
+        recycle_connection[slot].store(false);
+
     std::mutex error_mutex;
     std::string first_error;
 
@@ -1663,6 +1673,16 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
         for (;;)
         {
+            // Between requests only: drop the connection the monitor judged
+            // degraded so the next Range request opens (or adopts) a healthy
+            // one. This is the "recycle the slow socket in the background" half
+            // of the rotation; the standby half is already streaming.
+            if (recycle_connection[slot].exchange(false))
+            {
+                HttpClient::discard_thread_connection();
+                ORIBUS_LOG_INFO("[standby] slot %d recycled its degraded socket", slot);
+            }
+
             if (job->cancel_req.load() || !impl_->running.load())
                 return ClaimResult::Cancelled;
             if (job->pause_req.load())
@@ -2327,6 +2347,42 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 continue;
             }
 
+            // v1.0.30: a pre-warmed standby that finds a stalled chunk with at
+            // least 4 MiB left bisects it instead of using the hand-over probe.
+            // The slow socket keeps the lower half and the standby streams the
+            // upper half through the already-handshaked connection, so all 24
+            // transfer slots stay busy and no byte is duplicated.
+            bool bisected = false;
+            {
+                std::lock_guard<std::mutex> guard(job->range_mutex);
+                bisected = job->ranges.steal_from(victim, slot, kSlowStreamMinBytes);
+            }
+
+            if (bisected)
+            {
+                recycle_connection[victim].store(true);
+                reserve_busy[reserve_index].store(false);
+
+                uint64_t begin = 0;
+                uint64_t end = 0;
+                {
+                    std::lock_guard<std::mutex> guard(job->range_mutex);
+                    begin = job->ranges.claim(slot).begin;
+                    end = job->ranges.claim(slot).end;
+                }
+                ORIBUS_LOG_INFO("[standby] reserve %d bisected slot %d at %llu: standby "
+                                "streams %llu..%llu, slow socket keeps the lower half",
+                                reserve_index, victim,
+                                static_cast<unsigned long long>(begin),
+                                static_cast<unsigned long long>(begin),
+                                static_cast<unsigned long long>(end));
+
+                const WorkerCode code = worker_loop(slot);
+                if (code != WorkerCode::Ok)
+                    return code;
+                continue;
+            }
+
             const ProbeResult probe = run_probe(slot, victim, false);
             reserve_busy[reserve_index].store(false);
 
@@ -2403,6 +2459,65 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         }
     }
 
+    // --- v1.0.30 warm standby pool ----------------------------------------
+    // Four extra TLS connections are handshaked in the background while the
+    // primaries settle. A slow-stream rotation then avoids the 150-400 ms
+    // TCP/TLS handshake dead time entirely. The warmer is cancelled and joined
+    // as soon as the transfer slots finish.
+    std::atomic<bool> stop_standby_warmer{false};
+    oribus::Thread standby_warmer;
+    bool standby_warmer_started = false;
+    if (job->ranged.load() && total > 0)
+    {
+        const HotRefreshTarget warm_target = job->target_snapshot();
+        const std::string warm_url = warm_target.fetch_url();
+        const HttpAuth warm_auth = warm_target.auth();
+        standby_warmer_started = standby_warmer.start("oribus-standby", [&, warm_url, warm_auth]() {
+            // Let the staggered primaries win the first handshakes; a burst of
+            // 32 TLS handshakes is what libSceHttp answers with 0x804101C9.
+            for (int waited = 0; waited < static_cast<int>(kStandbyFirstWarmDelayMs);
+                 waited += 25)
+            {
+                if (stop_standby_warmer.load())
+                    return;
+                sceKernelUsleep(25 * 1000);
+            }
+
+            const CancelCheck warm_cancelled = [&stop_standby_warmer]() {
+                return stop_standby_warmer.load();
+            };
+
+            // Top the pool back up to four after every rotation. A rotation
+            // consumes one warm socket; this loop replaces it in the
+            // background so the next slow stream also skips the handshake.
+            ORIBUS_LOG_INFO("[standby] warming %d connections", kStandbySocketCount);
+            for (;;)
+            {
+                if (stop_standby_warmer.load() || !HttpClient::ready())
+                    break;
+
+                const int free_slots =
+                    kStandbySocketCount - HttpClient::standby_available(warm_url);
+                if (free_slots > 0)
+                {
+                    const int warmed = HttpClient::prewarm_standby(
+                        warm_url, warm_auth, free_slots, warm_cancelled);
+                    if (warmed > 0)
+                        ORIBUS_LOG_INFO("[standby] %d connection(s) pre-warmed (%d parked)",
+                                        warmed,
+                                        HttpClient::standby_available(warm_url));
+                }
+
+                // 500 ms: cheap when the pool is full, prompt after a rotation.
+                for (int slice = 0; slice < 10 && !stop_standby_warmer.load(); ++slice)
+                    sceKernelUsleep(50 * 1000);
+            }
+        });
+
+        if (!standby_warmer_started)
+            ORIBUS_LOG_WARN("[standby] could not start the warm-up thread");
+    }
+
     std::vector<oribus::Thread> reserves;
     reserves.reserve(kReserveSlots);
 
@@ -2442,12 +2557,12 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         auto last_save = last_time;
         uint64_t last_saved_done = 0;
         const uint64_t started_at = now_ms();
-        double smoothed = 0.0;
 
         // Rolling per-slot speed: (position - window start) / window time.
-        // Three seconds is short enough to notice a throttled CDN stream before
+        // Two seconds is short enough to notice a throttled CDN stream before
         // it drags the total floor down, and long enough to ride out a single
-        // slow recv().
+        // slow recv(). The raw value is what the standby rotation compares
+        // against the active cohort median.
         double speed_window[kMaxWorkers] = {};
         uint64_t window_pos[kMaxWorkers] = {};
         uint64_t window_at[kMaxWorkers] = {};
@@ -2473,11 +2588,15 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
             if (elapsed > 0.05)
             {
+                // v1.0.30: raw, instantaneous telemetry. No EMA and no
+                // artificial smoothing: the HUD/web speed is exactly the bytes
+                // committed since the previous tick divided by the elapsed
+                // time, so a CDN throttle shows up in the same 400 ms tick
+                // that the standby rotation acts on.
                 const double instant = current >= last_done
                                            ? static_cast<double>(current - last_done) / elapsed
                                            : 0.0;
-                smoothed = (smoothed <= 0.0) ? instant : (smoothed * 0.55 + instant * 0.45);
-                job->speed.store(smoothed);
+                job->speed.store(instant);
                 last_done = current;
                 last_time = now;
             }
@@ -2493,9 +2612,10 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 last_save = now;
             }
 
-            // --- Hedged reserve straggler detection -----------------------
-            // Wait out the 4 s warmup and the post-failure cooldown, then
-            // replace every stream that is below half the active pool average.
+            // --- Warm standby / slow-stream rotation -----------------------
+            // Wait out the 2 s warmup and the post-failure cooldown, then rotate
+            // every stream below 35% of the active cohort median onto a
+            // pre-warmed standby socket.
             if (stop_reserves.load() || job->link_expired.load() ||
                 !hedge_warmup_elapsed(now_ms(), started_at) ||
                 now_ms() < job->hedge_cooldown_until.load())
@@ -2504,8 +2624,11 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             double speeds[kMaxWorkers] = {};
             bool ready[kMaxWorkers] = {};
             uint64_t remaining[kMaxWorkers] = {};
-            double pool_sum = 0.0;
-            int active = 0;
+            // v1.0.30: judge stragglers against the cohort MEDIAN, not the
+            // average. Throttled flows drag an average down with them, which
+            // hid exactly the streams the standby pool is meant to replace.
+            double cohort[kMaxWorkers] = {};
+            int cohort_count = 0;
             const uint64_t window_now = now_ms();
 
             {
@@ -2549,24 +2672,21 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                     window_begin[slot] = claim.begin;
                     window_primed[slot] = true;
 
-                    // A brand-new claim (after a steal or hedge) has no history
-                    // yet; do not judge it against the pool until one full
-                    // window has elapsed.
+                    // A brand-new claim (after a steal, bisection or hedge) has
+                    // no history yet; do not judge it against the cohort until
+                    // one full window has elapsed.
                     speeds[slot] = window_ready[slot] ? speed_window[slot] : 0.0;
                     ready[slot] = window_ready[slot];
                     if (window_ready[slot])
-                    {
-                        pool_sum += speed_window[slot];
-                        ++active;
-                    }
+                        cohort[cohort_count++] = speed_window[slot];
                 }
             }
 
-            if (active < 2)
+            if (cohort_count < 2)
                 continue;
 
-            const double pool_average = pool_sum / static_cast<double>(active);
-            if (pool_average <= 1.0)
+            const double cohort_median_bps = cohort_median(cohort, cohort_count);
+            if (cohort_median_bps <= 1.0)
                 continue;
 
             // Collect every straggler (slowest first) so the four reserves can
@@ -2579,8 +2699,8 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 std::lock_guard<std::mutex> guard(job->range_mutex);
                 for (int slot = 0; slot < kMaxConnections; ++slot)
                 {
-                    if (!hedge_is_candidate(ready[slot], remaining[slot], speeds[slot],
-                                            pool_average))
+                    if (!standby_rotation_candidate(ready[slot], remaining[slot],
+                                                    speeds[slot], cohort_median_bps))
                         continue;
 
                     // Any probing socket on this victim (reserve hedge or a
@@ -2613,10 +2733,12 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                         continue;
 
                     hedge_request[r].store(slot);
-                    ORIBUS_LOG_INFO("[hedge] slot %d at %s/s vs pool %s/s - launching reserve %d",
+                    ORIBUS_LOG_INFO("[standby] slot %d at %s/s vs cohort median %s/s "
+                                    "(< %d%%) - rotating in reserve %d",
                                     slot,
                                     format_bytes(static_cast<uint64_t>(straggler_speed[i])).c_str(),
-                                    format_bytes(static_cast<uint64_t>(pool_average)).c_str(), r);
+                                    format_bytes(static_cast<uint64_t>(cohort_median_bps)).c_str(),
+                                    static_cast<int>(kStragglerRatio * 100.0), r);
                     dispatched = true;
                     break;
                 }
@@ -2635,6 +2757,13 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     stop_reserves.store(true);
     for (auto &thread : reserves)
         thread.join();
+
+    // The transfer is over: cancel any in-flight warm-up and release the
+    // standby handles this job did not consume.
+    stop_standby_warmer.store(true);
+    if (standby_warmer_started)
+        standby_warmer.join();
+    HttpClient::clear_standby_connections();
 
     workers_done.store(true);
     monitor.join();

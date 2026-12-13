@@ -42,8 +42,13 @@ SECTIONS
 	
 	.init_array : {
 		__init_array_start = .;
-		KEEP(*(.init_array))
+		# v1.0.30: the priority-101 host guard must be the FIRST constructor,
+		# before the engine's default-priority .init_array entries. lld drops a
+		# bare SORT_BY_NAME() pattern here, so the guard is matched explicitly
+		# and the remaining priority sections follow it.
+		KEEP(*(.init_array.101))
 		KEEP(*(.init_array.*))
+		KEEP(*(.init_array))
 		__init_array_end = .;
 	}
 	

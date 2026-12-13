@@ -10,6 +10,8 @@ eboot.bin
 *.self
 *.d
 *.map
+# ...but the PRX dynamic-export version script is source, not output
+!tools/prx_exports.map
 
 # ---------------------------------------------------------------------------
 # Packaged output

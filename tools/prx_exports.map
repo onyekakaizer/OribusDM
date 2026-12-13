@@ -1,0 +1,22 @@
+/* OribusDM - PS4 download manager
+ * prx_exports.map - dynamic export list for OribusDM.prx.
+ *
+ * v1.0.30: the GoldHEN plugin is loaded into a host process that already links
+ * its own copy of libc++/libc (SceShellUI, a game, or OribusDM's eboot.bin).
+ * -fvisibility=hidden only hides the symbols this project compiles; the
+ * statically linked libc++/libc++abi archives still carry preemptible global
+ * symbols, and an exported `stderr`, vtable or std::terminate would let the
+ * loader bind the host's references to the plugin's copy (or vice versa) and
+ * crash on the second load.
+ *
+ * Everything except the two module entry points is therefore local. The ELF
+ * entry point (_init) does not need to be dynamic; the loader jumps to
+ * e_entry, which calls module_start.
+ */
+{
+    global:
+        module_start;
+        module_stop;
+    local:
+        *;
+};

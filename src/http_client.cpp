@@ -9,6 +9,7 @@
 #include "http_util.hpp"
 #include "oribus.hpp"
 #include "sce_http_extras.hpp"
+#include "standby_pool.hpp"
 
 #include <cstdarg>
 #include <cstdio>
@@ -138,15 +139,19 @@ constexpr size_t kMaxHeaderBytes = kResponseHeaderLimit;
 // Compile-time guard for the v1.0.7 regression: every simultaneous response
 // header buffer must never be able to consume the HTTP pool, or every
 // sceHttpSendRequest() starts failing with a pool error. The engine can hold
-// kMaxWorkers connections (24 primary + 4 hedged reserves): 16 KiB * 28 =
-// 448 KiB, comfortably inside the 16 MiB quarter-share of the 64 MiB pool.
-static_assert(kResponseHeaderLimit * kMaxWorkers <= kHttpPoolSize / 4,
+// kMaxWorkers connections (24 primary + 4 reserves) plus the four v1.0.30
+// pre-warmed standby sockets: 16 KiB * 32 = 512 KiB, comfortably inside the
+// 16 MiB quarter-share of the 64 MiB pool.
+constexpr size_t kPeakHttpConnections =
+    static_cast<size_t>(kMaxWorkers) + static_cast<size_t>(kStandbySocketCount);
+static_assert(kResponseHeaderLimit * kPeakHttpConnections <= kHttpPoolSize / 4,
               "response header buffers would starve the libSceHttp pool - raise "
               "kHttpPoolSize or lower kResponseHeaderLimit");
 
-// v1.0.23 receive-window guard. If libSceHttp charges the requested block to
-// this pool, all 28 connections must still leave half the pool free.
-static_assert(static_cast<size_t>(kReceiveWindowBytes) * kMaxWorkers <=
+// v1.0.23 receive-window guard, extended to the standby pool. If libSceHttp
+// charges the requested 1 MiB block per live connection, all 32 peak
+// connections use 32 of the 64 MiB pool and leave the other half free.
+static_assert(static_cast<size_t>(kReceiveWindowBytes) * kPeakHttpConnections <=
                   kHttpPoolSize / 2,
               "1 MiB receive blocks would starve the libSceHttp pool");
 
@@ -254,6 +259,58 @@ void discard_tracked_connection(KeepAliveTracker &tracker)
     }
 }
 
+// ---------------------------------------------------------------------------
+// v1.0.30 warm standby pool
+// ---------------------------------------------------------------------------
+// The pool holds TLS-handshaked libSceHttp handles and is shared by every
+// worker thread. Function-local statics keep it out of the PRX's early
+// .init_array: nothing is constructed until the first standby call.
+
+StandbyPool &standby_pool()
+{
+    static StandbyPool pool(static_cast<size_t>(kStandbySocketCount));
+    return pool;
+}
+
+std::mutex &standby_pool_mutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+// Set while the prewarm thread is inside fetch(): it must create and handshake
+// its own connection, never consume the pool it is about to fill.
+bool &thread_prewarming()
+{
+    static thread_local bool prewarming = false;
+    return prewarming;
+}
+
+void close_connection_handle(int conn)
+{
+    if (conn <= 0)
+        return;
+    const int32_t rc = sceHttpDeleteConnection(conn);
+    if (rc != 0)
+        ORIBUS_LOG_WARN("[standby] deleteConnection(0x%08X) rc=0x%08X", conn,
+                        static_cast<unsigned>(rc));
+}
+
+// Pop the freshest warm handle for `url`, dropping stale ones. Returns -1 when
+// the pool has nothing usable.
+int take_standby_connection(const std::string &url)
+{
+    std::vector<int> stale;
+    int conn = -1;
+    {
+        std::lock_guard<std::mutex> guard(standby_pool_mutex());
+        conn = standby_pool().take(url, now_ms(), &stale);
+    }
+    for (int handle : stale)
+        close_connection_handle(handle);
+    return conn;
+}
+
 enum class OpenRequestResult
 {
     Ok,
@@ -273,7 +330,8 @@ OpenRequestResult open_request(const std::string &url,
                                std::string &final_url,
                                std::string &error,
                                const HttpAuth &auth,
-                               KeepAliveTracker *tracker)
+                               KeepAliveTracker *tracker,
+                               bool allow_standby = true)
 {
     if (!HttpClient::ready())
     {
@@ -334,22 +392,43 @@ OpenRequestResult open_request(const std::string &url,
                 discard_tracked_connection(*tracker);
             }
 
-            session.conn = sceHttpCreateConnectionWithURL(g_template_id, request_url.c_str(), 1);
-            probe_handle(verbose, "createConnection", session.conn);
-            if (session.conn <= 0)
-            {
-                error = "cannot connect to " + current + ": " + sce_error_text(session.conn);
-                return OpenRequestResult::Failed;
-            }
+            // v1.0.30: adopt a pre-warmed TLS connection when one is available
+            // for this exact URL. It is then used exactly like a cached
+            // conn_id, so a peer that closed the idle flow still takes the
+            // Reconnect path below and re-handshakes once.
+            int warm_conn = -1;
+            if (allow_standby && tracker != nullptr && !thread_prewarming())
+                warm_conn = take_standby_connection(request_url);
 
-            if (tracker != nullptr)
+            if (warm_conn > 0)
             {
-                tracker->adopt(session.conn, request_url);
+                session.conn = warm_conn;
                 session.owns_conn = false;
+                tracker->adopt(warm_conn, request_url);
+                used_cached_connection = true;
+                probe_note(verbose, "standby conn=0x%08X adopted for %s", warm_conn,
+                           request_url.c_str());
             }
             else
             {
-                session.owns_conn = true;
+                session.conn =
+                    sceHttpCreateConnectionWithURL(g_template_id, request_url.c_str(), 1);
+                probe_handle(verbose, "createConnection", session.conn);
+                if (session.conn <= 0)
+                {
+                    error = "cannot connect to " + current + ": " + sce_error_text(session.conn);
+                    return OpenRequestResult::Failed;
+                }
+
+                if (tracker != nullptr)
+                {
+                    tracker->adopt(session.conn, request_url);
+                    session.owns_conn = false;
+                }
+                else
+                {
+                    session.owns_conn = true;
+                }
             }
         }
 
@@ -659,6 +738,10 @@ void HttpClient::shutdown()
     if (!g_initialized.load())
         return;
 
+    // v1.0.30: pooled standby handles belong to the template below; delete them
+    // first so sceHttpDeleteTemplate() never tears down a live connection.
+    clear_standby_connections();
+
     if (g_template_id > 0)
     {
         boot_log_note("[probe] calling deleteTemplate(0x%08X)", static_cast<unsigned>(g_template_id));
@@ -704,6 +787,117 @@ void HttpClient::release_thread_connection()
 
     delete slot;
     slot = nullptr;
+}
+
+void HttpClient::discard_thread_connection()
+{
+    KeepAliveTracker *&slot = thread_connection_slot();
+    if (slot == nullptr)
+        return;
+
+    // The worker calls this between Range requests, never while a request is
+    // live, so deleting the handle here is safe.
+    if (slot->has_connection() && HttpClient::ready())
+        discard_tracked_connection(*slot);
+    else
+        slot->invalidate();
+}
+
+int HttpClient::prewarm_standby(const std::string &url, const HttpAuth &auth, int count,
+                                const CancelCheck &cancelled)
+{
+    if (!ready() || url.empty() || count <= 0)
+        return 0;
+
+    int warmed = 0;
+    bool &prewarming = thread_prewarming();
+    prewarming = true;
+
+    for (int index = 0; index < count; ++index)
+    {
+        if (cancelled && cancelled())
+            break;
+        if (!HttpClient::ready())
+            break;
+
+        // A one-byte ranged GET does the TCP connect and the full TLS
+        // handshake, leaves the connection in keep-alive state and costs the
+        // CDN a single byte. allow_standby=false: this thread must create its
+        // own connection, never consume the pool it is filling.
+        const DataSink sink = [](const uint8_t *, size_t) { return true; };
+        int status = 0;
+        uint64_t bytes = 0;
+        std::string error;
+        bool range_dropped = false;
+        std::string content_type;
+        bool length_known = false;
+        uint64_t length = 0;
+
+        const bool ok = fetch_with_standby(url, 0, 0, sink, cancelled, &status, &bytes,
+                                           &error, auth, &range_dropped, &content_type,
+                                           &length_known, &length, false);
+        if (!ok || status != 206)
+        {
+            ORIBUS_LOG_INFO("[standby] warmup stopped at %d/%d (%s)", warmed, count,
+                            error.empty() ? "no 206 response" : error.c_str());
+            break;
+        }
+
+        KeepAliveTracker &tracker = thread_connection();
+        const int conn = tracker.has_connection() ? tracker.detach() : -1;
+        if (conn <= 0)
+            break;
+
+        bool stored = false;
+        {
+            std::lock_guard<std::mutex> guard(standby_pool_mutex());
+            stored = standby_pool().add(conn, url, now_ms());
+        }
+        if (!stored)
+        {
+            close_connection_handle(conn);
+            break;
+        }
+
+        ++warmed;
+        boot_log_note("[standby] warm connection %d/%d ready", warmed, count);
+        ORIBUS_LOG_INFO("[standby] warm connection %d/%d ready", warmed, count);
+
+        if (index + 1 < count && HttpClient::ready())
+            sceKernelUsleep(kStandbyWarmGapMs * 1000);
+    }
+
+    prewarming = false;
+    HttpClient::release_thread_connection();
+    return warmed;
+}
+
+int HttpClient::standby_available(const std::string &url)
+{
+    if (!ready() || url.empty())
+        return 0;
+
+    std::vector<int> stale;
+    size_t count = 0;
+    {
+        std::lock_guard<std::mutex> guard(standby_pool_mutex());
+        stale = standby_pool().expire(now_ms());
+        count = standby_pool().count_for(url, now_ms());
+    }
+    for (int conn : stale)
+        close_connection_handle(conn);
+    return static_cast<int>(count);
+}
+
+void HttpClient::clear_standby_connections()
+{
+    std::vector<int> drained;
+    {
+        std::lock_guard<std::mutex> guard(standby_pool_mutex());
+        drained = standby_pool().drain();
+    }
+    for (int conn : drained)
+        close_connection_handle(conn);
 }
 
 bool HttpClient::probe(const std::string &url, UrlInfo &info, const HttpAuth &auth)
@@ -874,6 +1068,26 @@ bool HttpClient::fetch(const std::string &url,
                        bool *content_length_known_out,
                        uint64_t *content_length_out)
 {
+    return fetch_with_standby(url, range_start, range_end, on_data, cancelled, status_out,
+                              bytes_out, error_out, auth, range_dropped, content_type_out,
+                              content_length_known_out, content_length_out, true);
+}
+
+bool HttpClient::fetch_with_standby(const std::string &url,
+                                    uint64_t range_start,
+                                    int64_t range_end,
+                                    const DataSink &on_data,
+                                    const CancelCheck &cancelled,
+                                    int *status_out,
+                                    uint64_t *bytes_out,
+                                    std::string *error_out,
+                                    const HttpAuth &auth,
+                                    bool *range_dropped,
+                                    std::string *content_type_out,
+                                    bool *content_length_known_out,
+                                    uint64_t *content_length_out,
+                                    bool allow_standby)
+{
     if (range_dropped)
         *range_dropped = false;
 
@@ -895,8 +1109,13 @@ bool HttpClient::fetch(const std::string &url,
     OpenRequestResult opened = OpenRequestResult::Failed;
     for (int attempt = 0; attempt < 2; ++attempt)
     {
+        // A standby is only tried on the first attempt: if the adopted idle
+        // connection died (the CDN closed it, or it was warmed on another
+        // thread), the retry must create a clean connection on this thread
+        // instead of burning a second warm socket.
         opened = open_request(url, false, ranged, range_start, range_end, session, status,
-                              headers, final_url, error, auth, &tracker);
+                              headers, final_url, error, auth, &tracker,
+                              allow_standby && attempt == 0);
         if (opened == OpenRequestResult::Ok)
             break;
         if (opened == OpenRequestResult::Reconnect && attempt == 0)

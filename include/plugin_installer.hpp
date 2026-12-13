@@ -6,9 +6,15 @@
  * application compares that bundled copy against
  * /data/GoldHEN/plugins/OribusDM.prx and copies it only when it is missing or
  * byte-different, then ensures the plugin is listed exactly once under
- * [default], [SceShellUI] and [ShellUI] in /data/GoldHEN/plugins.ini. That
- * covers [default]-only GoldHEN builds and ShellUI-capable builds, while the
- * PRX self-guard and the single-instance lock keep game/app loads safe.
+ * [NPXS20001], [SceShellUI], [ShellUI], [global] and [default] in
+ * /data/GoldHEN/plugins.ini.
+ *
+ * GoldHEN resolves plugin sections in two ways: by Title ID (the home screen is
+ * NPXS20001 / SceShellUI) and by section keyword (SceShellUI, ShellUI, global,
+ * default). v1.0.30 registers all five spellings so :8080 is bound on the home
+ * screen regardless of the GoldHEN release, and inside games through the
+ * [global]/[default] sections. The PRX self-guard and the single-instance lock
+ * keep those extra loads safe.
  *
  * All helpers are header-only and parameterised by path so the host test suite
  * can exercise the byte-diff and INI idempotency rules without touching /data.
@@ -138,12 +144,18 @@ inline bool plugins_ini_is_section(const std::string &line, const std::string &n
     return to_lower(trim(trimmed.substr(1, trimmed.size() - 2))) == to_lower(name);
 }
 
-// GoldHEN releases differ in their plugin section names. Registering under
-// all three covers ShellUI-capable builds ([SceShellUI]/[ShellUI]) and
-// [default]-only builds, where the PRX runs whenever a game/app is open.
+// GoldHEN releases differ in how they resolve plugin sections. Registering
+// under all five covers:
+//   [NPXS20001]  the PS4 home screen (SceShellUI) matched by Title ID,
+//   [SceShellUI] the explicit ShellUI keyword used by current GoldHEN builds,
+//   [ShellUI]    the legacy ShellUI spelling still shipped by some builds,
+//   [global]     every title, including games, and
+//   [default]    the fallback section of [default]-only GoldHEN builds.
 // The PRX self-guard and the single-instance lock keep those loads safe.
+constexpr const char *kGoldhenShellTitleSection = "NPXS20001";
 constexpr const char *kGoldhenPluginSection = "SceShellUI";
 constexpr const char *kGoldhenPluginSectionLegacy = "ShellUI";
+constexpr const char *kGoldhenGlobalSection = "global";
 constexpr const char *kGoldhenDefaultSection = "default";
 
 // Ensure `entry` appears exactly once under `target_section`. An optional
@@ -257,18 +269,25 @@ inline std::string ensure_plugins_ini_entry(
     return result;
 }
 
-// Register once under [default], [SceShellUI] and [ShellUI]. No pass purges
-// another section, so an existing user entry is never removed. Running the
-// helper twice produces a byte-identical file.
+// Register once under [NPXS20001], [SceShellUI], [ShellUI], [global] and
+// [default], in that order, so a fresh plugins.ini reads exactly like the
+// ShellUI-title, ShellUI-keyword, global and fallback coverage v1.0.30 wants.
+// No pass purges another section, so an existing user entry is never removed.
+// Running the helper twice produces a byte-identical file.
 inline std::string ensure_plugins_ini_entry_all(const std::string &content,
                                                  const std::string &entry)
 {
-    std::string updated =
-        ensure_plugins_ini_entry(content, entry, kGoldhenDefaultSection, std::string());
-    updated = ensure_plugins_ini_entry(updated, entry, kGoldhenPluginSection,
-                                       std::string());
-    updated = ensure_plugins_ini_entry(updated, entry, kGoldhenPluginSectionLegacy,
-                                       std::string());
+    static constexpr const char *const kSections[] = {
+        kGoldhenShellTitleSection,     // NPXS20001 (SceShellUI by Title ID)
+        kGoldhenPluginSection,         // SceShellUI
+        kGoldhenPluginSectionLegacy,   // ShellUI
+        kGoldhenGlobalSection,         // global
+        kGoldhenDefaultSection,        // default
+    };
+
+    std::string updated = content;
+    for (const char *section : kSections)
+        updated = ensure_plugins_ini_entry(updated, entry, section, std::string());
     return updated;
 }
 
@@ -360,8 +379,8 @@ inline PluginInstallResult install_background_plugin_at(const std::string &sourc
         result.up_to_date = true;
     }
 
-    // plugins.ini: inject once under [default], [SceShellUI] and [ShellUI],
-    // preserving every other line/section/comment.
+    // plugins.ini: inject once under [NPXS20001], [SceShellUI], [ShellUI],
+    // [global] and [default], preserving every other line/section/comment.
     std::string ini_content;
     const bool ini_exists = read_text_file(ini, ini_content);
     const std::string updated = ensure_plugins_ini_entry_all(ini_content, destination);

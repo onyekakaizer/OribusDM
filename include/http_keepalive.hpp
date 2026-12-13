@@ -189,6 +189,19 @@ public:
         url_ = url;
     }
 
+    // v1.0.30 standby pool: hand the live handle to the caller without deleting
+    // it. The tracker forgets the connection, so the next request either adopts
+    // a pre-warmed one or creates a fresh one; the standby pool now owns the
+    // handle and closes it when it expires or is drained.
+    int detach()
+    {
+        const int conn = conn_id_;
+        conn_id_ = -1;
+        origin_ = HttpOrigin{};
+        url_.clear();
+        return conn;
+    }
+
     // Invalidate after a network error / host change. Does not touch the
     // libSceHttp handle: the caller deletes it and then calls adopt().
     void invalidate()

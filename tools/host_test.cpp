@@ -34,6 +34,7 @@
 #include "ps4_statfs.hpp"
 #include "range_scheduler.hpp"
 #include "single_instance.hpp"
+#include "standby_pool.hpp"
 #include "storage_diag.hpp"
 #include "storage_display.hpp"
 #include "storage_info.hpp"
@@ -1028,16 +1029,26 @@ void test_hedge_policy()
     check(hedge_warmup_elapsed(7000, 2000), "warmup is measured from the job start");
     check(!hedge_warmup_elapsed(1000, 2000), "a clock that went backwards is not ready");
 
-    // 60% of the per-worker rolling 2-second average.
+    // 35% of the per-worker rolling 2-second cohort MEDIAN.
     check(kWorkerSpeedWindowMs == 2000, "per-worker speed window is 2 seconds");
-    check(kStragglerRatio == 0.60, "straggler threshold is 60% of the pool average");
+    check(kStragglerRatio == 0.35, "rotation threshold is 35% of the cohort median");
     const double pool = 10.0 * static_cast<double>(mib);
-    check(hedge_is_straggler(5.9 * static_cast<double>(mib), pool),
-          "a stream at 59% of the pool is a straggler");
-    check(!hedge_is_straggler(6.0 * static_cast<double>(mib), pool),
-          "a stream at exactly 60% is kept");
+    check(hedge_is_straggler(3.4 * static_cast<double>(mib), pool),
+          "a stream at 34% of the median is a straggler");
+    check(!hedge_is_straggler(3.5 * static_cast<double>(mib), pool),
+          "a stream at exactly 35% is kept");
     check(!hedge_is_straggler(8.0 * static_cast<double>(mib), pool),
           "a stream above the threshold is kept");
+
+    // Median, not average: one dead flow must not drag the cohort down with it.
+    const double cohort[] = {10.0, 9.5, 9.0, 0.2, 8.8};
+    check(cohort_median(cohort, 5) == 9.0,
+          "the median ignores a single dead flow");
+    const double even[] = {8.0, 2.0, 6.0, 4.0};
+    check(cohort_median(even, 4) == 5.0, "an even cohort averages the middle pair");
+    check(cohort_median(nullptr, 0) == 0.0, "an empty cohort has no median");
+    const double single[] = {7.5};
+    check(cohort_median(single, 1) == 7.5, "a cohort of one returns that sample");
 
     check(kHedgeMinBytes == 2 * mib, "hedge replacement still needs 2 MiB");
     check(hedge_is_candidate(true, 2 * mib, 1.0 * static_cast<double>(mib), pool),
@@ -1048,6 +1059,19 @@ void test_hedge_policy()
           "below 2 MiB remaining there is nothing worth replacing");
     check(!hedge_is_candidate(true, kStealMinBytes, 1.0 * static_cast<double>(mib), pool),
           "a 512 KiB tail is raced, not hedged");
+
+    // v1.0.30 warm-standby rotation needs a 4 MiB stalled chunk to bisect.
+    check(kSlowStreamMinBytes == 4 * mib, "standby bisection needs 4 MiB");
+    check(standby_rotation_candidate(true, 4 * mib, 1.0 * static_cast<double>(mib), pool),
+          "a 10% stream with 4 MiB left rotates a warm standby in");
+    check(!standby_rotation_candidate(true, 4 * mib - 1, 1.0 * static_cast<double>(mib), pool),
+          "below 4 MiB the tail is raced instead of bisected");
+    check(!standby_rotation_candidate(false, 64 * mib, 1.0 * static_cast<double>(mib), pool),
+          "a stream without a full 2 s window is never rotated");
+    check(!standby_rotation_candidate(true, 64 * mib, 3.5 * static_cast<double>(mib), pool),
+          "a stream at the 35% threshold is kept");
+    check(!standby_rotation_candidate(true, 64 * mib, 1.0 * static_cast<double>(mib), 0.5),
+          "no rotation when the cohort median is not measurable");
 
     // 2 s cooldown after a failed probe, single-strike latch on 401/403/410.
     check(kHedgeCooldownMs == 2000, "failed-probe cooldown is 2 seconds");
@@ -1062,6 +1086,117 @@ void test_hedge_policy()
           "410 latches immediately (single strike)");
     check(hedge_probe_outcome(200, true) == HedgeProbeOutcome::LatchLinkExpired,
           "an HTML/short 200 payload invalidates saved progress");
+}
+
+void test_standby_pool()
+{
+    printf("[standby-pool]\n");
+    const uint64_t mib = 1024 * 1024;
+
+    check(kStandbySocketCount == 4, "four standby sockets alongside 24 workers");
+    check(kStandbyMaxIdleMs == 30000, "an idle standby socket expires after 30 s");
+    check(kStandbyFirstWarmDelayMs == 250, "warm-up starts after the primaries");
+    check(kStandbyWarmGapMs == 120, "warm handshakes are spaced out");
+
+    StandbyPool pool;
+    check(pool.capacity() == 4, "the pool is capped at four sockets");
+    check(pool.empty() && !pool.full(), "a fresh pool is empty");
+    check(pool.add(101, "https://cdn.example/a.pkg", 1000), "first warm socket added");
+    check(pool.add(102, "https://cdn.example/a.pkg", 1100), "second warm socket added");
+    check(pool.add(103, "https://cdn.example/b.pkg", 1200), "a different URL is tracked apart");
+    check(pool.size() == 3, "every warm socket is tracked");
+    check(pool.count_for("https://cdn.example/a.pkg", 1300) == 2,
+          "two sockets match the first URL");
+
+    check(pool.take("https://cdn.example/b.pkg", 1400) == 103,
+          "a matching warm socket is handed out");
+    check(pool.size() == 2, "the handed-out socket leaves the pool");
+    check(pool.take("https://cdn.example/b.pkg", 1500) == -1,
+          "a URL with no warm socket returns -1");
+    check(pool.take("https://cdn.example/a.pkg", 1600) == 102,
+          "the freshest matching socket is preferred");
+    check(pool.take("https://cdn.example/a.pkg", 1700) == 101,
+          "the older matching socket is still usable");
+
+    for (int i = 0; i < 4; ++i)
+        check(pool.add(200 + i, "https://cdn.example/c.pkg", 2000),
+              "the pool accepts up to four sockets");
+    check(pool.full(), "the pool reports full");
+    check(!pool.add(299, "https://cdn.example/c.pkg", 2000),
+          "a fifth standby socket is refused");
+
+    // Stale connections must never be handed to a worker: the CDN has almost
+    // certainly closed them, and reusing one would burn a rotation.
+    std::vector<int> stale;
+    const int expired =
+        pool.take("https://cdn.example/c.pkg", 2000 + kStandbyMaxIdleMs + 1, &stale);
+    check(expired == -1, "a stale socket is never handed out");
+    check(stale.size() == 4, "expired sockets are returned for deletion");
+    check(pool.empty(), "expiry drains the stale pool");
+
+    // A clock that moved backwards invalidates the entry instead of making it
+    // look infinitely fresh.
+    StandbyPool backwards;
+    backwards.add(301, "https://cdn.example/d.pkg", 5000);
+    check(backwards.take("https://cdn.example/d.pkg", 4000) == -1,
+          "a clock that went backwards invalidates the socket");
+
+    StandbyPool drainable;
+    drainable.add(401, "https://cdn.example/e.pkg", 100);
+    drainable.add(402, "https://cdn.example/e.pkg", 200);
+    const std::vector<int> handles = drainable.drain();
+    check(handles.size() == 2 && handles[0] == 401 && handles[1] == 402,
+          "drain hands every handle back for deletion");
+    check(drainable.empty(), "drain empties the pool");
+
+    // ---- v1.0.30 stalled-chunk bisection -------------------------------
+    RangeScheduler s;
+    s.reset(200 * mib, 4);
+    s.set_done(1, 10 * mib);   // slot 1 sits at 60 MiB with 40 MiB to go
+    check(s.claim(1).end == 100 * mib, "the stalled chunk is 40 MiB");
+    check(s.steal_from(1, kFirstReserveSlot, kSlowStreamMinBytes),
+          "a 40 MiB stalled chunk is bisected for the standby");
+    check(s.claim(1).end == 80 * mib,
+          "the slow socket keeps the lower 20 MiB half");
+    check(s.claim(kFirstReserveSlot).begin == 80 * mib &&
+              s.claim(kFirstReserveSlot).end == 100 * mib,
+          "the standby streams the upper 20 MiB half");
+    check(s.claim(kFirstReserveSlot).owner == kFirstReserveSlot &&
+              !s.claim(kFirstReserveSlot).probing,
+          "the standby owns a live claim, not a speculative probe");
+    check(s.total_done() == 10 * mib && s.total_remaining() == 190 * mib,
+          "bisection preserves the byte accounting");
+    check(!s.steal_from(1, kFirstReserveSlot, kSlowStreamMinBytes),
+          "an occupied standby slot cannot take another bisection");
+
+    RangeScheduler small;
+    small.reset(8 * mib, 2);
+    small.set_done(0, 2 * mib);   // 2 MiB left: tail-race territory, not bisection
+    check(!small.steal_from(0, kFirstReserveSlot),
+          "under 4 MiB the stalled chunk is not bisected");
+
+    RangeScheduler probing;
+    probing.reset(200 * mib, 2);
+    probing.launch_hedge(0, kFirstReserveSlot);
+    check(probing.steal_from(0, kFirstReserveSlot + 1, kSlowStreamMinBytes),
+          "a bisection may still take half a chunk that is being probed");
+    check(!probing.commit_hedge(kFirstReserveSlot),
+          "the now-stale probe can no longer commit");
+    probing.abort_hedge(kFirstReserveSlot);
+    check(probing.claim(kFirstReserveSlot).owner == -1,
+          "the stale probe releases its slot");
+
+    // A bisected standby span can be handed back on an expired link.
+    RangeScheduler recovered;
+    recovered.reset(200 * mib, 2);
+    recovered.set_done(0, 20 * mib);
+    check(recovered.steal_from(0, kFirstReserveSlot, kSlowStreamMinBytes),
+          "standby bisection launched");
+    check(recovered.return_stolen_span(kFirstReserveSlot),
+          "an expired standby span returns to the slow socket");
+    check(recovered.claim(0).end == 100 * mib &&
+              recovered.claim(kFirstReserveSlot).owner == -1,
+          "the original span is restored without a hole");
 }
 
 void test_async_disk_writer()
@@ -1139,6 +1274,38 @@ void test_async_disk_writer()
             };
         }
     };
+
+    // v1.0.30: 256 x 512 KiB high-water mark.
+    check(kAsyncDiskBlockSize == 512 * 1024, "async blocks are 512 KiB");
+    check(kAsyncDiskMaxBlocks == 256, "the queue holds 256 offset-sorted blocks");
+    check(kAsyncDiskBudgetBytes == 128ULL * 1024 * 1024,
+          "the async disk high-water RAM budget is 128 MiB");
+
+    // No contiguous-frontier barrier: a high-offset block is pwritten to its
+    // own offset while every earlier byte is still missing. A single slow
+    // connection can never pin the other workers behind it.
+    {
+        Sink sink;
+        DurableProgress written;
+        AsyncDiskWriter writer(-1, sink.fn(), 4096, 8, &written);
+        check(writer.start(), "no-frontier writer starts");
+
+        AsyncDiskWriter::Block *upper = writer.acquire_block();
+        check(upper != nullptr, "upper block acquired");
+        if (upper != nullptr)
+        {
+            std::memset(upper->data.data(), 0x77, 4096);
+            check(writer.enqueue(upper, 5 * 4096, 4096), "an upper block is queued");
+            check(writer.flush_and_stop(), "no-frontier writer drains");
+
+            check(sink.writes.size() == 1 && sink.writes[0].first == 5 * 4096,
+                  "the upper block is written at its own offset while 0..4 are missing");
+            check(written.bytes() == 4096, "only the out-of-order block is durable");
+            check(written.intervals().size() == 1 &&
+                      written.intervals()[0].first == 5 * 4096,
+                  "durable progress records the disjoint interval, not a frontier");
+        }
+    }
 
     // Out-of-order enqueueing from several network-shaped threads.
     {
@@ -1256,7 +1423,7 @@ void test_async_disk_writer()
 
         std::this_thread::sleep_for(std::chrono::milliseconds(60));
         check(!finished.load() && !acquired.load(),
-              "a third acquire waits at the 64 MiB / two-block cap");
+              "a third acquire waits at the two-block backpressure cap");
 
         {
             std::lock_guard<std::mutex> lock(sink.gate_mutex);
@@ -3545,6 +3712,38 @@ void test_plugin_installer()
         return false;
     };
 
+    auto count_in_section = [](const std::string &text, const std::string &section,
+                               const std::string &wanted) {
+        std::string current;
+        int count = 0;
+        for (const std::string &line : split(text, '\n'))
+        {
+            const std::string trimmed = trim(line);
+            if (trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']')
+            {
+                current = to_lower(trim(trimmed.substr(1, trimmed.size() - 2)));
+                continue;
+            }
+            if (current == to_lower(section) && trim(line) == wanted)
+                ++count;
+        }
+        return count;
+    };
+
+    auto expected_sections = [](const std::vector<std::string> &sections,
+                                const std::string &entry) {
+        std::string out;
+        for (const std::string &section : sections)
+            out += "[" + section + "]\n" + entry + "\n";
+        return out;
+    };
+
+    // GoldHEN matches plugins.ini sections both by Title ID and by keyword.
+    // NPXS20001 is the PS4 home screen (SceShellUI); global/default cover
+    // in-game execution. The order below is the order the installer writes.
+    const std::vector<std::string> all_five = {"NPXS20001", "SceShellUI", "ShellUI",
+                                               "global", "default"};
+
     const PluginInstallResult first =
         install_background_plugin_at(source, destination, ini);
     check(first.ok && first.copied, "missing destination is copied");
@@ -3555,13 +3754,22 @@ void test_plugin_installer()
 
     std::string ini_content;
     check(read_text_file(ini, ini_content), "plugins.ini was created");
-    check(ini_content == std::string("[default]\n") + destination + "\n[SceShellUI]\n" +
-                              destination + "\n[ShellUI]\n" + destination + "\n",
-          "plugins.ini lists the plugin once under all three sections");
-    check(section_has_entry(ini_content, "default", destination) &&
-              section_has_entry(ini_content, "SceShellUI", destination) &&
+    check(ini_content == expected_sections(all_five, destination),
+          "plugins.ini lists the plugin once under all five sections");
+    check(ini_content.rfind("[NPXS20001]\n" + destination, 0) == 0,
+          "the home-screen Title ID section comes first");
+    check(section_has_entry(ini_content, "NPXS20001", destination),
+          "fresh plugins.ini covers the NPXS20001 home screen");
+    check(section_has_entry(ini_content, "SceShellUI", destination) &&
               section_has_entry(ini_content, "ShellUI", destination),
-          "fresh plugins.ini covers default and both ShellUI spellings");
+          "fresh plugins.ini covers both ShellUI spellings");
+    check(section_has_entry(ini_content, "global", destination),
+          "fresh plugins.ini covers [global] for in-game execution");
+    check(section_has_entry(ini_content, "default", destination),
+          "fresh plugins.ini covers the [default] fallback");
+    for (const std::string &section : all_five)
+        check(count_in_section(ini_content, section, destination) == 1,
+              "fresh plugins.ini has exactly one entry per target section");
 
     const PluginInstallResult second =
         install_background_plugin_at(source, destination, ini);
@@ -3587,6 +3795,26 @@ void test_plugin_installer()
     check(missing.status.find("missing") != std::string::npos,
           "missing bundled PRX has a clear status line");
 
+    // The real-world case: an existing plugins.ini with comments, unrelated
+    // plugins and a game section. Every line survives byte-for-byte, the
+    // previous file is snapshotted to .bak, and only the missing sections are
+    // appended.
+    const std::string custom_ini = "; my plugins\n[game]\nother.prx  --flag\n# note\n";
+    check(write_text_file(ini, custom_ini), "write a custom plugins.ini");
+    const PluginInstallResult merged_result =
+        install_background_plugin_at(source, destination, ini);
+    check(merged_result.ok, "custom plugins.ini install succeeds");
+    std::string merged_ini;
+    check(read_text_file(ini, merged_ini), "custom plugins.ini readable");
+    check(merged_ini.rfind(custom_ini, 0) == 0,
+          "every existing line and comment is preserved in place");
+    check(merged_ini == custom_ini + expected_sections(all_five, destination),
+          "missing sections are appended after the user's content");
+
+    std::string backup;
+    check(read_text_file(ini + ".bak", backup) && backup == custom_ini,
+          ".bak keeps the previous plugins.ini");
+
     const std::string entry = "/data/GoldHEN/plugins/OribusDM.prx";
 
     auto count_occurrences = [&entry](const std::string &text) {
@@ -3600,77 +3828,108 @@ void test_plugin_installer()
         return count;
     };
 
-
-
-    // Existing entries in all sections are preserved; missing sections are
-    // added exactly once. No section is ever purged.
+    // Existing entries in all target sections are preserved; missing sections
+    // are added exactly once. No section is ever purged.
     const std::string existing_all =
-        "[default]\n" + entry + "\n[game]\n" + entry + "\n[SceShellUI]\n" +
-        entry + "\n";
+        "[NPXS20001]\n" + entry + "\n[default]\n" + entry + "\n[game]\n" + entry +
+        "\n[SceShellUI]\n" + entry + "\n[global]\n" + entry + "\n";
     const std::string migrated = ensure_plugins_ini_entry_all(existing_all, entry);
+    check(section_has_entry(migrated, "NPXS20001", entry),
+          "existing [NPXS20001] entry is preserved");
     check(section_has_entry(migrated, "default", entry),
           "existing [default] entry is preserved");
     check(section_has_entry(migrated, "SceShellUI", entry),
           "existing [SceShellUI] entry is preserved");
+    check(section_has_entry(migrated, "global", entry),
+          "existing [global] entry is preserved");
     check(section_has_entry(migrated, "ShellUI", entry),
           "missing [ShellUI] entry is added");
     check(section_has_entry(migrated, "game", entry),
           "a game-specific entry is left untouched");
-    check(count_occurrences(migrated) == 4,
-          "all three target sections plus the game entry remain");
+    check(count_occurrences(migrated) == 6,
+          "five target sections plus the game entry remain");
     check(ensure_plugins_ini_entry_all(migrated, entry) == migrated,
-          "tri-section registration is idempotent");
+          "five-section registration is idempotent");
 
-    // A file with only [default] keeps it and gains both ShellUI sections.
+    // A file with only [default] keeps it and gains the other four.
     const std::string default_only = "[default]\n" + entry + "\n";
     const std::string default_migrated = ensure_plugins_ini_entry_all(default_only, entry);
     check(default_migrated == std::string("[default]\n") + entry +
-                                  "\n[SceShellUI]\n" + entry + "\n[ShellUI]\n" +
+                                  "\n[NPXS20001]\n" + entry + "\n[SceShellUI]\n" +
+                                  entry + "\n[ShellUI]\n" + entry + "\n[global]\n" +
                                   entry + "\n",
-          "default-only file gains both ShellUI sections");
+          "default-only file gains the other four sections");
+    check(ensure_plugins_ini_entry_all(default_migrated, entry) == default_migrated,
+          "default-only migration is idempotent");
+
+    // A file that already has the home-screen Title ID section keeps its
+    // position and does not gain a duplicate.
+    const std::string title_only = "[NPXS20001]\n" + entry + "\n";
+    const std::string title_migrated = ensure_plugins_ini_entry_all(title_only, entry);
+    check(title_migrated.rfind("[NPXS20001]\n" + entry + "\n", 0) == 0,
+          "the Title ID section stays where the user put it");
+    check(count_in_section(title_migrated, "NPXS20001", entry) == 1,
+          "the Title ID entry is not duplicated");
+    check(count_occurrences(title_migrated) == 5,
+          "the Title ID file gains the other four sections");
+
+    // Case-insensitive section matching, as GoldHEN itself treats them.
+    const std::string lower_title = "[npxs20001]\n" + entry + "\n";
+    const std::string lower_migrated = ensure_plugins_ini_entry_all(lower_title, entry);
+    check(count_in_section(lower_migrated, "npxs20001", entry) == 1,
+          "a lowercase [npxs20001] section is recognised");
 
     // Duplicate entries in one section collapse to one; the other sections
     // are still created.
     const std::string target_dupes = "[SceShellUI]\n" + entry + "\n" + entry + "\n";
     const std::string target_deduped = ensure_plugins_ini_entry_all(target_dupes, entry);
-    check(count_occurrences(target_deduped) == 3,
-          "duplicates collapse while all three sections remain");
-    check(section_has_entry(target_deduped, "default", entry) &&
+    check(count_occurrences(target_deduped) == 5,
+          "duplicates collapse while all five sections remain");
+    check(section_has_entry(target_deduped, "NPXS20001", entry) &&
               section_has_entry(target_deduped, "SceShellUI", entry) &&
-              section_has_entry(target_deduped, "ShellUI", entry),
+              section_has_entry(target_deduped, "ShellUI", entry) &&
+              section_has_entry(target_deduped, "global", entry) &&
+              section_has_entry(target_deduped, "default", entry),
           "duplicate cleanup preserves all target sections");
 
     const std::string with_other = "[game]\nfoo.prx\n";
     const std::string injected = ensure_plugins_ini_entry_all(with_other, entry);
     check(injected.find("[game]\nfoo.prx\n") == 0,
           "existing sections survive injection");
+    check(section_has_entry(injected, "NPXS20001", entry),
+          "missing [NPXS20001] section is appended with the plugin");
     check(section_has_entry(injected, "default", entry),
           "missing [default] section is appended with the plugin");
     check(section_has_entry(injected, "SceShellUI", entry),
           "missing [SceShellUI] section is appended with the plugin");
     check(section_has_entry(injected, "ShellUI", entry),
           "missing [ShellUI] section is appended with the plugin");
+    check(section_has_entry(injected, "global", entry),
+          "missing [global] section is appended with the plugin");
 
     const std::string crlf = "[default]\r\n" + entry + "\r\n";
     const std::string normalised = ensure_plugins_ini_entry_all(crlf, entry);
-    check(normalised == std::string("[default]\n") + entry +
-                              "\n[SceShellUI]\n" + entry + "\n[ShellUI]\n" +
-                              entry + "\n",
-          "CRLF plugins.ini is normalised across all three sections");
+    check(normalised == std::string("[default]\n") + entry + "\n[NPXS20001]\n" + entry +
+                              "\n[SceShellUI]\n" + entry + "\n[ShellUI]\n" + entry +
+                              "\n[global]\n" + entry + "\n",
+          "CRLF plugins.ini is normalised across all five sections");
 
-    const std::string comments = "; keep me\n[default]\n" + entry + "\n# note\nother.prx  --flag\n[game]\n";
+    const std::string comments =
+        "; keep me\n[NPXS20001]\n" + entry + "\n# note\nother.prx  --flag\n[game]\n";
     const std::string commented = ensure_plugins_ini_entry_all(comments, entry);
     check(commented.find("; keep me\n") == 0, "leading comments are preserved");
     check(commented.find("# note\n") != std::string::npos, "inline comments are preserved");
     check(commented.find("other.prx  --flag\n") != std::string::npos,
           "unrelated plugin entries are preserved");
     check(section_has_entry(commented, "default", entry),
-          "commented default entry is preserved");
+          "commented file targets [default]");
     check(section_has_entry(commented, "SceShellUI", entry),
           "commented file targets [SceShellUI]");
     check(section_has_entry(commented, "ShellUI", entry),
           "commented file targets [ShellUI]");
-    check(count_occurrences(commented) == 3,
+    check(section_has_entry(commented, "global", entry),
+          "commented file targets [global]");
+    check(count_occurrences(commented) == 5,
           "commented file has one plugin line per target section");
 
     check(background_plugin_status_text(true, true, false) == "Background Plugin: Active",
@@ -3755,6 +4014,76 @@ void test_prx_host_guard()
           "Oribus rejection token");
     check(std::string(prx_host_verdict_token(PrxHostVerdict::RejectGame)) == "reject-game",
           "game rejection token");
+
+    // ---- v1.0.30 pre-constructor guard state ---------------------------
+    // module_start consults this POD state before .init_array runs, so a
+    // rejected ORBD00001 host never constructs engine/web statics or allocates
+    // the runtime. It must be safe with zero dynamic initialisation.
+    PrxEarlyGuardState state;
+    prx_guard_state_reset(state);
+    check(!prx_guard_state_evaluated(state), "a fresh guard state is not evaluated");
+    check(!prx_guard_state_allows(state), "an unevaluated guard never allows the module");
+    check(!prx_guard_state_must_abort(state),
+          "an unevaluated guard has not decided to abort yet");
+    check(!prx_guard_permits_runtime(state),
+          "an unevaluated guard never authorises the lazy PRX runtime");
+    check(prx_guard_state_verdict(state) == PrxHostVerdict::RejectUnknown,
+          "an unevaluated guard reports reject-unknown");
+
+    PrxHostIdentity shell;
+    shell.process_name = "SceShellUI";
+    shell.title_id = "NPXS20001";
+    prx_guard_state_record(state, shell, classify_prx_host(shell));
+    check(prx_guard_state_evaluated(state), "a recorded verdict is evaluated");
+    check(prx_guard_state_allows(state), "SceShellUI/NPXS20001 is approved");
+    check(!prx_guard_state_must_abort(state), "an approved host never aborts");
+    check(prx_guard_permits_runtime(state),
+          "an approved host authorises the lazily allocated PRX runtime");
+    check(prx_guard_state_verdict(state) == PrxHostVerdict::AllowShellUI,
+          "the recorded allow verdict round-trips");
+    const PrxHostIdentity shell_round = prx_guard_state_identity(state);
+    check(shell_round.process_name == "SceShellUI" && shell_round.title_id == "NPXS20001",
+          "the POD guard state round-trips the host identity");
+
+    // In-game :8080: a game context is approved, not rejected.
+    PrxEarlyGuardState game_state;
+    prx_guard_state_reset(game_state);
+    PrxHostIdentity game_identity;
+    game_identity.process_name = "eboot.bin";
+    game_identity.title_id = "CUSA12345";
+    prx_guard_state_record(game_state, game_identity,
+                           classify_prx_host(game_identity));
+    check(prx_guard_state_allows(game_state),
+          "a game process is approved so the plugin serves :8080 in-game");
+
+    // Reopening the OribusDM .pkg: abort before any CRT construction.
+    PrxEarlyGuardState orbis_state;
+    prx_guard_state_reset(orbis_state);
+    PrxHostIdentity orbis_identity;
+    orbis_identity.process_name = "eboot.bin";
+    orbis_identity.title_id = "ORBD00001";
+    prx_guard_state_record(orbis_state, orbis_identity,
+                           classify_prx_host(orbis_identity));
+    check(prx_guard_state_evaluated(orbis_state), "the ORBD00001 verdict is recorded");
+    check(!prx_guard_state_allows(orbis_state), "ORBD00001 is never approved");
+    check(prx_guard_state_must_abort(orbis_state),
+          "ORBD00001 aborts module_start before CRT init");
+    check(!prx_guard_permits_runtime(orbis_state),
+          "ORBD00001 never allocates the PRX runtime");
+    check(prx_guard_state_verdict(orbis_state) == PrxHostVerdict::RejectOribusApp,
+          "the recorded verdict is the OribusDM rejection");
+
+    // Fixed buffers truncate safely and stay NUL-terminated.
+    PrxEarlyGuardState long_state;
+    prx_guard_state_reset(long_state);
+    PrxHostIdentity long_identity;
+    long_identity.process_name = std::string(200, 'p');
+    long_identity.title_id = std::string(64, 't');
+    prx_guard_state_record(long_state, long_identity, PrxHostVerdict::RejectOribusApp);
+    check(std::strlen(long_state.process_name) == kPrxGuardProcessNameMax - 1,
+          "a long process name is truncated and terminated");
+    check(std::strlen(long_state.title_id) == kPrxGuardTitleIdMax - 1,
+          "a long title id is truncated and terminated");
 }
 
 void test_prx_status_report()
@@ -4165,13 +4494,18 @@ void test_auto_install_settings()
 void test_plugin_buffer_cap()
 {
     printf("[plugin-buffer-cap]\n");
-    check(kAsyncDiskPrxMaxBlocks == 48, "PRX writer pool is 48 blocks");
-    check(kAsyncDiskPrxMaxBlocks * kAsyncDiskBlockSize == 24ULL * 1024 * 1024,
-          "PRX writer pool is exactly 24 MiB");
+    check(kAsyncDiskMaxBlocks == 256, "async writer pool is 256 blocks");
+    check(kAsyncDiskMaxBlocks * kAsyncDiskBlockSize == 128ULL * 1024 * 1024,
+          "the async writer high-water budget is exactly 128 MiB");
+    check(kAsyncDiskPrxMaxBlocks == 256, "the PRX uses the same 256-block ceiling");
+    check(kAsyncDiskPrxMaxBlocks * kAsyncDiskBlockSize == 128ULL * 1024 * 1024,
+          "the PRX high-water budget is exactly 128 MiB");
+    check(kAsyncDiskMaxBlocks >= 8 * static_cast<size_t>(kMaxWorkers),
+          "the queue absorbs several blocks per live stream");
     check(kAsyncDiskPrxMaxBlocks > static_cast<size_t>(kMaxWorkers),
-          "PRX pool still holds one block per live stream");
-    check(async_disk_max_blocks(true) == 48, "plugin mode selects 48 blocks");
-    check(async_disk_max_blocks(false) == 128, "standalone mode keeps 128 blocks");
+          "the PRX pool still holds more than one block per live stream");
+    check(async_disk_max_blocks(true) == 256, "plugin mode selects 256 blocks");
+    check(async_disk_max_blocks(false) == 256, "standalone mode selects 256 blocks");
 }
 
 } // namespace
@@ -4198,6 +4532,7 @@ int main(int argc, char **argv)
     test_storage_fallback();
     test_ps4_statfs_abi();
     test_hedge_policy();
+    test_standby_pool();
     test_range_scheduler();
     test_range_state();
     test_link_latch();
