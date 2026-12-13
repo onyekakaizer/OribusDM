@@ -93,6 +93,10 @@ FileListing list_saved_files(const std::string &directory,
         if (name == "." || name == "..")
             continue;
 
+        // v1.0.32: never surface internal dotfiles or incomplete temporaries.
+        if (saved_file_is_hidden(name))
+            continue;
+
         const std::string path = path_join(directory, name);
         struct stat info;
         if (stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode))

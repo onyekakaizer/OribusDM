@@ -1,12 +1,14 @@
 /* OribusDM - PS4 download manager
  * standby_pool.hpp - pre-warmed standby TLS connections for slow-stream rotation.
  *
- * v1.0.30 keeps four extra libSceHttp connections already TLS-handshaked and
+ * v1.0.32 keeps EIGHT extra libSceHttp connections already TLS-handshaked and
  * idle next to the 24 active download workers. When the monitor notices that a
- * worker's rolling 2 s rate fell below 35% of the active cohort median (a CDN
+ * worker's rolling 750 ms rate fell below 45% of the active cohort median (a CDN
  * edge throttling that one flow), a reserve takes over the stalled chunk
  * immediately through a warm connection instead of paying the 150-400 ms
- * TLS/TCP handshake first.
+ * TLS/TCP handshake first. The warm-up uses a HEAD request (never a
+ * `Range: bytes=0-0` GET) so a CDN's per-range rate limiter is not tripped
+ * before the transfer even starts.
  *
  * This header is the pure bookkeeping: what is warm, for which URL, how old it
  * is, which one to hand out, and when an idle connection has gone stale. The
@@ -27,9 +29,10 @@
 
 namespace oribus {
 
-// Four standby sockets: one per reserve slot, so several throttled CDN streams
-// can be replaced in the same monitor tick.
-constexpr int kStandbySocketCount = 4;
+// Eight standby sockets: double the four reserve workers, so a rotation burst
+// always has a warm socket ready and the endgame tail racers can draw from the
+// same pool. v1.0.30 had four; v1.0.32 doubles it for sub-second eviction.
+constexpr int kStandbySocketCount = 8;
 
 // An idle keep-alive connection is only usable while the CDN keeps it open.
 // 30 s is conservative (most edges close an idle flow after ~60 s); anything
@@ -41,6 +44,11 @@ constexpr uint32_t kStandbyMaxIdleMs = 30000;
 // rejects handshake bursts with 0x804101C9 (SCE_HTTP_ERROR_BUSY).
 constexpr uint32_t kStandbyFirstWarmDelayMs = 250;
 constexpr uint32_t kStandbyWarmGapMs = 120;
+
+// A HEAD warm-up is cheap and rate-limiter friendly, but eight TLS handshakes
+// still belong in a burst of their own rather than on top of the first ranged
+// requests.
+constexpr uint32_t kStandbyHeadWarmupMs = 120;
 
 struct StandbySocket
 {

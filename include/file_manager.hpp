@@ -5,8 +5,11 @@
  * on a workstation and carries no dependency on the download engine.
  *
  * Listing rules:
- *   - every regular file in the folder is listed (only "." and ".." are
- *     skipped), so leftovers from older sessions can always be cleaned up;
+ *   - internal dotfiles (.oribusdm.lock, .oribusdm_prx.log,
+ *     .oribusdm_inject.log, ...) and incomplete "<file>.part" temporaries are
+ *     NEVER listed; they are implementation detail, not installable files;
+ *   - every other regular file in the folder is listed, so leftovers from older
+ *     sessions can always be cleaned up;
  *   - a "<file>.state" sidecar is hidden while "<file>" exists, because it is
  *     bookkeeping for that download;
  *   - an orphaned "<file>.state" (its payload is gone) is surfaced so the user
@@ -19,6 +22,8 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#include "oribus.hpp"
 
 namespace oribus {
 
@@ -69,6 +74,16 @@ struct FileListing
     bool ok = false;
     std::string error;
 };
+
+// v1.0.32: entries that must never appear in SAVED FILES / GET /api/files.
+// Internal dotfiles and incomplete .part temporaries are hidden; a finished
+// payload (including a `.pkg`) is shown.
+inline bool saved_file_is_hidden(const std::string &name)
+{
+    if (name.empty() || name[0] == '.')
+        return true;
+    return ends_with_ci(name, ".part");
+}
 
 // Reject anything that could escape the save directory: "", ".", "..",
 // absolute paths, separators, control bytes.

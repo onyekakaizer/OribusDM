@@ -45,7 +45,7 @@ const std::string g_user_agent =
 constexpr size_t kSslPoolSize  = 8 * 1024 * 1024;    // 8 MiB
 constexpr size_t kHttpPoolSize = 64 * 1024 * 1024;   // 64 MiB
 constexpr size_t kNetPoolSize  = 64 * 1024;          // 64 KiB
-constexpr int    kMaxRedirects = 5;
+constexpr int    kMaxRedirects = kHttpMaxRedirects;
 constexpr int    kHeaderModeAdd = 0;   // ORBIS_HTTP_ADDREQ_FLAG_ADD
 
 // Socket receive timeout hint, in microseconds. 60 s is generous for a slow CDN
@@ -810,8 +810,7 @@ int HttpClient::prewarm_standby(const std::string &url, const HttpAuth &auth, in
         return 0;
 
     int warmed = 0;
-    bool &prewarming = thread_prewarming();
-    prewarming = true;
+    KeepAliveTracker &tracker = thread_connection();
 
     for (int index = 0; index < count; ++index)
     {
@@ -820,38 +819,49 @@ int HttpClient::prewarm_standby(const std::string &url, const HttpAuth &auth, in
         if (!HttpClient::ready())
             break;
 
-        // A one-byte ranged GET does the TCP connect and the full TLS
-        // handshake, leaves the connection in keep-alive state and costs the
-        // CDN a single byte. allow_standby=false: this thread must create its
-        // own connection, never consume the pool it is filling.
-        const DataSink sink = [](const uint8_t *, size_t) { return true; };
+        // v1.0.32: warm with a HEAD request, not a `Range: bytes=0-0` GET. The
+        // TCP connect and the full TLS handshake happen exactly the same way,
+        // but a CDN's per-range rate limiter is never tripped before the real
+        // transfer starts. The connection is left in keep-alive state and
+        // parked in the standby pool.
+        Session session;
         int status = 0;
-        uint64_t bytes = 0;
+        std::string headers;
+        std::string final_url;
         std::string error;
-        bool range_dropped = false;
-        std::string content_type;
-        bool length_known = false;
-        uint64_t length = 0;
 
-        const bool ok = fetch_with_standby(url, 0, 0, sink, cancelled, &status, &bytes,
-                                           &error, auth, &range_dropped, &content_type,
-                                           &length_known, &length, false);
-        if (!ok || status != 206)
+        const OpenRequestResult opened =
+            open_request(url, true, false, 0, -1, session, status, headers, final_url,
+                         error, auth, &tracker, false);
+        session.close();
+
+        if (opened != OpenRequestResult::Ok || status < 200 || status >= 300 ||
+            !tracker.has_connection())
         {
-            ORIBUS_LOG_INFO("[standby] warmup stopped at %d/%d (%s)", warmed, count,
-                            error.empty() ? "no 206 response" : error.c_str());
+            const std::string reason = error.empty() ? std::string() : (": " + error);
+            ORIBUS_LOG_INFO("[standby] HEAD warm-up stopped at %d/%d (status %d%s)",
+                            warmed, count, status, reason.c_str());
             break;
         }
 
-        KeepAliveTracker &tracker = thread_connection();
-        const int conn = tracker.has_connection() ? tracker.detach() : -1;
+        // A peer that announces Connection: close cannot be pooled.
+        if (contains_ci(header_value(headers, "connection"), "close"))
+        {
+            discard_tracked_connection(tracker);
+            break;
+        }
+
+        // The probe may have followed a redirect; pool the resolved URL the
+        // workers actually request.
+        const std::string pool_url = final_url.empty() ? url : final_url;
+        const int conn = tracker.detach();
         if (conn <= 0)
             break;
 
         bool stored = false;
         {
             std::lock_guard<std::mutex> guard(standby_pool_mutex());
-            stored = standby_pool().add(conn, url, now_ms());
+            stored = standby_pool().add(conn, pool_url, now_ms());
         }
         if (!stored)
         {
@@ -860,16 +870,31 @@ int HttpClient::prewarm_standby(const std::string &url, const HttpAuth &auth, in
         }
 
         ++warmed;
-        boot_log_note("[standby] warm connection %d/%d ready", warmed, count);
-        ORIBUS_LOG_INFO("[standby] warm connection %d/%d ready", warmed, count);
+        boot_log_note("[standby] HEAD-warmed connection %d/%d ready", warmed, count);
+        ORIBUS_LOG_INFO("[standby] HEAD-warmed connection %d/%d ready", warmed, count);
 
         if (index + 1 < count && HttpClient::ready())
             sceKernelUsleep(kStandbyWarmGapMs * 1000);
     }
 
-    prewarming = false;
     HttpClient::release_thread_connection();
     return warmed;
+}
+
+void HttpClient::set_streaming_stall_timeout(bool streaming)
+{
+    if (!g_initialized.load() || g_template_id <= 0)
+        return;
+
+    const uint32_t usec = streaming ? kStallRecvTimeoutUsec : kRecvTimeoutUsec;
+    const int32_t rc = set_recv_timeout(g_template_id, usec);
+    if (rc != 0)
+    {
+        // A rejected hint is not fatal: the previous timeout stays in force.
+        ORIBUS_LOG_WARN("[net] sceHttpSetRecvTimeOut(%u) rc=0x%08X (streaming=%d)",
+                        static_cast<unsigned>(usec), static_cast<unsigned>(rc),
+                        streaming ? 1 : 0);
+    }
 }
 
 int HttpClient::standby_available(const std::string &url)

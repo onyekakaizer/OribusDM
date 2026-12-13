@@ -79,7 +79,7 @@ constexpr int kMaxVisibleRows = 8;
 
 // The 8x8 console font is ASCII-only, so the web UI's em dash becomes " - ".
 constexpr const char *kLinkExpiredConsole =
-    "Link expired (progress saved) - paste a new link in Refresh Link on your PC or phone";
+    "Link expired - refresh URL to resume (progress saved; Refresh Link on your PC or phone)";
 
 // Live token expiry while streams are still draining: the job stays Downloading
 // for a grace window, so the TV must point at the :8080 hot-refresh field.

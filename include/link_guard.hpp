@@ -18,6 +18,17 @@
 namespace oribus {
 
 // Statuses that mean "this session link is no longer valid".
+// v1.0.32: a single 401/403/410 (or HTML error page) must not abort a large
+// download - CDN edges occasionally answer one request with an expired-token
+// page. Three consecutive fresh responses are definitive, so the job moves to
+// the existing LinkExpired/refresh flow and keeps its .part bitmap on disk.
+constexpr int kLinkExpiryStrikes = 3;
+
+inline bool link_expiry_strike_latches(int strikes)
+{
+    return strikes >= kLinkExpiryStrikes;
+}
+
 inline bool http_status_is_link_expired(int status)
 {
     return status == 401 || status == 403 || status == 410;

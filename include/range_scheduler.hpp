@@ -39,20 +39,26 @@
 namespace oribus {
 
 // A worker only steals a meaningful tail; below this it is not worth the
-// request setup. 512 KiB (down from 2 MiB in v1.0.20) is exactly one full
-// lock-free write-coalescer flush, so finished workers keep bisecting almost to
-// the last byte instead of parking next to a sub-2 MiB tail.
+// request setup. 512 KiB is exactly one full lock-free write-coalescer flush,
+// so finished workers keep bisecting almost to the last byte.
 constexpr uint64_t kStealMinBytes = 512ULL * 1024;
 
-// Hedged straggler replacement is still only worth a fresh connection with at
-// least 2 MiB to cover; the 512 KiB steal floor is deliberately lower.
-constexpr uint64_t kHedgeMinBytes = 2ULL * 1024 * 1024;
+// v1.0.32: a stalled chunk is bisected down to 512 KiB (was 4 MiB). A fast
+// worker can therefore split any remaining slice all the way into the final
+// megabyte instead of leaving a slow tail stream to finish it alone.
+constexpr uint64_t kSlowStreamMinBytes = 512ULL * 1024;
 
-// Tail duplication: once the whole job has less than this left and no idle
-// worker can bisect anything, up to kTailRaceMaxRacers sockets race the largest
-// remaining range and only the first one to deliver commits progress.
-constexpr uint64_t kTailRaceRemainingBytes = 16ULL * 1024 * 1024;
-constexpr int kTailRaceMaxRacers = 4;
+// A reserve that cannot bisect (the chunk is smaller than one flush) falls back
+// to the probing hand-over path.
+constexpr uint64_t kHedgeMinBytes = 512ULL * 1024;
+
+// Endgame speculation: once the whole job has <= 32 MiB left and no idle worker
+// can bisect anything, up to kEndgameMaxRacers duplicate workers race the
+// remaining tail ranges through pre-warmed standby sockets; only the first one
+// to deliver commits and every duplicate is cancelled by the moved boundary.
+constexpr uint64_t kTailRaceRemainingBytes = 32ULL * 1024 * 1024;
+constexpr int kEndgameMaxRacers = 3;
+constexpr int kTailRaceMaxRacers = kEndgameMaxRacers + 1;   // victim + 3 racers
 
 // Reserve hedge pool: the last kReserveSlots slots never tile the file on a
 // fresh plan; they exist to race a slow primary's socket. Four reserves let
@@ -65,27 +71,26 @@ static_assert(kFirstReserveSlot == 24 && kLastReserveSlot == 27,
 //----------------------------------------------------------------------------
 // Straggler / slow-stream policy
 //----------------------------------------------------------------------------
-// The monitor samples each live worker's position and keeps a rolling 2 s speed
-// window. v1.0.30 replaces the old "60% of the pool average" rule with "below
-// 35% of the active cohort MEDIAN": an average is dragged down by the throttled
-// flows themselves (and by the many short claims at the end of a download),
-// which hid exactly the streams rotation is meant to catch. The median is the
-// behaviour of the healthy majority, so 35% of it is a real outlier.
+// v1.0.32: judge each worker over the last 750 ms and evict below 45% of the
+// active cohort MEDIAN. The shorter window notices a throttled edge in under a
+// second (the old 2 s window let a 3-4 s valley through), and the 45% floor
+// replaces flows that are clearly degraded instead of waiting for a collapse.
 //
-// A rotation only happens when the stalled chunk still has at least
-// kSlowStreamMinBytes (4 MiB) left, so bisecting it leaves both halves worth a
-// connection. A reserve that cannot bisect falls back to the probing hand-over
-// path (kHedgeMinBytes = 2 MiB) and, if that probe fails, the pool is parked for
-// 2 seconds; a 401/403/410 latches job.link_expired immediately (see
-// http_status_is_link_expired()).
+// Evictions are staggered: at most kEvictionMaxPerTick (2) per 250 ms monitor
+// tick, so a CDN burst limiter never sees four standby swaps at once.
+//
+// A reserve that cannot bisect falls back to the probing hand-over path and, if
+// that probe fails, the pool is parked for 2 seconds; three consecutive
+// 401/403/410 (or HTML) responses latch job.link_expired (see
+// kLinkExpiryStrikes in idm_engine.cpp).
 constexpr uint32_t kHedgeWarmupMs    = 2000;
-constexpr uint32_t kWorkerSpeedWindowMs = 2000;
-constexpr double   kStragglerRatio   = 0.35;
+constexpr uint32_t kWorkerSpeedWindowMs = 750;
+constexpr double   kStragglerRatio   = 0.45;
 constexpr uint32_t kHedgeCooldownMs  = 2000;
 
-// v1.0.30: minimum remaining bytes a stalled chunk needs before a warm standby
-// bisects it instead of racing it.
-constexpr uint64_t kSlowStreamMinBytes = 4ULL * 1024 * 1024;
+// Staggered eviction budget (one monitor tick is 250 ms).
+constexpr uint32_t kMonitorTickMs    = 250;
+constexpr int      kEvictionMaxPerTick = 2;
 
 inline bool hedge_slot_is_reserve(int slot)
 {
@@ -114,7 +119,7 @@ inline double cohort_median(const double *values, int count)
     return (sorted[static_cast<size_t>(middle - 1)] + sorted[static_cast<size_t>(middle)]) / 2.0;
 }
 
-// "Slower than 35% of the active cohort median": a worker at exactly the
+// "Slower than 45% of the active cohort median": a worker at exactly the
 // threshold is kept, so only genuinely throttled streams are rotated.
 inline bool hedge_is_straggler(double worker_bps, double pool_reference_bps)
 {
@@ -128,8 +133,8 @@ inline bool hedge_is_candidate(bool window_ready, uint64_t remaining, double wor
            hedge_is_straggler(worker_bps, pool_reference_bps);
 }
 
-// v1.0.30 warm-standby rotation: a live stream below 35% of the cohort median
-// with at least 4 MiB still to read is replaced immediately by a pre-warmed
+// v1.0.32 warm-standby rotation: a live stream below 45% of the cohort median
+// with at least 512 KiB still to read is replaced immediately by a pre-warmed
 // standby socket and its stalled chunk is bisected so no transfer slot idles.
 inline bool standby_rotation_candidate(bool window_ready, uint64_t remaining,
                                        double worker_bps, double cohort_median_bps)
@@ -139,13 +144,15 @@ inline bool standby_rotation_candidate(bool window_ready, uint64_t remaining,
            hedge_is_straggler(worker_bps, cohort_median_bps);
 }
 
-// An idle worker may only join the tail race while the whole job is small and
-// the link has not been latched. The engine checks this before calling
-// tail_race_victim()/launch_racer().
+// An idle worker may only join the tail race while the whole job is <= 32 MiB
+// and the link has not been latched. The engine checks this before calling
+// tail_race_victim()/launch_racer(). Exactly 32 MiB still qualifies, so a large
+// .pkg enters endgame speculation as soon as the last 32 MiB is all that is
+// left instead of alternating 0 B/s and 4-5 MB/s in the final percent.
 inline bool tail_race_window(bool link_expired, uint64_t total_remaining)
 {
     return !link_expired && total_remaining > 0 &&
-           total_remaining < kTailRaceRemainingBytes;
+           total_remaining <= kTailRaceRemainingBytes;
 }
 
 inline uint64_t hedge_cooldown_deadline(uint64_t now)

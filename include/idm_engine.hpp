@@ -51,8 +51,21 @@ inline const char *job_state_name(JobState state)
     return "Unknown";
 }
 
-bool job_state_is_active(JobState state);
-bool job_state_is_finished(JobState state);
+// Header-inline so the host suite can assert the LinkExpired contract without
+// linking the console engine.
+inline bool job_state_is_active(JobState state)
+{
+    return state == JobState::Probing || state == JobState::Downloading ||
+           state == JobState::Extracting;
+}
+
+inline bool job_state_is_finished(JobState state)
+{
+    // LinkExpired is intentionally NOT finished: it still owns resumable bytes
+    // on disk and must survive [R2] "clear finished" / clear_finished().
+    return state == JobState::Completed || state == JobState::Failed ||
+           state == JobState::Cancelled;
+}
 
 // Job states that accept a live signed-URL rotation. Downloading is swapped in
 // place; LinkExpired is re-queued with its saved ranges untouched. Probing is

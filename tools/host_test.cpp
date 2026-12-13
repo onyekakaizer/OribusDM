@@ -18,12 +18,14 @@
 #include "download_state.hpp"
 #include "file_manager.hpp"
 #include "hot_refresh.hpp"
+#include "http_client.hpp"
 #include "http_keepalive.hpp"
 #include "http_request_framer.hpp"
 #include "job_locks.hpp"
 #include "job_status_json.hpp"
 #include "http_util.hpp"
 #include "inject_log.hpp"
+#include "idm_engine.hpp"
 #include "install_api.hpp"
 #include "link_guard.hpp"
 #include "log_tail.hpp"
@@ -36,6 +38,7 @@
 #include "range_scheduler.hpp"
 #include "shellui_injector.hpp"
 #include "single_instance.hpp"
+#include "speed_meter.hpp"
 #include "standby_pool.hpp"
 #include "storage_diag.hpp"
 #include "storage_display.hpp"
@@ -399,6 +402,9 @@ void test_saved_files()
     check(write_text_file(dir + "/gone.pkg.state", "ORIBUSDM-STATE 1\n"), "orphan sidecar written");
     check(write_text_file(dir + "/oribusdm.log", "log\n"), "log written");
     check(write_text_file(dir + "/.hidden", "x"), "dotfile written");
+    check(write_text_file(dir + "/.oribusdm_inject.log", "stage=find_pid ok=1\n"),
+          "internal dotfile written");
+    check(write_text_file(dir + "/partial.pkg.part", "x"), "incomplete .part written");
     check(make_dirs(dir + "/subdir"), "subdirectory created");
 
     const std::vector<std::string> active = {"pack.zip"};
@@ -412,6 +418,7 @@ void test_saved_files()
     bool has_orphan = false;
     bool has_log = false;
     bool has_hidden = false;
+    bool has_part = false;
     bool saw_paired = false;
     bool saw_subdir = false;
 
@@ -441,8 +448,10 @@ void test_saved_files()
             saw_paired = true;
         if (file.name == "oribusdm.log")
             has_log = true;
-        if (file.name == ".hidden")
+        if (file.name == ".hidden" || file.name == ".oribusdm_inject.log")
             has_hidden = true;
+        if (file.name == "partial.pkg.part")
+            has_part = true;
         if (file.name == "subdir")
             saw_subdir = true;
     }
@@ -451,7 +460,13 @@ void test_saved_files()
     check(!saw_paired, "paired .state hidden while its payload exists");
     check(has_orphan, "orphaned .state surfaced so it can be deleted");
     check(has_log, "every regular file is listed (application log included)");
-    check(has_hidden, "dotfiles are regular files and are listed");
+    check(!has_hidden, "internal dotfiles are hidden from saved files");
+    check(!has_part, "incomplete .part temporaries are hidden");
+    check(saved_file_is_hidden(".oribusdm.lock") &&
+              saved_file_is_hidden(".oribusdm_prx.log") &&
+              saved_file_is_hidden("Game.pkg.part") &&
+              !saved_file_is_hidden("Game.pkg") && !saved_file_is_hidden("pack.zip"),
+          "the hidden-file rule matches dotfiles and .part only");
     check(!saw_subdir, "directories are not listed");
 
     // Path traversal and malformed names are refused.
@@ -1031,14 +1046,16 @@ void test_hedge_policy()
     check(hedge_warmup_elapsed(7000, 2000), "warmup is measured from the job start");
     check(!hedge_warmup_elapsed(1000, 2000), "a clock that went backwards is not ready");
 
-    // 35% of the per-worker rolling 2-second cohort MEDIAN.
-    check(kWorkerSpeedWindowMs == 2000, "per-worker speed window is 2 seconds");
-    check(kStragglerRatio == 0.35, "rotation threshold is 35% of the cohort median");
+    // v1.0.32: 45% of the per-worker rolling 750 ms cohort MEDIAN.
+    check(kWorkerSpeedWindowMs == 750, "per-worker speed window is 750 ms");
+    check(kStragglerRatio == 0.45, "rotation threshold is 45% of the cohort median");
+    check(kMonitorTickMs == 250, "the monitor ticks every 250 ms");
+    check(kEvictionMaxPerTick == 2, "at most two evictions per 250 ms tick");
     const double pool = 10.0 * static_cast<double>(mib);
-    check(hedge_is_straggler(3.4 * static_cast<double>(mib), pool),
-          "a stream at 34% of the median is a straggler");
-    check(!hedge_is_straggler(3.5 * static_cast<double>(mib), pool),
-          "a stream at exactly 35% is kept");
+    check(hedge_is_straggler(4.4 * static_cast<double>(mib), pool),
+          "a stream at 44% of the median is a straggler");
+    check(!hedge_is_straggler(4.5 * static_cast<double>(mib), pool),
+          "a stream at exactly 45% is kept");
     check(!hedge_is_straggler(8.0 * static_cast<double>(mib), pool),
           "a stream above the threshold is kept");
 
@@ -1052,42 +1069,159 @@ void test_hedge_policy()
     const double single[] = {7.5};
     check(cohort_median(single, 1) == 7.5, "a cohort of one returns that sample");
 
-    check(kHedgeMinBytes == 2 * mib, "hedge replacement still needs 2 MiB");
-    check(hedge_is_candidate(true, 2 * mib, 1.0 * static_cast<double>(mib), pool),
-          "a slow window with 2 MiB left is replaceable");
-    check(!hedge_is_candidate(false, 2 * mib, 1.0 * static_cast<double>(mib), pool),
+    check(kHedgeMinBytes == 512 * 1024, "the hand-over probe needs 512 KiB");
+    check(hedge_is_candidate(true, 512 * 1024, 1.0 * static_cast<double>(mib), pool),
+          "a slow window with 512 KiB left is replaceable");
+    check(!hedge_is_candidate(false, 512 * 1024, 1.0 * static_cast<double>(mib), pool),
           "a worker without a full window is never judged");
-    check(!hedge_is_candidate(true, 2 * mib - 1, 1.0 * static_cast<double>(mib), pool),
-          "below 2 MiB remaining there is nothing worth replacing");
-    check(!hedge_is_candidate(true, kStealMinBytes, 1.0 * static_cast<double>(mib), pool),
-          "a 512 KiB tail is raced, not hedged");
+    check(!hedge_is_candidate(true, 512 * 1024 - 1, 1.0 * static_cast<double>(mib), pool),
+          "below 512 KiB remaining there is nothing worth replacing");
 
-    // v1.0.30 warm-standby rotation needs a 4 MiB stalled chunk to bisect.
-    check(kSlowStreamMinBytes == 4 * mib, "standby bisection needs 4 MiB");
-    check(standby_rotation_candidate(true, 4 * mib, 1.0 * static_cast<double>(mib), pool),
-          "a 10% stream with 4 MiB left rotates a warm standby in");
-    check(!standby_rotation_candidate(true, 4 * mib - 1, 1.0 * static_cast<double>(mib), pool),
-          "below 4 MiB the tail is raced instead of bisected");
+    // v1.0.32: a stalled chunk is bisected down to 512 KiB.
+    check(kSlowStreamMinBytes == 512 * 1024, "standby bisection needs only 512 KiB");
+    check(standby_rotation_candidate(true, 512 * 1024, 1.0 * static_cast<double>(mib), pool),
+          "a 10% stream with 512 KiB left rotates a warm standby in");
+    check(!standby_rotation_candidate(true, 512 * 1024 - 1, 1.0 * static_cast<double>(mib), pool),
+          "below 512 KiB the tail is raced instead of bisected");
     check(!standby_rotation_candidate(false, 64 * mib, 1.0 * static_cast<double>(mib), pool),
-          "a stream without a full 2 s window is never rotated");
-    check(!standby_rotation_candidate(true, 64 * mib, 3.5 * static_cast<double>(mib), pool),
-          "a stream at the 35% threshold is kept");
+          "a stream without a full 750 ms window is never rotated");
+    check(!standby_rotation_candidate(true, 64 * mib, 4.5 * static_cast<double>(mib), pool),
+          "a stream at the 45% threshold is kept");
     check(!standby_rotation_candidate(true, 64 * mib, 1.0 * static_cast<double>(mib), 0.5),
           "no rotation when the cohort median is not measurable");
 
-    // 2 s cooldown after a failed probe, single-strike latch on 401/403/410.
+    // 2 s cooldown after a failed probe; the third 401/403/410 latches.
     check(kHedgeCooldownMs == 2000, "failed-probe cooldown is 2 seconds");
     check(hedge_cooldown_deadline(1000) == 3000, "cooldown deadline is now + 2 s");
     check(hedge_probe_outcome(500, false) == HedgeProbeOutcome::Cooldown,
           "a 500 parks the hedge pool");
     check(hedge_probe_outcome(401, false) == HedgeProbeOutcome::LatchLinkExpired,
-          "401 latches immediately (single strike)");
+          "401 is an expiry signal");
     check(hedge_probe_outcome(403, false) == HedgeProbeOutcome::LatchLinkExpired,
-          "403 latches immediately (single strike)");
+          "403 is an expiry signal");
     check(hedge_probe_outcome(410, false) == HedgeProbeOutcome::LatchLinkExpired,
-          "410 latches immediately (single strike)");
+          "410 is an expiry signal");
     check(hedge_probe_outcome(200, true) == HedgeProbeOutcome::LatchLinkExpired,
-          "an HTML/short 200 payload invalidates saved progress");
+          "an HTML/short 200 payload is an expiry signal");
+    check(link_expiry_strike_latches(3) && !link_expiry_strike_latches(2) &&
+              kLinkExpiryStrikes == 3,
+          "three consecutive expiry strikes latch the refresh flow");
+}
+
+void test_speed_meter()
+{
+    printf("[speed-meter]\n");
+    const uint64_t mib = 1024 * 1024;
+
+    check(kSpeedWindowMs == 1000, "the raw speed window is exactly one second");
+
+    // Constant 4 MiB/s: 1 MiB per 250 ms tick.
+    RawSpeedMeter meter;
+    check(meter.observe(0, 0) == 0.0, "the first sample has no history");
+    meter.observe(250, mib);
+    meter.observe(500, 2 * mib);
+    meter.observe(750, 3 * mib);
+    const double at_one_second = meter.observe(1000, 4 * mib);
+    check(std::fabs(at_one_second - 4.0 * static_cast<double>(mib)) < 1.0,
+          "one second of 4 MiB reports exactly 4 MiB/s");
+    check(at_one_second == meter.last_speed(), "the meter exposes its last raw value");
+
+    // A rotation/scheduler pause inside the window must not zero the readout:
+    // the fixed one-second delta still sees the bytes from before the pause.
+    meter.observe(1250, 4 * mib);   // no bytes for 250 ms
+    const double after_pause = meter.observe(1500, 5 * mib);
+    check(std::fabs(after_pause - 3.0 * static_cast<double>(mib)) < 1.0,
+          "a mid-window pause reports the true one-second delta, never 0 B/s");
+
+    // No EMA: a burst is reported raw, and once a full second of silence has
+    // passed the honest value is zero.
+    RawSpeedMeter burst;
+    burst.observe(0, 0);
+    const double raw_burst = burst.observe(1000, 8 * mib);
+    check(std::fabs(raw_burst - 8.0 * static_cast<double>(mib)) < 1.0,
+          "an 8 MiB burst is reported as 8 MiB/s, not smoothed");
+
+    RawSpeedMeter idle;
+    idle.observe(0, 4 * mib);
+    idle.observe(1000, 4 * mib);
+    check(idle.observe(2000, 4 * mib) == 0.0,
+          "a genuinely silent second reads 0 B/s");
+
+    // A counter reset (job restart) must not produce a negative or huge value.
+    RawSpeedMeter reset;
+    reset.observe(0, 100 * mib);
+    reset.observe(100, 110 * mib);
+    const double after_reset = reset.observe(200, 1 * mib);
+    check(after_reset >= 0.0, "a counter reset never reports a negative speed");
+
+    // The receive counter is a plain relaxed atomic incremented from every
+    // worker; the meter's delta must match its total.
+    std::atomic<uint64_t> counter{0};
+    std::vector<std::thread> workers;
+    for (int worker = 0; worker < 4; ++worker)
+    {
+        workers.emplace_back([&counter]() {
+            for (int chunk = 0; chunk < 1000; ++chunk)
+                counter.fetch_add(1024, std::memory_order_relaxed);
+        });
+    }
+    for (auto &worker : workers)
+        worker.join();
+
+    check(counter.load() == 4u * 1000u * 1024u,
+          "the atomic receive counter sums every chunk without a lock");
+    RawSpeedMeter atomic_meter;
+    atomic_meter.observe(0, 0);
+    const double atomic_speed = atomic_meter.observe(1000, counter.load());
+    check(std::fabs(atomic_speed - static_cast<double>(counter.load())) < 1.0,
+          "the meter reports the raw atomic delta over the one-second window");
+}
+
+void test_link_expiry_policy()
+{
+    printf("[link-expiry]\n");
+
+    check(kLinkExpiryStrikes == 3, "three consecutive strikes trip expiration");
+    check(!link_expiry_strike_latches(0) && !link_expiry_strike_latches(1) &&
+              !link_expiry_strike_latches(2),
+          "one or two expiry responses retry instead of aborting");
+    check(link_expiry_strike_latches(3) && link_expiry_strike_latches(4),
+          "the third back-to-back strike moves to LinkExpired");
+
+    check(http_status_is_link_expired(401), "401 is an expiry status");
+    check(http_status_is_link_expired(403), "403 is an expiry status");
+    check(http_status_is_link_expired(410), "410 is an expiry status");
+    check(!http_status_is_link_expired(404), "404 is not a signed-URL expiry");
+    check(!http_status_is_link_expired(429), "429 is throttle handling, not expiry");
+    check(!http_status_is_link_expired(500), "500 is a transient server error");
+    check(!http_status_is_link_expired(206), "206 is healthy");
+
+    check(is_html_for_binary("text/html; charset=utf-8", "https://cdn.example/game.pkg"),
+          "an HTML page served for a .pkg is an expiry signal");
+    check(!is_html_for_binary("application/octet-stream", "https://cdn.example/game.pkg"),
+          "a binary payload is not an expiry signal");
+
+    check(std::string(job_state_name(JobState::LinkExpired)) == "Link expired",
+          "the resumable state is Link expired");
+    check(job_state_allows_hot_refresh(JobState::LinkExpired),
+          "a LinkExpired job accepts the refresh-URL flow");
+    check(!job_state_is_finished(JobState::LinkExpired),
+          "LinkExpired keeps its .part file and bitmap");
+}
+
+void test_transport_tuning()
+{
+    printf("[transport-tuning]\n");
+
+    check(kReceiveWindowBytes == 512 * 1024,
+          "the per-connection receive window is 512 KiB");
+    check(kStallRecvTimeoutUsec == 800 * 1000,
+          "the streaming stall timeout is 800 ms");
+    check(kHttpMaxRedirects == 5,
+          "Range requests follow up to five CDN edge redirects");
+    check(kStandbySocketCount == 8, "eight pre-warmed standby sockets");
+    check(kStandbyHeadWarmupMs == 120, "HEAD warm-ups are spaced 120 ms apart");
+    check(kSpeedWindowMs == 1000, "speed telemetry is a fixed one-second window");
 }
 
 void test_standby_pool()
@@ -1095,13 +1229,13 @@ void test_standby_pool()
     printf("[standby-pool]\n");
     const uint64_t mib = 1024 * 1024;
 
-    check(kStandbySocketCount == 4, "four standby sockets alongside 24 workers");
+    check(kStandbySocketCount == 8, "eight standby sockets alongside 24 workers");
     check(kStandbyMaxIdleMs == 30000, "an idle standby socket expires after 30 s");
     check(kStandbyFirstWarmDelayMs == 250, "warm-up starts after the primaries");
     check(kStandbyWarmGapMs == 120, "warm handshakes are spaced out");
 
     StandbyPool pool;
-    check(pool.capacity() == 4, "the pool is capped at four sockets");
+    check(pool.capacity() == 8, "the pool is capped at eight sockets");
     check(pool.empty() && !pool.full(), "a fresh pool is empty");
     check(pool.add(101, "https://cdn.example/a.pkg", 1000), "first warm socket added");
     check(pool.add(102, "https://cdn.example/a.pkg", 1100), "second warm socket added");
@@ -1120,12 +1254,12 @@ void test_standby_pool()
     check(pool.take("https://cdn.example/a.pkg", 1700) == 101,
           "the older matching socket is still usable");
 
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 8; ++i)
         check(pool.add(200 + i, "https://cdn.example/c.pkg", 2000),
-              "the pool accepts up to four sockets");
+              "the pool accepts up to eight sockets");
     check(pool.full(), "the pool reports full");
     check(!pool.add(299, "https://cdn.example/c.pkg", 2000),
-          "a fifth standby socket is refused");
+          "a ninth standby socket is refused");
 
     // Stale connections must never be handed to a worker: the CDN has almost
     // certainly closed them, and reusing one would burn a rotation.
@@ -1133,7 +1267,7 @@ void test_standby_pool()
     const int expired =
         pool.take("https://cdn.example/c.pkg", 2000 + kStandbyMaxIdleMs + 1, &stale);
     check(expired == -1, "a stale socket is never handed out");
-    check(stale.size() == 4, "expired sockets are returned for deletion");
+    check(stale.size() == 8, "expired sockets are returned for deletion");
     check(pool.empty(), "expiry drains the stale pool");
 
     // A clock that moved backwards invalidates the entry instead of making it
@@ -1151,7 +1285,7 @@ void test_standby_pool()
           "drain hands every handle back for deletion");
     check(drainable.empty(), "drain empties the pool");
 
-    // ---- v1.0.30 stalled-chunk bisection -------------------------------
+    // ---- v1.0.32 stalled-chunk bisection (512 KiB floor) ----------------
     RangeScheduler s;
     s.reset(200 * mib, 4);
     s.set_done(1, 10 * mib);   // slot 1 sits at 60 MiB with 40 MiB to go
@@ -1172,10 +1306,21 @@ void test_standby_pool()
           "an occupied standby slot cannot take another bisection");
 
     RangeScheduler small;
-    small.reset(8 * mib, 2);
-    small.set_done(0, 2 * mib);   // 2 MiB left: tail-race territory, not bisection
-    check(!small.steal_from(0, kFirstReserveSlot),
-          "under 4 MiB the stalled chunk is not bisected");
+    small.reset(16 * mib, 4);   // four 4 MiB claims
+    check(small.remaining(0) == 4 * mib, "the stalled chunk is 4 MiB");
+    check(small.steal_from(0, kFirstReserveSlot),
+          "a 4 MiB claim is bisected at 2 MiB (512 KiB floor)");
+    check(small.claim(0).end == 2 * mib,
+          "the slow socket keeps the lower 2 MiB half");
+    check(small.claim(kFirstReserveSlot).begin == 2 * mib &&
+              small.claim(kFirstReserveSlot).end == 4 * mib,
+          "the standby takes the upper 2 MiB half");
+
+    RangeScheduler tiny;
+    tiny.reset(2 * mib, 2);   // two 1 MiB claims
+    tiny.set_done(0, mib + 512 * 1024);   // 512 KiB - 1: below the bisection floor
+    check(!tiny.steal_from(0, kFirstReserveSlot),
+          "under 512 KiB the stalled chunk is not bisected");
 
     RangeScheduler probing;
     probing.reset(200 * mib, 2);
@@ -2581,11 +2726,13 @@ void test_tail_race()
     const uint64_t mib = 1024 * 1024;
     const uint64_t kib = 1024;
 
-    // Policy gates.
-    check(kTailRaceRemainingBytes == 16 * mib, "tail racing starts under 16 MiB");
-    check(kTailRaceMaxRacers == 4, "at most four sockets race one range");
-    check(tail_race_window(false, 15 * mib), "15 MiB left opens the tail window");
-    check(!tail_race_window(false, 16 * mib), "exactly 16 MiB is not the tail yet");
+    // v1.0.32 policy gates: endgame starts at 32 MiB with three racers.
+    check(kTailRaceRemainingBytes == 32 * mib, "endgame racing starts at 32 MiB");
+    check(kEndgameMaxRacers == 3, "three workers race the tail");
+    check(kTailRaceMaxRacers == 4, "the victim plus three racers hold the range");
+    check(tail_race_window(false, 31 * mib), "31 MiB left opens the endgame window");
+    check(tail_race_window(false, 32 * mib), "exactly 32 MiB still qualifies");
+    check(!tail_race_window(false, 32 * mib + 1), "above 32 MiB there is no endgame race");
     check(!tail_race_window(false, 0), "an empty job has no tail");
     check(!tail_race_window(true, 8 * mib), "the link-expired latch disables tail racing");
 
@@ -2603,7 +2750,7 @@ void test_tail_race()
     check(s.launch_racer(1, 3), "primary slot 3 may race the tail");
     check(s.launch_racer(1, 4), "primary slot 4 may race the tail");
     check(s.racers_on(1) == 3, "three duplicate racers are active");
-    check(!s.launch_racer(1, 5), "a fifth socket on the same range is refused");
+    check(!s.launch_racer(1, 5), "a fourth duplicate on the same range is refused");
     check(s.total_remaining() == 1 * mib, "probing racers are excluded from the total");
     check(!s.launch_racer(1, 0), "an active slot cannot become a racer");
     check(!s.launch_racer(1, 1), "the victim cannot race itself");
@@ -4822,6 +4969,9 @@ int main(int argc, char **argv)
     test_storage_fallback();
     test_ps4_statfs_abi();
     test_hedge_policy();
+    test_speed_meter();
+    test_link_expiry_policy();
+    test_transport_tuning();
     test_standby_pool();
     test_range_scheduler();
     test_range_state();
