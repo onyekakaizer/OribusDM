@@ -5,15 +5,18 @@
 
 #include "boot_log.hpp"
 #include "file_manager.hpp"
+#include "hot_refresh.hpp"
 #include "http_request_framer.hpp"
 #include "http_util.hpp"
 #include "idm_engine.hpp"
 #include "job_locks.hpp"
+#include "job_status_json.hpp"
 #include "log_tail.hpp"
 #include "oribus.hpp"
 #include "package_installer.hpp"
 #include "pkg_header.hpp"
 #include "storage_diag.hpp"
+#include "storage_display.hpp"
 #include "stream_bridge.hpp"
 #include "thread_util.hpp"
 
@@ -99,10 +102,13 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
   }
   h1 { font-size: 20px; margin: 0; letter-spacing: .2px; }
   .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
-  .card {
+  /* Every top-level card/storage bar owns the same vertical gap, so the
+     storage selector border can never touch the DIRECT INSTALL (PKG) card. */
+  .card, .storage-bar {
     background: linear-gradient(180deg, var(--panel) 0%, var(--panel-2) 100%);
     border: 1px solid var(--line); border-radius: 16px; padding: 16px;
     box-shadow: 0 12px 32px rgba(0,0,0,.35);
+    margin: 0 0 16px;
   }
   label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 8px; text-transform: uppercase; letter-spacing: .08em; }
   textarea {
@@ -156,7 +162,7 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
   .state-Completed { color: var(--accent-2); }
   .state-Failed, .state-Cancelled { color: var(--danger); }
   .state-Link-expired { color: #ffb020; }
-  .devicecard { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 12px;
+  .devicecard { display: flex; flex-wrap: wrap; gap: 12px;
     align-items: center; justify-content: space-between; padding: 12px 16px; }
   .storage { color: var(--muted); font-size: 13px; line-height: 1.5; }
   .storage b { color: var(--text); font-weight: 600; }
@@ -187,6 +193,25 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
   .refresh .row2 { display: flex; gap: 8px; }
   .refresh .row2 input { flex: 1 1 0; }
   .refresh .hintline { color: var(--muted); font-size: 12px; margin: 2px 0 10px; }
+  .hotrefresh {
+    margin-top: 10px; padding: 12px; border: 1px solid #6b4d16; border-radius: 12px;
+    background: linear-gradient(180deg, rgba(255,176,32,.12), rgba(255,176,32,.05));
+  }
+  .hotrefresh .hotline { color: #ffb020; font-size: 13px; font-weight: 700; line-height: 1.45; }
+  .hotrefresh .hotlabel {
+    display: block; color: #d9b978; font-size: 11px; font-weight: 700;
+    letter-spacing: .08em; text-transform: uppercase; margin: 10px 0 6px;
+  }
+  .hotrefresh input {
+    width: 100%; padding: 10px 12px; border-radius: 10px;
+    border: 1px solid #6b4d16; background: #1b160d; color: var(--text);
+    font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; outline: none;
+  }
+  .hotrefresh input:focus { border-color: #ffb020; box-shadow: 0 0 0 3px rgba(255,176,32,.18); }
+  .hotrefresh .row2 { display: flex; gap: 8px; margin-top: 8px; }
+  .hotrefresh button.apply {
+    flex: 0 0 auto; background: linear-gradient(145deg, #ffb020, #d98a00); color: #1b1408;
+  }
   .pathtag { text-transform: none; letter-spacing: 0; color: var(--muted); font-weight: 400; }
   .file {
     display: flex; align-items: center; gap: 10px;
@@ -276,7 +301,7 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
     <div class="hint" id="hint">Direct http(s) links only. Saves to <span id="hint-target">__TARGET__</span></div>
   </div>
 
-  <div class="card devicecard">
+  <div class="card devicecard storage-bar">
     <div class="storage" id="storage">Storage: checking&hellip;</div>
     <div class="saveto">
       <span>Save to</span>
@@ -339,6 +364,11 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
   var refreshOpen = {};
   var refreshDraft = {};
   var expiredFocused = {};
+  // Live hot-refresh banner state: the queue repaints every 2 s, so the draft
+  // URL is kept outside the DOM and repaint pauses while its input is focused.
+  var hotDraft = {};
+  var hotOpen = {};
+  var hotFocused = null;
   var storageEl = document.getElementById('storage');
   var usbBtn = document.getElementById('usb-btn');
   var hintTarget = document.getElementById('hint-target');
@@ -434,6 +464,12 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
       var expired = (j.state === 'Link expired');
       var stateKey = String(j.state || '').replace(/\s+/g, '-');
       var refreshable = (j.state === 'Paused' || j.state === 'Failed' || expired);
+      // A live Downloading job can report link_expired while healthy sockets
+      // still drain. That is the one case where a fresh URL must be applied
+      // without pausing the transfer.
+      var hotExpired = (j.state === 'Downloading' && j.link_expired === true);
+      var activeStreams = Number(j.active_streams || 0);
+      if (hotExpired) hotOpen[j.id] = true;
 
       // A link that expired with saved bytes should put the refresh form in
       // front of the user immediately, exactly once, with the cursor in it.
@@ -456,7 +492,25 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
         (expired
           ? '<div class="meta"><span style="color:#ffb020">Link expired (progress saved) &mdash; ' +
             'paste a new link in Refresh Link to continue</span></div>'
-          : (j.error ? '<div class="meta"><span style="color:#ff5f6d">' + esc(j.error) + '</span></div>' : ''));
+          : (hotExpired
+               ? '<div class="meta"><span style="color:#ffb020">Streams still draining on the ' +
+                 'expired token: ' + esc(activeStreams) + ' active</span></div>'
+               : (j.error ? '<div class="meta"><span style="color:#ff5f6d">' + esc(j.error) + '</span></div>' : '')));
+
+      if (hotExpired) {
+        var hotValue = (hotDraft[j.id] || {}).url || '';
+        html += '<div class="hotrefresh" data-hotform="' + j.id + '">' +
+          '<div class="hotline">Link token expired (' + esc(activeStreams) + ' stream' +
+          (activeStreams === 1 ? '' : 's') + ' still draining) &mdash; paste a fresh link to ' +
+          'restore full speed without stopping</div>' +
+          '<label class="hotlabel" for="hot-' + j.id + '">Hot-Refresh Link</label>' +
+          '<input id="hot-' + j.id + '" class="hot-url" data-hotdraft="' + j.id + '" ' +
+          'autocapitalize="off" autocorrect="off" spellcheck="false" ' +
+          'placeholder="Fresh signed URL (https://…)" value="' + esc(hotValue) + '">' +
+          '<div class="row2"><button class="mini apply" type="button" data-hot-apply="' +
+          j.id + '">Apply</button></div>' +
+          '</div>';
+      }
 
       if (refreshable) {
         var open = !!refreshOpen[j.id];
@@ -503,13 +557,23 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
     if (footTarget) footTarget.textContent = target;
 
     if (storageEl) {
-      var text = '<b>Internal</b> ' + (internal.ok
-        ? fmtBytes(internal.free) + ' free of ' + fmtBytes(internal.total)
-        : 'unavailable');
+      // The server pre-formats a clean detail string: a refused probe yields
+      // "(/data/pkg)", never "unavailable" or "0 B free".
+      var internalDetail = internal.detail;
+      if (!internalDetail) {
+        internalDetail = (internal.ok && internal.total > 0)
+          ? fmtBytes(internal.free) + ' free of ' + fmtBytes(internal.total)
+          : '(/data/pkg)';
+      }
+      var text = '<b>Internal</b> ' + esc(internalDetail);
       if (data.usb_available) {
-        text += ' &middot; <b>USB</b> ' + (usb.ok
-          ? fmtBytes(usb.free) + ' free of ' + fmtBytes(usb.total)
-          : 'unavailable');
+        var usbDetail = usb.detail;
+        if (!usbDetail) {
+          usbDetail = (usb.ok && usb.total > 0)
+            ? fmtBytes(usb.free) + ' free'
+            : '(' + (usb.mount || data.usb_path || '/mnt/usb0') + ')';
+        }
+        text += ' &middot; <b>USB</b> ' + esc(usbDetail);
       } else {
         text += ' &middot; <b>USB</b> not connected';
       }
@@ -789,9 +853,9 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
       .then(function (data) {
         updateStorage(data);
         updatePkgStatus(data);
-        // Do not repaint while a refresh form is open: it would steal focus
-        // mid-typing. The next poll after it closes catches up.
-        if (!anyRefreshOpen()) render(data.jobs || []);
+        // Do not repaint while a refresh form or a focused hot-refresh input is
+        // open: it would steal focus mid-typing. The next poll catches up.
+        if (!anyRefreshOpen() && hotFocused === null) render(data.jobs || []);
         else lastJobs = data.jobs || [];
       })
       .catch(function () {});
@@ -805,9 +869,12 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
       .then(function (r) { return r.json(); })
       .then(function (data) {
         if (filesPath) {
-          filesPath.textContent = '· ' + (data.path || '') + ' · ' +
-            fmtBytes(data.free) + ' free' +
-            (data.total ? ' of ' + fmtBytes(data.total) : '');
+          // A sandboxed PS4 may hide both counters; never print "· 0 B free".
+          var pathText = '· ' + (data.path || '');
+          if (data.free > 0)
+            pathText += ' · ' + fmtBytes(data.free) + ' free' +
+                        (data.total ? ' of ' + fmtBytes(data.total) : '');
+          filesPath.textContent = pathText;
         }
         if (!filesHost) return;
 
@@ -930,9 +997,39 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
       .catch(function () { flash('Could not reach the PS4', true); });
   }
 
+  function submitHotRefresh(id, form) {
+    var url = (form.querySelector('.hot-url').value || '').trim();
+    if (!/^https?:\/\//i.test(url)) { flash('Paste the fresh http(s) URL', true); return; }
+
+    fetch('api/hot-refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ job_id: Number(id), url: url })
+    }).then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (data.ok) {
+          flash('Hot-refreshed — streams keep running at full speed');
+          delete hotOpen[id];
+          delete hotDraft[id];
+          hotFocused = null;
+          refresh();
+        } else {
+          flash(data.error || 'Hot refresh failed', true);
+        }
+      })
+      .catch(function () { flash('Could not reach the PS4', true); });
+  }
+
   jobsHost.addEventListener('click', function (event) {
     var toggle = event.target.closest('[data-refresh]');
     var send = event.target.closest('[data-send]');
+    var hotApply = event.target.closest('[data-hot-apply]');
+
+    if (hotApply) {
+      submitHotRefresh(hotApply.getAttribute('data-hot-apply'),
+                       hotApply.closest('.hotrefresh'));
+      return;
+    }
 
     if (toggle) {
       var id = toggle.getAttribute('data-refresh');
@@ -947,7 +1044,25 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
     }
   });
 
+  // Keep the URL draft while the queue repaints, and pause repaints while the
+  // hot-refresh field has focus so a 2 s poll cannot steal the caret.
+  jobsHost.addEventListener('focusin', function (event) {
+    if (event.target.classList && event.target.classList.contains('hot-url'))
+      hotFocused = event.target.getAttribute('data-hotdraft');
+  });
+  jobsHost.addEventListener('focusout', function (event) {
+    if (event.target.classList && event.target.classList.contains('hot-url'))
+      hotFocused = null;
+  });
+
   jobsHost.addEventListener('input', function (event) {
+    var hotId = event.target.getAttribute('data-hotdraft');
+    if (hotId) {
+      var hot = hotDraft[hotId] || (hotDraft[hotId] = {});
+      hot.url = event.target.value;
+      return;
+    }
+
     var id = event.target.getAttribute('data-draft');
     if (!id) return;
     var draft = refreshDraft[id] || (refreshDraft[id] = {});
@@ -1279,6 +1394,12 @@ struct WebPasteServer::Impl : public std::enable_shared_from_this<WebPasteServer
         if (usb_available)
             usb = storage_info(usb_path);
 
+        // The readout omits "unavailable" / "0 B free": an unusable probe only
+        // names the destination, while a mounted stick without counters shows
+        // its mount instead of a fabricated number.
+        const StorageReadout readout =
+            storage_readout(internal, usb, usb_available, usb_path);
+
         std::string json = "\"target\":\"" +
                            json_escape(engine ? engine->target() : std::string(kDataDir)) + "\"";
         json += ",\"usb_available\":";
@@ -1286,15 +1407,17 @@ struct WebPasteServer::Impl : public std::enable_shared_from_this<WebPasteServer
         json += ",\"usb_path\":\"" + json_escape(usb_path) + "\"";
         json += ",\"storage_diag\":\"" + json_escape(storage_diag()) + "\"";
         json += ",\"storage\":{\"internal\":{";
-        json += "\"ok\":" + std::string(internal.ok ? "true" : "false");
+        json += "\"ok\":" + std::string(readout.internal_ok ? "true" : "false");
         json += ",\"free\":" + std::to_string(internal.free_bytes);
         json += ",\"total\":" + std::to_string(internal.total_bytes);
-        json += ",\"mount\":\"" + json_escape(internal.mount) + "\"}";
+        json += ",\"mount\":\"" + json_escape(internal.mount) + "\"";
+        json += ",\"detail\":\"" + json_escape(readout.internal_detail) + "\"}";
         json += ",\"usb\":{";
-        json += "\"ok\":" + std::string(usb.ok ? "true" : "false");
+        json += "\"ok\":" + std::string(readout.usb_ok ? "true" : "false");
         json += ",\"free\":" + std::to_string(usb.free_bytes);
         json += ",\"total\":" + std::to_string(usb.total_bytes);
-        json += ",\"mount\":\"" + json_escape(usb.mount) + "\"}}";
+        json += ",\"mount\":\"" + json_escape(usb.mount) + "\"";
+        json += ",\"detail\":\"" + json_escape(readout.usb_detail) + "\"}}";
         return json;
     }
 
@@ -1337,15 +1460,7 @@ struct WebPasteServer::Impl : public std::enable_shared_from_this<WebPasteServer
                 json += ',';
             first = false;
 
-            json += "{\"id\":" + std::to_string(job.id);
-            json += ",\"name\":\"" + json_escape(job.filename) + "\"";
-            json += ",\"state\":\"" + std::string(job_state_name(job.state)) + "\"";
-            json += ",\"done\":" + std::to_string(job.done);
-            json += ",\"total\":" + std::to_string(job.total);
-            json += ",\"speed\":" + std::to_string(static_cast<long long>(job.speed_bps));
-            json += ",\"connections\":" + std::to_string(job.connections);
-            json += ",\"error\":\"" + json_escape(job.error) + "\"";
-            json += "}";
+            json += job_status_json(job);
         }
         json += "],";
         json += status_extra_json();
@@ -2013,6 +2128,47 @@ struct WebPasteServer::Impl : public std::enable_shared_from_this<WebPasteServer
                 json += ",\"error\":\"" + json_escape(error) + "\"";
             json += "}";
             send_json(fd, 200, "OK", json);
+        }
+        else if (request.method == "POST" &&
+                 (path == "/api/hot-refresh" || path == "/api/hot_refresh"))
+        {
+            const HotRefreshRequest hot = parse_hot_refresh_request(request.body);
+
+            bool ok = false;
+            std::string error;
+
+            if (hot.job_id == 0)
+                error = "missing job id";
+            else if (hot.url.empty())
+                error = "missing url";
+            else if (!engine)
+                error = "engine unavailable";
+            else
+                ok = engine->hot_refresh_url(hot.job_id, hot.url, hot.referer, hot.cookie,
+                                             error);
+
+            if (!ok && error.empty())
+                error = "job is not downloading or link-expired";
+
+            // Report the latch/stream count so the caller can tell a successful
+            // in-place swap from a job that had already settled.
+            int active_streams = 0;
+            bool link_expired = false;
+            if (engine)
+            {
+                JobInfo info;
+                if (engine->job_info(hot.job_id, info))
+                {
+                    active_streams = info.active_streams;
+                    link_expired = info.link_expired;
+                }
+            }
+
+            if (ok)
+                notify("OribusDM: link hot-refreshed mid-download");
+
+            send_json(fd, 200, "OK",
+                      hot_refresh_response_json(ok, link_expired, active_streams, error));
         }
         else if (request.method == "GET" && path == "/api/files")
         {

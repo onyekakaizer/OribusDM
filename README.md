@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 16-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.21`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.22`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 720](https://img.shields.io/badge/host%20tests-733%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.21-4C8DFF)
+![Host tests: 782](https://img.shields.io/badge/host%20tests-795%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.22-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -50,7 +50,8 @@ GoldHEN's package installer already watches.
 | Free-space guard | `fstatfs()`/`getfsstat()` pre-flight with a **64 MiB** safety margin |
 | Resume | persistent `.state` sidecar, offset-exact across reboots |
 | Expired links | detected (401/403/410, HTML page, size change) and preserved for a refresh |
-| Storage | real `fstatfs()` free/total, `getfsstat()` mount-table fallback, parent-mount + USB recovery, web storage strip |
+| Live hot refresh | paste a fresh signed URL into the active job card or TV HUD; the next requests use it while healthy sockets keep draining, no pause/restart |
+| Storage | firmware counters (`sceAppInstUtilGetSize` / `sceKernelGetFilesystemFreeSpace`) first, then `fstatfs()`, then `getfsstat()`; clean fallback when the sandbox hides everything |
 | Redirects | `301`/`302`/`303`/`307`/`308` followed on probe and every range request (5 hops, cross-host), HTML-for-binary rejected |
 | Diagnostics | one-click **View** for `oribusdm.log` (64 KiB tail), live `storage_diag` in `/api/status` |
 | Direct install | drag & drop a `.pkg`: BGFT/ShellCore streams it from the browser through a loopback Range relay into `/user/app` |
@@ -361,11 +362,52 @@ treated as resumable conditions:
 * only an explicit **Cancel** — or **Cancel & delete** in the web file browser —
   removes the partial file and its sidecar.
 
+### Live hot refresh — a new token without stopping the download
+
+An expired signed URL used to be a settle-then-resume event: healthy sockets
+drained, the job became **Link expired**, and the user pasted a replacement in
+the Refresh Link form. v1.0.22 removes the stop entirely.
+
+* **Atomic target snapshot.** The URL, resolved redirect target, Referer and
+  Cookie live behind one mutex. Every worker copies that snapshot immediately
+  before `HttpClient::fetch()`; a swap therefore changes the *next* request and
+  never mutates a URL libSceHttp is currently parsing. Sockets already inside a
+  read keep their old authenticated request and finish their bytes.
+* **Single-strike grace window.** When `link_expired` trips, workers that finish
+  their current range park for up to **20 s** instead of tearing the job down.
+  The job stays `Downloading` with `link_expired: true`, so both UIs can show the
+  live banner and the real `active_streams` count while healthy sockets drain.
+* **`POST /api/hot-refresh`.** Accepts `{job_id, url, headers?}` (flat
+  `referer`/`cookie` fields also work). The new link is probed with the same
+  HEAD → ranged GET → plain GET ladder as startup, including redirect
+  resolution, the HTML-for-binary guard and a same-size check against the bytes
+  already on disk. A rejected link leaves the live target, latch and progress
+  exactly as they were.
+* **Atomic swap.** On success the target fields are replaced under the target
+  mutex, `link_expired`/`range_expired`/hedge cooldown are cleared, the request
+  epoch is bumped and parked workers plus the four reserve slots wake within
+  100 ms. Stealing, hedges and tail racers resume at full 16-stream speed with
+  every completed range and byte count preserved. A `LinkExpired` job is
+  re-queued instead, loading the rewritten sidecar against the new URL.
+* **Both UIs.** `/api/status` now carries `link_expired` and `active_streams` on
+  every job. The web card shows an amber **Hot-Refresh Link** field and
+  **Apply** button; the console HUD shows
+  `Token expired (N streams active) - paste fresh link on :8080 to keep full speed`.
+
 ### Storage that tells the truth
 
 On retail hardware the OpenOrbis libc's `statvfs()`/`statfs()` do not surface
 the kernel counters, and its `syscall()` is a stub that returns `-1`/`ENOSYS`
-without entering the kernel. OribusDM therefore opens the mount and calls
+without entering the kernel. v1.0.22 adds the firmware's own counters as the
+**primary** internal provider: `sceAppInstUtilGetSize` is resolved from
+`libSceAppInstUtil.sprx` (loaded on demand through `sceSysmoduleLoadModuleInternal`
+and `dlsym`, never a hard import) and `sceKernelGetFilesystemFreeSpace` is
+scanned for across every resident module. Either export may be missing; a miss
+is logged and falls through to the fstatfs path below. The result is cached for
+2 s on success and 5 s on failure, so the per-frame HUD does not call into the
+firmware on every frame.
+
+OribusDM then opens the mount and calls
 `fstatfs()` on the descriptor — libc forwards it to libkernel's real `_fstatfs`
 — reading the reply through the FreeBSD 9 layout with compile-time asserted
 field offsets. If the sandbox refuses a directory descriptor (`EISDIR`/`EACCES`),
@@ -387,6 +429,15 @@ linked as a hard eboot import, so firmware that does not expose it still boots;
 either way the outcome — module scan, mount list, matched mount — is written to
 `oribusdm.log`.
 
+When every provider still returns nothing (`!storage.internal.ok` or a zero
+`total`), the readout deliberately omits `unavailable` and `0 B free`. The web
+storage strip and console HUD show the destination itself instead —
+`Internal (/data/pkg) - USB not connected`, or
+`Internal (/data/pkg) - USB 12.2 GB free` when `/mnt/usb0` is mounted. A mounted
+stick whose counters are hidden is named by its mount point, never given a
+fabricated number. The saved-files header follows the same rule and drops its
+`· 0 B free` suffix.
+
 ---
 
 ## Interfaces
@@ -399,10 +450,11 @@ same network, paste direct links, and tap **Download on PS4**.
 | Route | Purpose |
 | --- | --- |
 | `GET /` | responsive dashboard |
-| `GET /api/status` | queue, progress, speed, ETA as JSON |
+| `GET /api/status` | queue, progress, speed, ETA, `link_expired`, `active_streams` as JSON |
 | `GET /api/health` | liveness probe |
 | `POST /api/add` | queue URLs (JSON, form, or raw paste) |
-| `POST /api/refresh` | replace an expired URL, preserving offsets |
+| `POST /api/refresh` | replace an expired URL on a settled job, preserving offsets |
+| `POST /api/hot-refresh` | rotate the URL/headers of an actively Downloading job in place; drains healthy sockets, wakes parked workers, clears `link_expired` |
 | `GET /api/files` | saved files + real free space + downloaded bytes for active jobs |
 | `POST /api/files/delete` | delete a file, or cancel & delete a live job |
 | `GET /api/log` | last 64 KiB of `oribusdm.log` (`text/plain; charset=utf-8`) |
@@ -414,7 +466,11 @@ same network, paste direct links, and tap **Download on PS4**.
 | `POST /api/target` | switch the save destination (`/data/pkg` ↔ `/mnt/usb0`) |
 
 A **Storage** strip reports real free/total space for internal and USB storage
-and switches the save destination from the browser. The **Direct Install PKG**
+and switches the save destination from the browser. Top-level cards and the
+storage bar share a consistent **16 px** vertical gap, so their borders never
+touch. An active job whose token expires grows an inline amber
+**Hot-Refresh Link** field and **Apply** button; submitting it calls
+`POST /api/hot-refresh` and clears the banner without pausing the transfer. The **Direct Install PKG**
 card accepts a drag-and-drop (or file picker) package: it shows throughput,
 percentage and the console installation state, and warns that the tab must stay
 open until the install completes. The saved-files card lists
@@ -452,11 +508,16 @@ In the saved-files view: D-Pad selects, `CIRCLE` deletes (press twice), `TRIANGL
 rescans the folder, and `L2` returns to the queue. Files belonging to an active
 download cannot be deleted.
 
+If an active download's token expires while sockets are still draining, the row
+turns amber and shows
+`Token expired (N streams active) - paste fresh link on :8080 to keep full speed`,
+so the fix is visible on the TV before the transfer stalls.
+
 ---
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.21.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.22.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -495,7 +556,7 @@ make distclean && make release
 ```
 
 `make release` produces `OribusDM.pkg` and a versioned snapshot at
-`releases/OribusDM-v1.0.21.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.22.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -516,7 +577,10 @@ bisection and tail duplication, `storage_diag`
 formatting, range partitioning, hedge policy, the 512 KiB coalescer, redirect
 resolution, the HTML-for-binary guard, log tailing, saved-file sizes, `getfsstat`
 mount matching, the state codec, URL sanitising, request framing, archive
-extraction and free-space policy — builds and runs on a workstation under
+extraction and free-space policy — plus the v1.0.22 **live hot-refresh** policy
+(atomic URL/header swap, latch clearing, progress/claim preservation, HTML and
+size rejection, `/api/status` serialization) and the **clean storage readout**
+(no `unavailable`, no `0 B free`) — builds and runs on a workstation under
 `-DORIBUS_HOST_BUILD`:
 
 ```bash
@@ -526,8 +590,8 @@ extraction and free-space policy — builds and runs on a workstation under
 /tmp/oribus_host_test
 ```
 
-**733 assertions across 33 host test groups.** Without an archive fixture the
-extraction group is skipped (720 assertions); to run all of them, generate the
+**795 assertions across 36 host test groups.** Without an archive fixture the
+extraction group is skipped (782 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash

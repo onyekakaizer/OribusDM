@@ -9,6 +9,7 @@
 #include "idm_engine.hpp"
 #include "job_locks.hpp"
 #include "oribus.hpp"
+#include "storage_display.hpp"
 #include "system_service.hpp"
 #include "ui.hpp"
 #include "web_paste_server.hpp"
@@ -74,6 +75,11 @@ constexpr int kMaxVisibleRows = 8;
 // The 8x8 console font is ASCII-only, so the web UI's em dash becomes " - ".
 constexpr const char *kLinkExpiredConsole =
     "Link expired (progress saved) - paste a new link in Refresh Link on your PC or phone";
+
+// Live token expiry while streams are still draining: the job stays Downloading
+// for a grace window, so the TV must point at the :8080 hot-refresh field.
+constexpr const char *kLinkRefreshActiveHint =
+    "Token expired (%d streams active) - paste fresh link on :8080 to keep full speed";
 
 constexpr uint16_t kWebPort = 8080;
 
@@ -1056,7 +1062,9 @@ void Application::render_job_row(int index, const JobInfo &job, int x, int y, in
     case JobState::Failed:      state_color = theme::Danger;  break;
     case JobState::Cancelled:   state_color = theme::Danger;  break;
     case JobState::Paused:      state_color = theme::Warning; break;
-    case JobState::Downloading: state_color = theme::Accent;  break;
+    case JobState::Downloading:
+        state_color = job.link_expired ? theme::Warning : theme::Accent;
+        break;
     case JobState::Probing:     state_color = theme::Accent;  break;
     case JobState::Extracting:  state_color = theme::Accent;  break;
     case JobState::Queued:      state_color = theme::TextDim; break;
@@ -1072,7 +1080,8 @@ void Application::render_job_row(int index, const JobInfo &job, int x, int y, in
                               : (job.state == JobState::Failed || job.state == JobState::Cancelled)
                                     ? theme::Danger
                                     : (job.state == JobState::Paused ||
-                                       job.state == JobState::LinkExpired)
+                                       job.state == JobState::LinkExpired ||
+                                       (job.state == JobState::Downloading && job.link_expired))
                                           ? theme::Warning
                                           : theme::Accent;
 
@@ -1084,7 +1093,14 @@ void Application::render_job_row(int index, const JobInfo &job, int x, int y, in
     else
         details = format_bytes(job.done);
 
-    if (is_active)
+    if (is_active && job.link_expired)
+    {
+        char hint[192];
+        snprintf(hint, sizeof(hint), kLinkRefreshActiveHint,
+                 job.active_streams > 0 ? job.active_streams : 0);
+        details = hint;
+    }
+    else if (is_active)
     {
         details += "   ";
         details += format_speed(job.speed_bps);
@@ -1112,8 +1128,10 @@ void Application::render_job_row(int index, const JobInfo &job, int x, int y, in
     }
 
     const uint32_t details_color = (job.state == JobState::Failed) ? theme::Danger
-                                   : (job.state == JobState::LinkExpired) ? theme::Warning
-                                                                          : theme::TextDim;
+                                   : (job.state == JobState::LinkExpired ||
+                                      (job.state == JobState::Downloading && job.link_expired))
+                                         ? theme::Warning
+                                         : theme::TextDim;
     ui_.text_clipped(text_x, y + 66, 1, width - 48, details_color, details);
 }
 
@@ -1189,13 +1207,16 @@ void Application::render_side_panel()
 
     ui_.text(x, y, 2, theme::Text, "STORAGE");
     y += 34;
-    ui_.text(x, y, 1, theme::TextDim, "/data/pkg");
-    ui_.text_right(x + stat_width, y, 1, theme::Text, human_storage(kDataDir));
-    y += 20;
+    // Clean readout: an unavailable sandboxed probe only names the destination
+    // (no "unavailable", no "0 B free"), and an empty USB port says so.
     const std::string usb_mount = usb_mount_point();
-    ui_.text(x, y, 1, theme::TextDim, usb_mount.empty() ? "/mnt/usb0" : usb_mount);
-    ui_.text_right(x + stat_width, y, 1, theme::Text,
-                   usb_mount.empty() ? std::string("not connected") : human_storage(usb_mount));
+    const StorageInfo internal_storage = storage_info(kDataDir);
+    StorageInfo usb_storage;
+    if (!usb_mount.empty())
+        usb_storage = storage_info(usb_mount);
+    ui_.text_clipped(x, y, 1, stat_width, theme::Text,
+                     storage_summary_plain(internal_storage, usb_storage,
+                                           !usb_mount.empty(), usb_mount));
     y += 34;
 
     ui_.text(x, y, 1, theme::TextDim, "SAVE TO");
@@ -1237,6 +1258,14 @@ void Application::render_side_panel()
         if (job->state == JobState::LinkExpired)
         {
             ui_.text_clipped(x, y, 1, stat_width, theme::Warning, kLinkExpiredConsole);
+            y += 20;
+        }
+        else if (job->state == JobState::Downloading && job->link_expired)
+        {
+            char hint[192];
+            snprintf(hint, sizeof(hint), kLinkRefreshActiveHint,
+                     job->active_streams > 0 ? job->active_streams : 0);
+            ui_.text_clipped(x, y, 1, stat_width, theme::Warning, hint);
             y += 20;
         }
         else if (!job->error.empty())

@@ -15,8 +15,10 @@
 #include "disk_space.hpp"
 #include "download_state.hpp"
 #include "file_manager.hpp"
+#include "hot_refresh.hpp"
 #include "http_request_framer.hpp"
 #include "job_locks.hpp"
+#include "job_status_json.hpp"
 #include "http_util.hpp"
 #include "link_guard.hpp"
 #include "log_tail.hpp"
@@ -25,6 +27,7 @@
 #include "ps4_statfs.hpp"
 #include "range_scheduler.hpp"
 #include "storage_diag.hpp"
+#include "storage_display.hpp"
 #include "storage_info.hpp"
 #include "stream_bridge.hpp"
 #include "worker_startup.hpp"
@@ -2340,6 +2343,281 @@ void test_refresh_preserves_state()
           "empty headers leave the previous session intact");
 }
 
+void test_hot_refresh_policy()
+{
+    printf("[hot-refresh]\n");
+
+    // An active 10 GiB download, halfway done, with seven sockets still
+    // draining and the single-strike latch already tripped.
+    HotRefreshState current;
+    current.target.url = "https://host.example/download/expired-token?e=1";
+    current.target.resolved_url = "https://cdn.example.com/old/game.pkg";
+    current.target.referer = "https://host.example/page.html";
+    current.target.cookie = "session=old; cf=1";
+    current.link_expired = true;
+    current.range_expired = true;
+    current.hedge_cooldown_until = 123456;
+    current.http_status = 403;
+    current.error = "HTTP 403 (link expired)";
+    current.total = 10ULL * 1024 * 1024 * 1024;
+    current.done = 5ULL * 1024 * 1024 * 1024;
+    current.active_streams = 7;
+    current.claim_count = 16;
+    current.remaining_bytes = 5ULL * 1024 * 1024 * 1024;
+    current.target_epoch = 4;
+
+    UrlInfo probe;
+    probe.status = 206;
+    probe.content_length = current.total;
+    probe.content_length_known = true;
+    probe.accept_ranges = true;
+    probe.range_verified = true;
+    probe.content_type = "application/octet-stream";
+    probe.final_url = "https://cdn.example.com/fresh/game.pkg?token=new";
+
+    const std::string fresh = "https://host.example/download/fresh-token?e=2";
+    const HotRefreshResult swapped =
+        plan_hot_refresh(current, fresh, "https://host.example/fresh-page.html",
+                         "session=new", probe, "game.pkg");
+
+    check(swapped.ok, "a valid 206 link is accepted for a live swap");
+    check(swapped.next.target.url == fresh, "the pasted URL replaces the target");
+    check(swapped.next.target.resolved_url == probe.final_url,
+          "the redirect target is stored so workers skip the chain");
+    check(swapped.next.target.fetch_url() == probe.final_url,
+          "fetch_url prefers the resolved redirect target");
+    check(swapped.next.target.referer == "https://host.example/fresh-page.html",
+          "the referer is updated atomically");
+    check(swapped.next.target.cookie == "session=new", "the cookie is updated atomically");
+    check(!swapped.next.link_expired, "the link_expired latch is cleared");
+    check(!swapped.next.range_expired, "the range latch is cleared");
+    check(swapped.next.hedge_cooldown_until == 0, "hedge cooldown is reset for full speed");
+    check(swapped.next.http_status == 0, "the stale HTTP status is cleared");
+    check(swapped.next.error.empty(), "the stale link error is cleared");
+    check(swapped.next.done == current.done, "completed bytes are preserved");
+    check(swapped.next.total == current.total, "the known total is preserved");
+    check(swapped.next.active_streams == current.active_streams,
+          "the draining stream count is preserved");
+    check(swapped.next.claim_count == current.claim_count,
+          "every active range claim is preserved");
+    check(swapped.next.remaining_bytes == current.remaining_bytes,
+          "the remaining byte count is preserved");
+    check(swapped.next.target_epoch == current.target_epoch + 1,
+          "the swap advances the target epoch once");
+
+    // Empty headers must keep the working session instead of wiping it.
+    const HotRefreshResult kept_headers =
+        plan_hot_refresh(current, fresh, "", "", probe, "game.pkg");
+    check(kept_headers.ok && kept_headers.next.target.referer == current.target.referer,
+          "an empty referer keeps the stored session header");
+    check(kept_headers.next.target.cookie == current.target.cookie,
+          "an empty cookie keeps the stored session header");
+
+    // Header injection is stripped, not forwarded.
+    const HotRefreshResult scrubbed =
+        plan_hot_refresh(current, fresh, "https://x/\r\nX-Evil: 1", "a=b\r\nInjected: yes",
+                         probe, "game.pkg");
+    check(scrubbed.ok, "control bytes in headers are sanitised instead of rejected");
+    check(scrubbed.next.target.referer.find('\n') == std::string::npos &&
+              scrubbed.next.target.referer.find('\r') == std::string::npos,
+          "the referer cannot inject a header line");
+    check(scrubbed.next.target.cookie.find('\n') == std::string::npos,
+          "the cookie cannot inject a header line");
+
+    // Invalid links are rejected without touching the running job.
+    const HotRefreshState before = current;
+    const HotRefreshResult bad_scheme =
+        plan_hot_refresh(current, "ftp://host.example/game.pkg", "", "", probe, "game.pkg");
+    check(!bad_scheme.ok, "a non-http link is rejected");
+    check(bad_scheme.next.target.url == before.target.url &&
+              bad_scheme.next.link_expired == before.link_expired &&
+              bad_scheme.next.done == before.done,
+          "a rejected link leaves the live target and progress untouched");
+
+    UrlInfo html = probe;
+    html.content_type = "text/html; charset=utf-8";
+    html.final_url = "https://host.example/login.html";
+    const HotRefreshResult html_result =
+        plan_hot_refresh(current, fresh, "", "", html, "game.pkg");
+    check(!html_result.ok, "an HTML login page is rejected for a binary download");
+    check(html_result.error.find("HTML") != std::string::npos,
+          "the HTML rejection explains the private-token failure");
+    check(html_result.next.target.url == before.target.url && html_result.next.link_expired,
+          "the running job survives an HTML response");
+
+    UrlInfo unauthorised = probe;
+    unauthorised.status = 403;
+    const HotRefreshResult denied =
+        plan_hot_refresh(current, fresh, "", "", unauthorised, "game.pkg");
+    check(!denied.ok, "a 403 probe is rejected");
+    check(denied.next.link_expired && denied.next.done == before.done,
+          "a 403 probe does not clear the latch or reset progress");
+
+    UrlInfo failed = probe;
+    failed.status = 0;
+    failed.error = "timed out";
+    const HotRefreshResult failed_result =
+        plan_hot_refresh(current, fresh, "", "", failed, "game.pkg");
+    check(!failed_result.ok && failed_result.error == "timed out",
+          "an unreachable link keeps the probe error");
+
+    UrlInfo different = probe;
+    different.content_length = current.total + 4096;
+    const HotRefreshResult different_result =
+        plan_hot_refresh(current, fresh, "", "", different, "game.pkg");
+    check(!different_result.ok, "a different file size is rejected");
+    check(different_result.next.target.url == before.target.url,
+          "a different file cannot replace the live target");
+
+    // POST body parsing, including the nested `headers?` object form.
+    const std::string flat =
+        "{\"job_id\":42,\"url\":\"https://host.example/fresh.pkg\","
+        "\"referer\":\"https://host.example/page\",\"cookie\":\"a=b\"}";
+    const HotRefreshRequest flat_request = parse_hot_refresh_request(flat);
+    check(flat_request.job_id == 42, "POST /api/hot-refresh parses job_id");
+    check(flat_request.url == "https://host.example/fresh.pkg", "the flat url parses");
+    check(flat_request.referer == "https://host.example/page", "the flat referer parses");
+    check(flat_request.cookie == "a=b", "the flat cookie parses");
+
+    const std::string nested =
+        "{\"job_id\":7,\"url\":\"https://host.example/fresh.pkg\","
+        "\"headers\":{\"Referer\":\"https://host.example/nested\",\"Cookie\":\"c=d\"}}";
+    const HotRefreshRequest nested_request = parse_hot_refresh_request(nested);
+    check(nested_request.job_id == 7 && nested_request.referer == "https://host.example/nested" &&
+              nested_request.cookie == "c=d",
+          "the optional headers object supplies Referer and Cookie");
+
+    const std::string raw_headers =
+        "{\"job_id\":9,\"url\":\"https://host.example/fresh.pkg\","
+        "\"headers\":\"Referer: https://host.example/raw\\r\\nCookie: e=f\"}";
+    const HotRefreshRequest raw_request = parse_hot_refresh_request(raw_headers);
+    check(raw_request.job_id == 9 && raw_request.referer == "https://host.example/raw" &&
+              raw_request.cookie == "e=f",
+          "a raw headers block supplies Referer and Cookie");
+
+    const HotRefreshRequest empty_request = parse_hot_refresh_request("{}");
+    check(empty_request.job_id == 0 && empty_request.url.empty(),
+          "a missing job id/url is reported instead of guessed");
+
+    // /api/status serialization: both UIs poll these two fields.
+    JobInfo info;
+    info.id = 12;
+    info.filename = "game.pkg";
+    info.state = JobState::Downloading;
+    info.total = 1000;
+    info.done = 400;
+    info.speed_bps = 1234.0;
+    info.connections = 16;
+    info.link_expired = true;
+    info.active_streams = 7;
+
+    const std::string json = job_status_json(info);
+    check(json.find("\"link_expired\":true") != std::string::npos,
+          "/api/status exposes a tripped link_expired latch");
+    check(json.find("\"active_streams\":7") != std::string::npos,
+          "/api/status exposes the number of draining streams");
+    check(json.find("\"state\":\"Downloading\"") != std::string::npos,
+          "the active job still reports Downloading during the grace window");
+
+    info.link_expired = false;
+    info.active_streams = 0;
+    const std::string idle = job_status_json(info);
+    check(idle.find("\"link_expired\":false") != std::string::npos &&
+              idle.find("\"active_streams\":0") != std::string::npos,
+          "/api/status always serializes both fields");
+
+    // Endpoint response: success and failure both carry the live counters.
+    const std::string applied = hot_refresh_response_json(true, false, 6, "");
+    check(applied.find("\"ok\":true") != std::string::npos &&
+              applied.find("\"link_expired\":false") != std::string::npos &&
+              applied.find("\"active_streams\":6") != std::string::npos,
+          "POST /api/hot-refresh reports the post-swap latch and stream count");
+    check(applied.find("\"error\"") == std::string::npos,
+          "a successful hot refresh omits the error field");
+
+    const std::string refused =
+        hot_refresh_response_json(false, true, 3, html_for_binary_error());
+    check(refused.find("\"ok\":false") != std::string::npos &&
+              refused.find("\"link_expired\":true") != std::string::npos &&
+              refused.find("\"active_streams\":3") != std::string::npos,
+          "a rejected hot refresh leaves the latch/stream state visible");
+    check(refused.find("HTML page instead of file") != std::string::npos,
+          "the endpoint returns the actionable HTML rejection");
+}
+
+void test_storage_readout()
+{
+    printf("[storage-readout]\n");
+
+    StorageInfo internal;
+    internal.ok = false;
+    StorageInfo usb;
+
+    StorageReadout readout = storage_readout(internal, usb, false);
+    check(readout.internal_detail == "(/data/pkg)",
+          "an unavailable internal probe only names the destination");
+    check(readout.usb_detail == "not connected", "an empty USB port says not connected");
+    check(storage_summary_plain(internal, usb, false) ==
+              "Internal (/data/pkg) - USB not connected",
+          "the clean readout has no unavailable marker");
+    check(storage_summary_plain(internal, usb, false).find("unavailable") == std::string::npos,
+          "the fallback never prints 'unavailable'");
+    check(storage_summary_plain(internal, usb, false).find("0 B free") == std::string::npos,
+          "the fallback never prints '0 B free'");
+
+    // ok but zero total (the retail sandbox's zeroed counters) is unavailable.
+    StorageInfo zero_total;
+    zero_total.ok = true;
+    zero_total.total_bytes = 0;
+    zero_total.free_bytes = 0;
+    readout = storage_readout(zero_total, usb, false);
+    check(readout.internal_detail == "(/data/pkg)",
+          "ok with total == 0 is still treated as unavailable");
+    check(!readout.internal_ok, "zero-total metrics are not advertised as ok");
+
+    // A usable internal volume reports real numbers.
+    StorageInfo usable;
+    usable.ok = true;
+    usable.total_bytes = 1024ULL * 1024 * 1024 * 1024;
+    usable.free_bytes = 300ULL * 1024 * 1024 * 1024;
+    readout = storage_readout(usable, usb, false);
+    check(readout.internal_ok, "a usable internal volume is reported as ok");
+    check(readout.internal_detail.find("free of") != std::string::npos,
+          "a usable volume shows free and total space");
+    check(readout.internal_detail.find("0 B free") == std::string::npos,
+          "a usable volume never shows a zero placeholder");
+
+    // A mounted USB stick with usable counters.
+    StorageInfo usb_ok;
+    usb_ok.ok = true;
+    usb_ok.total_bytes = 32ULL * 1024 * 1024 * 1024;
+    usb_ok.free_bytes = 12ULL * 1024 * 1024 * 1024;
+    readout = storage_readout(internal, usb_ok, true, "/mnt/usb0");
+    check(readout.usb_ok && readout.usb_detail.find("free") != std::string::npos,
+          "a mounted USB stick shows its free space");
+    check(storage_summary_plain(internal, usb_ok, true, "/mnt/usb0").find("not connected") ==
+              std::string::npos,
+          "a mounted USB stick is not reported as disconnected");
+
+    // Mounted but counters hidden: name the mount, never fabricate a number.
+    StorageInfo hidden;
+    hidden.ok = false;
+    readout = storage_readout(internal, hidden, true, "/mnt/usb1");
+    check(readout.usb_detail == "(/mnt/usb1)",
+          "a mounted stick without counters shows its mount point");
+    check(readout.usb_detail.find("0 B") == std::string::npos,
+          "a hidden USB counter never prints '0 B'");
+
+    // Bogus counters (free > total) are rejected like an unavailable probe.
+    StorageInfo bogus;
+    bogus.ok = true;
+    bogus.total_bytes = 100;
+    bogus.free_bytes = 200;
+    readout = storage_readout(bogus, usb, false);
+    check(!readout.internal_ok && readout.internal_detail == "(/data/pkg)",
+          "free > total is treated as an unusable probe");
+}
+
 void test_sce_error_decoding()
 {
     printf("[sce-errors]\n");
@@ -2666,6 +2944,8 @@ int main(int argc, char **argv)
     test_job_file_locks();
     test_request_framing();
     test_refresh_preserves_state();
+    test_hot_refresh_policy();
+    test_storage_readout();
     test_chunk_plan();
     test_partitioning();
     test_storage_fallback();

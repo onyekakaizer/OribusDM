@@ -34,9 +34,33 @@ enum class JobState : int
     LinkExpired
 };
 
-const char *job_state_name(JobState state);
+inline const char *job_state_name(JobState state)
+{
+    switch (state)
+    {
+    case JobState::Queued:      return "Queued";
+    case JobState::Probing:     return "Probing";
+    case JobState::Downloading: return "Downloading";
+    case JobState::Paused:      return "Paused";
+    case JobState::Extracting:  return "Extracting";
+    case JobState::Completed:   return "Completed";
+    case JobState::Failed:      return "Failed";
+    case JobState::Cancelled:   return "Cancelled";
+    case JobState::LinkExpired: return "Link expired";
+    }
+    return "Unknown";
+}
+
 bool job_state_is_active(JobState state);
 bool job_state_is_finished(JobState state);
+
+// Job states that accept a live signed-URL rotation. Downloading is swapped in
+// place; LinkExpired is re-queued with its saved ranges untouched. Probing is
+// deliberately excluded because its in-flight probe owns the same target.
+inline bool job_state_allows_hot_refresh(JobState state)
+{
+    return state == JobState::Downloading || state == JobState::LinkExpired;
+}
 
 // Thread-safe, copyable view of a job for the UI / web API.
 struct JobInfo
@@ -56,6 +80,12 @@ struct JobInfo
     bool resumable = false;
     bool extracted = false;
     bool custom_headers = false;
+
+    // v1.0.22 live hot refresh: the latch can trip while healthy sockets are
+    // still draining an expired token. `active_streams` is the number of
+    // requests currently inside HttpClient::fetch() (including probes).
+    bool link_expired = false;
+    int active_streams = 0;
 
     double fraction() const
     {
@@ -96,6 +126,15 @@ public:
     bool refresh_url(uint64_t id, const std::string &new_url,
                      const std::string &referer = std::string(),
                      const std::string &cookie = std::string());
+
+    // v1.0.22 live hot refresh: atomically rotate the target URL / headers of
+    // a job that is still Downloading (or re-queue a LinkExpired one) without
+    // stopping already-open TCP streams. The new link is validated with a quick
+    // HEAD/range probe first, including redirect resolution and the
+    // HTML-for-binary guard. Progress and every range claim are preserved.
+    bool hot_refresh_url(uint64_t id, const std::string &new_url,
+                         const std::string &referer, const std::string &cookie,
+                         std::string &error);
 
     void pause(uint64_t id);
     void resume(uint64_t id);

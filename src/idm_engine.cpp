@@ -9,6 +9,7 @@
 #include "chunk_plan.hpp"
 #include "disk_space.hpp"
 #include "download_state.hpp"
+#include "hot_refresh.hpp"
 #include "http_client.hpp"
 #include "http_util.hpp"
 #include "link_guard.hpp"
@@ -44,29 +45,18 @@ constexpr int kMaxRetriesPerChunk = 6;
 constexpr int kMonitorTickMs = 400;
 constexpr int kStateSaveIntervalMs = 2000;
 
+// A tripped link latch keeps the job in Downloading for this grace period so a
+// pasted replacement link can wake parked workers instead of restarting the
+// job. Healthy sockets that were already inside fetch() keep draining for the
+// whole window; after it expires the job settles into LinkExpired as before.
+constexpr uint64_t kLinkExpiredGraceMs = 20000;
+
 bool is_zip_archive(const std::string &path)
 {
     return ends_with_ci(path, ".zip");
 }
 
 } // namespace
-
-const char *job_state_name(JobState state)
-{
-    switch (state)
-    {
-    case JobState::Queued:      return "Queued";
-    case JobState::Probing:     return "Probing";
-    case JobState::Downloading: return "Downloading";
-    case JobState::Paused:      return "Paused";
-    case JobState::Extracting:  return "Extracting";
-    case JobState::Completed:   return "Completed";
-    case JobState::Failed:      return "Failed";
-    case JobState::Cancelled:   return "Cancelled";
-    case JobState::LinkExpired: return "Link expired";
-    }
-    return "Unknown";
-}
 
 bool job_state_is_active(JobState state)
 {
@@ -89,6 +79,11 @@ struct IdmEngine::Job
 {
     uint64_t id = 0;
 
+    // The request target (URL, resolved URL and browser headers) is a separate,
+    // mutex-protected snapshot. Workers copy it before opening a connection, so
+    // a live hot refresh swaps the next request without ever mutating a URL
+    // that libSceHttp is currently parsing.
+    mutable std::mutex target_mutex;
     std::string url;
     // Final URL after 301/302/303/307/308 resolution. The probe fills this so
     // the 16 workers do not each re-walk the redirect chain (GitHub Releases
@@ -105,6 +100,21 @@ struct IdmEngine::Job
     // Browser session headers (optional), persisted in the .state sidecar.
     std::string referer;
     std::string cookie;
+
+    // Incremented on every successful target swap. The finaliser uses it to
+    // re-queue a job whose workers exited just as a hot refresh landed.
+    std::atomic<uint64_t> target_epoch{0};
+    // Bumped by refresh so retry/back-off sleeps can wake immediately.
+    std::atomic<uint64_t> wake_epoch{0};
+    // Monotonic timestamp of the first strike that set `link_expired`.
+    std::atomic<uint64_t> link_expired_at{0};
+    // Counts latch trips; lets the finaliser tell a live refresh from a plain
+    // network failure without racing on the cleared latch.
+    std::atomic<uint64_t> link_latch_events{0};
+    // Requests currently inside HttpClient::fetch() (primary or probe).
+    std::atomic<int> active_fetches{0};
+    // Serialises .state sidecar writes between the monitor and the web thread.
+    std::mutex state_mutex;
 
     std::atomic<int> state{static_cast<int>(JobState::Queued)};
     std::atomic<uint64_t> total{0};
@@ -150,17 +160,41 @@ struct IdmEngine::Job
     std::atomic<bool> range_expired{false};
     std::atomic<uint64_t> hedge_cooldown_until{0};
 
+    HotRefreshTarget target_snapshot() const
+    {
+        std::lock_guard<std::mutex> guard(target_mutex);
+        HotRefreshTarget target;
+        target.url = url;
+        target.resolved_url = resolved_url;
+        target.referer = referer;
+        target.cookie = cookie;
+        return target;
+    }
+
     HttpAuth auth() const
     {
-        HttpAuth headers;
-        headers.referer = referer;
-        headers.cookie = cookie;
-        return headers;
+        return target_snapshot().auth();
     }
 
     JobState get_state() const { return static_cast<JobState>(state.load()); }
     void set_state(JobState value) { state.store(static_cast<int>(value)); }
 };
+
+namespace {
+
+// Set the single-strike latch only once, keeping the original timestamp so the
+// grace window cannot be extended by every worker that notices the expiry.
+void mark_link_expired(IdmEngine::Job &job)
+{
+    bool expected = false;
+    if (job.link_expired.compare_exchange_strong(expected, true))
+    {
+        job.link_expired_at.store(now_ms());
+        job.link_latch_events.fetch_add(1);
+    }
+}
+
+} // namespace
 
 // Per-worker disk writer is defined in chunk_writer.hpp (512 KiB arena per
 // worker, one pwrite() per flush, no range mutex on the packet path).
@@ -231,11 +265,17 @@ void save_job_state(IdmEngine::Job &job)
     if (job.state_path.empty())
         return;
 
+    // The monitor thread saves every 2 s; a hot refresh can rewrite the sidecar
+    // at any moment. One writer at a time keeps the magic line / URL coherent.
+    std::lock_guard<std::mutex> state_guard(job.state_mutex);
+
+    const HotRefreshTarget target = job.target_snapshot();
+
     DownloadState state;
-    state.url = job.url;
+    state.url = target.url;
     state.filename = job.filename;
-    state.referer = job.referer;
-    state.cookie = job.cookie;
+    state.referer = target.referer;
+    state.cookie = target.cookie;
     state.total = job.total.load();
     state.ranged = job.ranged.load();
     state.connections = job.chunk_count > 0 ? job.chunk_count : 1;
@@ -265,8 +305,11 @@ void save_job_state(IdmEngine::Job &job)
 bool load_job_state(IdmEngine::Job &job)
 {
     std::string data;
-    if (!read_text_file(job.state_path, data))
-        return false;
+    {
+        std::lock_guard<std::mutex> state_guard(job.state_mutex);
+        if (!read_text_file(job.state_path, data))
+            return false;
+    }
 
     DownloadState state;
     std::string error;
@@ -276,7 +319,7 @@ bool load_job_state(IdmEngine::Job &job)
         return false;
     }
 
-    if (state.url != job.url)
+    if (state.url != job.target_snapshot().url)
         return false;
 
     const uint64_t total = job.total.load();
@@ -696,42 +739,36 @@ bool IdmEngine::refresh_url(uint64_t id, const std::string &new_url,
         return false;
     }
 
-    const std::string previous_url = job->url;
+    const std::string previous_url = job->target_snapshot().url;
 
-    job->url = trimmed;
-    if (!referer.empty())
-        job->referer = clean_header_value(referer);
-    if (!cookie.empty())
-        job->cookie = clean_header_value(cookie);
+    {
+        std::lock_guard<std::mutex> target_guard(job->target_mutex);
+        job->url = trimmed;
+        if (!referer.empty())
+            job->referer = clean_header_value(referer);
+        if (!cookie.empty())
+            job->cookie = clean_header_value(cookie);
+        job->resolved_url.clear();
+    }
 
     // Rewrite the sidecar so the resume loads against the fresh URL, keeping
     // every recorded chunk offset. The partial file itself is never touched.
     bool state_rewritten = false;
-    if (!job->state_path.empty() && file_exists(job->state_path))
+    if (!job->state_path.empty())
     {
-        std::string raw;
-        DownloadState persisted;
-        if (read_text_file(job->state_path, raw) &&
-            parse_download_state(raw, persisted, nullptr))
-        {
-            persisted = with_refreshed_url(persisted, job->url, job->referer, job->cookie);
-            state_rewritten = write_text_file(job->state_path,
-                                              serialize_download_state(persisted));
-        }
-        else
-        {
-            // Unreadable sidecar: rewrite it from the in-memory offsets instead.
-            save_job_state(*job);
-            state_rewritten = true;
-        }
+        save_job_state(*job);
+        state_rewritten = true;
     }
 
+    job->target_epoch.fetch_add(1);
+    job->wake_epoch.fetch_add(1);
     job->range_ignored.store(false);
     job->single_retry_done = false;
     job->pause_req.store(false);
     job->cancel_req.store(false);
     // A fresh link clears the single-strike latch so stealing/hedging resumes.
     job->link_expired.store(false);
+    job->link_expired_at.store(0);
     job->range_expired.store(false);
     job->hedge_cooldown_until.store(0);
     job->http_status.store(0);
@@ -739,15 +776,169 @@ bool IdmEngine::refresh_url(uint64_t id, const std::string &new_url,
     job->speed.store(0.0);
     job->set_state(JobState::Queued);
 
+    const HotRefreshTarget refreshed = job->target_snapshot();
     ORIBUS_LOG_INFO("job %llu refreshed: %s -> %s (%s, state %s)",
                     static_cast<unsigned long long>(id), previous_url.c_str(), trimmed.c_str(),
-                    (!job->referer.empty() || !job->cookie.empty()) ? "with session headers"
-                                                                   : "no session headers",
+                    (!refreshed.referer.empty() || !refreshed.cookie.empty())
+                        ? "with session headers"
+                        : "no session headers",
                     state_rewritten ? "rewritten" : "none");
     boot_log_note("[download] job %llu link refreshed, resuming with %llu/%llu bytes",
                   static_cast<unsigned long long>(id),
                   static_cast<unsigned long long>(job->done.load()),
                   static_cast<unsigned long long>(job->total.load()));
+
+    impl_->wake();
+    return true;
+}
+
+bool IdmEngine::hot_refresh_url(uint64_t id, const std::string &new_url,
+                                const std::string &referer, const std::string &cookie,
+                                std::string &error)
+{
+    error.clear();
+
+    const std::string trimmed = trim(new_url);
+    if (trimmed.empty())
+    {
+        error = "missing url";
+        return false;
+    }
+    if (!is_http_url(trimmed))
+    {
+        error = "new link must start with http:// or https://";
+        ORIBUS_LOG_WARN("hot refresh rejected a non-HTTP URL: %s", trimmed.c_str());
+        return false;
+    }
+
+    std::shared_ptr<Job> job;
+    JobState state = JobState::Queued;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        job = impl_->find_locked(id);
+        if (!job)
+        {
+            error = "job does not exist";
+            return false;
+        }
+        state = job->get_state();
+    }
+
+    if (!job_state_allows_hot_refresh(state))
+    {
+        error = (state == JobState::Completed)
+                    ? "job is already complete"
+                    : "job is not downloading or link-expired";
+        ORIBUS_LOG_WARN("hot refresh: job %llu is not eligible (%s)",
+                        static_cast<unsigned long long>(id), job_state_name(state));
+        return false;
+    }
+
+    const HotRefreshTarget existing = job->target_snapshot();
+    const uint64_t epoch_before = job->target_epoch.load();
+
+    // Probe BEFORE touching the live target: an invalid/HTML/expired link must
+    // leave the running job exactly as it was. The probe follows redirects and
+    // exercises the same HTML-for-binary guard as the normal startup path.
+    HttpAuth probe_auth = existing.auth();
+    const std::string clean_referer = sanitize_header_value(referer);
+    const std::string clean_cookie = sanitize_header_value(cookie);
+    if (!clean_referer.empty())
+        probe_auth.referer = clean_referer;
+    if (!clean_cookie.empty())
+        probe_auth.cookie = clean_cookie;
+
+    UrlInfo probe;
+    const bool probe_ok = HttpClient::probe(trimmed, probe, probe_auth);
+
+    HotRefreshState current;
+    current.target = existing;
+    current.link_expired = job->link_expired.load();
+    current.range_expired = job->range_expired.load();
+    current.hedge_cooldown_until = job->hedge_cooldown_until.load();
+    current.http_status = job->http_status.load();
+    current.total = job->total.load();
+    current.done = job->done.load();
+    current.active_streams = job->active_fetches.load();
+    {
+        std::lock_guard<std::mutex> guard(job->range_mutex);
+        current.claim_count = job->ranges.count();
+        current.remaining_bytes = job->ranges.total_remaining();
+    }
+    current.target_epoch = epoch_before;
+
+    const HotRefreshResult plan =
+        plan_hot_refresh(current, trimmed, referer, cookie, probe, job->filename);
+    if (!plan.ok || !probe_ok)
+    {
+        error = plan.ok ? (probe.error.empty() ? "could not validate the new link"
+                                               : probe.error)
+                        : plan.error;
+        ORIBUS_LOG_WARN("hot refresh rejected for job %llu: %s",
+                        static_cast<unsigned long long>(id), error.c_str());
+        boot_log_note("[download] job %llu hot refresh rejected: %s",
+                      static_cast<unsigned long long>(id), error.c_str());
+        return false;
+    }
+
+    // The probe can take a moment; the job may have finished or been cancelled
+    // while it ran. Re-check before touching a completed/cancelled target.
+    const JobState state_after_probe = job->get_state();
+    if (state_after_probe != JobState::Downloading &&
+        state_after_probe != JobState::LinkExpired)
+    {
+        error = "job finished while the new link was being validated";
+        ORIBUS_LOG_WARN("hot refresh: job %llu changed state to %s during the probe",
+                        static_cast<unsigned long long>(id), job_state_name(state_after_probe));
+        return false;
+    }
+
+    // Atomic target swap: everything a worker can observe is replaced under one
+    // lock, while sockets already inside fetch() keep the snapshot they copied.
+    {
+        std::lock_guard<std::mutex> target_guard(job->target_mutex);
+        job->url = plan.next.target.url;
+        job->resolved_url = plan.next.target.resolved_url;
+        job->referer = plan.next.target.referer;
+        job->cookie = plan.next.target.cookie;
+    }
+
+    job->link_expired.store(false);
+    job->link_expired_at.store(0);
+    job->range_expired.store(false);
+    job->hedge_cooldown_until.store(0);
+    job->http_status.store(0);
+    job->resume_refused.store(false);
+    job->range_ignored.store(false);
+    job->error.clear();
+    job->target_epoch.store(plan.next.target_epoch);
+    job->wake_epoch.fetch_add(1);
+
+    // Persist the fresh URL with the current completed intervals. A job that
+    // already settled into LinkExpired must load this sidecar without being
+    // rejected by its URL comparison.
+    if (!job->state_path.empty())
+        save_job_state(*job);
+
+    if (state == JobState::LinkExpired || job->get_state() == JobState::LinkExpired)
+    {
+        // No workers own this job any more: re-queue it. process() restores the
+        // sidecar and resumes from the exact completed byte ranges.
+        job->pause_req.store(false);
+        job->cancel_req.store(false);
+        job->set_state(JobState::Queued);
+        impl_->global_pause.store(false);
+    }
+
+    ORIBUS_LOG_INFO("job %llu hot-refreshed live: %s -> %s (%s, done=%s, streams=%d)",
+                    static_cast<unsigned long long>(id), existing.url.c_str(),
+                    plan.next.target.url.c_str(),
+                    (!plan.next.target.referer.empty() || !plan.next.target.cookie.empty())
+                        ? "with session headers"
+                        : "no session headers",
+                    format_bytes(job->done.load()).c_str(), job->active_fetches.load());
+    boot_log_note("[download] job %llu hot-refreshed live, %d stream(s) still draining",
+                  static_cast<unsigned long long>(id), job->active_fetches.load());
 
     impl_->wake();
     return true;
@@ -789,6 +980,7 @@ void IdmEngine::resume(uint64_t id)
             job->pause_req.store(false);
             job->cancel_req.store(false);
             job->link_expired.store(false);
+            job->link_expired_at.store(0);
             job->range_expired.store(false);
             job->hedge_cooldown_until.store(0);
             job->error.clear();
@@ -875,6 +1067,7 @@ void IdmEngine::resume_all()
                 job->pause_req.store(false);
                 job->cancel_req.store(false);
                 job->link_expired.store(false);
+                job->link_expired_at.store(0);
                 job->range_expired.store(false);
                 job->hedge_cooldown_until.store(0);
                 job->error.clear();
@@ -928,8 +1121,9 @@ std::vector<JobInfo> IdmEngine::jobs() const
     {
         JobInfo info;
         info.id = job->id;
-        info.url = job->url;
-        info.filename = job->filename.empty() ? filename_from_url(job->url) : job->filename;
+        const HotRefreshTarget target = job->target_snapshot();
+        info.url = target.url;
+        info.filename = job->filename.empty() ? filename_from_url(target.url) : job->filename;
         info.path = job->path;
         info.error = job->error;
         info.state = job->get_state();
@@ -941,7 +1135,9 @@ std::vector<JobInfo> IdmEngine::jobs() const
         info.http_status = job->http_status.load();
         info.resumable = !job->state_path.empty() && file_exists(job->state_path);
         info.extracted = job->extracted.load();
-        info.custom_headers = !job->referer.empty() || !job->cookie.empty();
+        info.custom_headers = !target.referer.empty() || !target.cookie.empty();
+        info.link_expired = job->link_expired.load();
+        info.active_streams = job->active_fetches.load();
         result.push_back(info);
     }
 
@@ -1136,6 +1332,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 {
     job->pause_req.store(false);
     job->link_expired.store(false);
+    job->link_expired_at.store(0);
     job->resume_refused.store(false);
     job->range_expired.store(false);
     job->hedge_cooldown_until.store(0);
@@ -1152,12 +1349,14 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             return;
         }
 
+        const HotRefreshTarget probe_target = job->target_snapshot();
         UrlInfo info;
-        if (!HttpClient::probe(job->url, info, job->auth()))
+        if (!HttpClient::probe(probe_target.url, info, probe_target.auth()))
         {
             job->error = info.error.empty() ? "could not query the server" : info.error;
             job->http_status.store(info.status);
-            ORIBUS_LOG_ERROR("probe failed for %s: %s", job->url.c_str(), job->error.c_str());
+            ORIBUS_LOG_ERROR("probe failed for %s: %s", probe_target.url.c_str(),
+                             job->error.c_str());
             job->set_state(JobState::Failed);
             return;
         }
@@ -1172,10 +1371,14 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                                                            : info.filename;
         job->filename = sanitize_filename(resolved);
 
-        if (!info.final_url.empty() && info.final_url != job->url)
+        if (!info.final_url.empty() && info.final_url != probe_target.url)
         {
-            job->resolved_url = info.final_url;
-            ORIBUS_LOG_INFO("resolved %s -> %s", job->url.c_str(), info.final_url.c_str());
+            {
+                std::lock_guard<std::mutex> target_guard(job->target_mutex);
+                job->resolved_url = info.final_url;
+            }
+            ORIBUS_LOG_INFO("resolved %s -> %s", probe_target.url.c_str(),
+                            info.final_url.c_str());
         }
 
         // The free-space decision needs to know whether a .state sidecar will
@@ -1270,6 +1473,9 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                     format_bytes(job->done.load()).c_str());
 
     // --- Worker bookkeeping ------------------------------------------------
+    const uint64_t process_target_epoch = job->target_epoch.load();
+    const uint64_t process_latch_events = job->link_latch_events.load();
+
     std::vector<WorkerCode> outcomes(kMaxWorkers, WorkerCode::Ok);
     std::mutex error_mutex;
     std::string first_error;
@@ -1282,6 +1488,51 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
     const CancelCheck cancelled = [this, &job]() {
         return job->cancel_req.load() || job->pause_req.load() || !impl_->running.load();
+    };
+
+    // Keep the /api/status `active_streams` counter honest: only a request that
+    // is actually inside HttpClient::fetch() is a draining stream.
+    struct FetchGuard
+    {
+        std::atomic<int> &counter;
+        explicit FetchGuard(std::atomic<int> &value) : counter(value) { counter.fetch_add(1); }
+        ~FetchGuard() { counter.fetch_sub(1); }
+    };
+
+    enum class LatchWait
+    {
+        Resumed,    // a hot refresh cleared the latch: keep working
+        TimedOut,   // grace expired: settle into LinkExpired
+        Cancelled,
+        Paused
+    };
+
+    // Park a worker while the token is expired. Healthy sockets that were
+    // already in fetch() run to completion first; idle slots wait here so a
+    // pasted link can wake them instead of tearing the job down. The window is
+    // bounded by kLinkExpiredGraceMs, so a link the user never replaces still
+    // settles into the resumable LinkExpired state.
+    auto wait_for_refresh = [&]() -> LatchWait {
+        uint64_t expired_at = job->link_expired_at.load();
+        if (expired_at == 0)
+            expired_at = now_ms();
+
+        for (;;)
+        {
+            if (job->cancel_req.load() || !impl_->running.load())
+                return LatchWait::Cancelled;
+            if (job->pause_req.load())
+                return LatchWait::Paused;
+            if (!job->link_expired.load())
+                return LatchWait::Resumed;
+
+            const uint64_t now = now_ms();
+            if (now >= expired_at && now - expired_at >= kLinkExpiredGraceMs)
+                return LatchWait::TimedOut;
+
+            // 100 ms keeps the UI response immediate without spinning.
+            sceKernelUsleep(100 * 1000);
+        }
     };
 
     // Every worker owns one coalescing writer. The limit/commit callbacks are
@@ -1315,7 +1566,6 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     // left, including the case where a thief shrank `end` under us.
     auto drain_claim = [&](int slot, ChunkWriter &writer) -> ClaimResult {
         int attempts = 0;
-        const std::string &fetch_url = job->resolved_url.empty() ? job->url : job->resolved_url;
 
         for (;;)
         {
@@ -1326,9 +1576,19 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
             // Job-wide single strike: once the latch is set, no worker opens
             // another request. Sockets already inside fetch() finish their
-            // current range and are not replaced.
+            // current range and keep draining; idle slots park briefly so a live
+            // hot refresh can wake them instead of waiting for a restart.
             if (job->link_expired.load())
+            {
+                const LatchWait wait = wait_for_refresh();
+                if (wait == LatchWait::Resumed)
+                    continue;
+                if (wait == LatchWait::Paused)
+                    return ClaimResult::Paused;
+                if (wait == LatchWait::Cancelled)
+                    return ClaimResult::Cancelled;
                 return ClaimResult::Exit;
+            }
 
             uint64_t pos = 0;
             uint64_t end = 0;
@@ -1359,10 +1619,20 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 return writer.append(data, length);
             };
 
-            const bool ok = HttpClient::fetch(fetch_url, pos, request_end, sink, cancelled,
-                                              &status, &bytes, &error, job->auth(),
-                                              &range_dropped, &content_type,
-                                              &content_length_known, &content_length);
+            // Copy the target for THIS request. A hot refresh can swap the
+            // job's strings at any point; this local snapshot keeps an already
+            // open stream on the URL it was authenticated with.
+            const HotRefreshTarget target = job->target_snapshot();
+            const std::string fetch_url = target.fetch_url();
+
+            bool ok = false;
+            {
+                FetchGuard fetching(job->active_fetches);
+                ok = HttpClient::fetch(fetch_url, pos, request_end, sink, cancelled,
+                                       &status, &bytes, &error, target.auth(),
+                                       &range_dropped, &content_type,
+                                       &content_length_known, &content_length);
+            }
             const bool flushed = writer.flush();
 
             if (!flushed)
@@ -1409,7 +1679,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             // remaining bytes stay in .state; other live sockets keep draining.
             if (http_status_is_link_expired(status))
             {
-                job->link_expired.store(true);
+                mark_link_expired(*job);
                 job->range_expired.store(true);
                 {
                     char message[96];
@@ -1444,7 +1714,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
                 if (response_invalidates_saved_progress(meta, total, has_progress))
                 {
-                    job->link_expired.store(true);
+                    mark_link_expired(*job);
                     note_error(content_type_is_html(content_type)
                                    ? "server returned an HTML page (progress kept)"
                                    : "server payload size changed (progress kept)");
@@ -1526,11 +1796,15 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 !(job->cancel_req.load() || job->pause_req.load() || !impl_->running.load()))
                 sceKernelUsleep(retry_jitter_ms * 1000);
 
-            for (int sleep_slice = 0; sleep_slice < attempts * 5; ++sleep_slice)
+            const uint64_t retry_epoch = job->wake_epoch.load();
+            for (int sleep_slice = 0; sleep_slice < attempts * 10; ++sleep_slice)
             {
                 if (job->cancel_req.load() || job->pause_req.load() || !impl_->running.load())
                     break;
-                sceKernelUsleep(200 * 1000);
+                // A hot refresh must not wait out the remaining backoff.
+                if (job->link_expired.load() || job->wake_epoch.load() != retry_epoch)
+                    break;
+                sceKernelUsleep(100 * 1000);
             }
         }
     };
@@ -1562,8 +1836,8 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         if (!launched)
             return ProbeResult::NotLaunched;
 
-        const std::string &fetch_url =
-            job->resolved_url.empty() ? job->url : job->resolved_url;
+        const HotRefreshTarget target = job->target_snapshot();
+        const std::string fetch_url = target.fetch_url();
 
         ChunkWriter probe_writer = make_writer(slot);
         uint64_t begin = 0;
@@ -1608,10 +1882,14 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         uint64_t content_length = 0;
         const int64_t request_end = total > 0 ? static_cast<int64_t>(end - 1) : -1;
 
-        const bool ok = HttpClient::fetch(fetch_url, begin, request_end, probe_sink, cancelled,
-                                          &status, &bytes, &error, job->auth(), &range_dropped,
-                                          &content_type, &content_length_known,
-                                          &content_length);
+        bool ok = false;
+        {
+            FetchGuard fetching(job->active_fetches);
+            ok = HttpClient::fetch(fetch_url, begin, request_end, probe_sink, cancelled,
+                                   &status, &bytes, &error, target.auth(), &range_dropped,
+                                   &content_type, &content_length_known,
+                                   &content_length);
+        }
         const bool flushed = probe_writer.flush();
 
         if (!committed)
@@ -1659,7 +1937,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             {
                 // One expired probe is enough: stop every future steal, hedge
                 // and tail race, and let the authenticated sockets drain.
-                job->link_expired.store(true);
+                mark_link_expired(*job);
                 job->range_expired.store(true);
                 ORIBUS_LOG_WARN("%s probe for slot %d hit an expired link; "
                                 "latch set, live sockets keep draining",
@@ -1691,8 +1969,21 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
         for (;;)
         {
+            if (job->link_expired.load())
+            {
+                const LatchWait wait = wait_for_refresh();
+                if (wait == LatchWait::Resumed)
+                    continue;
+                if (wait == LatchWait::Paused)
+                    return WorkerCode::Paused;
+                if (wait == LatchWait::Cancelled)
+                    return WorkerCode::Cancelled;
+                return WorkerCode::Ok;
+            }
+
             bool hedged = false;
             bool needs_race = false;
+            bool expired_here = false;
             uint64_t start = 0;
             bool have_work = false;
             {
@@ -1704,10 +1995,14 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
                     // A hedged victim exits: the reserve already took its work,
                     // which is what keeps the active connection count at 16.
-                    if (hedged || job->link_expired.load())
+                    if (hedged)
                         return WorkerCode::Ok;
 
-                    if (!job->ranges.acquire(slot) && !job->ranges.steal(slot))
+                    if (job->link_expired.load())
+                    {
+                        expired_here = true;
+                    }
+                    else if (!job->ranges.acquire(slot) && !job->ranges.steal(slot))
                     {
                         // Nothing left to acquire or bisect. In the final
                         // < 16 MiB stay alive and race the largest remaining
@@ -1722,6 +2017,9 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 start = job->ranges.position(slot);
                 have_work = job->ranges.remaining(slot) > 0;
             }
+
+            if (expired_here)
+                continue;
 
             if (needs_race)
             {
@@ -1747,6 +2045,15 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                     case ProbeResult::Paused:
                         return WorkerCode::Paused;
                     case ProbeResult::Expired:
+                        // Park until the grace window ends or a live refresh
+                        // clears the latch, then continue instead of dying.
+                        switch (wait_for_refresh())
+                        {
+                        case LatchWait::Resumed:  continue;
+                        case LatchWait::Paused:   return WorkerCode::Paused;
+                        case LatchWait::Cancelled: return WorkerCode::Cancelled;
+                        case LatchWait::TimedOut: return WorkerCode::Ok;
+                        }
                         return WorkerCode::Ok;
                     case ProbeResult::NotLaunched:
                     case ProbeResult::Aborted:
@@ -1759,7 +2066,15 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 if (job->pause_req.load())
                     return WorkerCode::Paused;
                 if (job->link_expired.load())
-                    return WorkerCode::Ok;
+                {
+                    switch (wait_for_refresh())
+                    {
+                    case LatchWait::Resumed:  continue;
+                    case LatchWait::Paused:   return WorkerCode::Paused;
+                    case LatchWait::Cancelled: return WorkerCode::Cancelled;
+                    case LatchWait::TimedOut: return WorkerCode::Ok;
+                    }
+                }
 
                 {
                     std::lock_guard<std::mutex> guard(job->range_mutex);
@@ -1784,6 +2099,19 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             case ClaimResult::Done:
                 break;
             case ClaimResult::Exit:
+                // Exit can mean "the grace window expired" (latch still set) or
+                // an unrelated end (HTML page, throttle, retry budget). Only
+                // the latch case parks; the next loop iteration re-checks it.
+                if (job->link_expired.load())
+                {
+                    switch (wait_for_refresh())
+                    {
+                    case LatchWait::Resumed:  continue;
+                    case LatchWait::Paused:   return WorkerCode::Paused;
+                    case LatchWait::Cancelled: return WorkerCode::Cancelled;
+                    case LatchWait::TimedOut: return WorkerCode::Ok;
+                    }
+                }
                 return WorkerCode::Ok;
             case ClaimResult::Cancelled:
                 return WorkerCode::Cancelled;
@@ -1833,6 +2161,18 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             if (job->pause_req.load())
                 return WorkerCode::Paused;
 
+            if (job->link_expired.load())
+            {
+                switch (wait_for_refresh())
+                {
+                case LatchWait::Resumed:  break;
+                case LatchWait::Paused:   return WorkerCode::Paused;
+                case LatchWait::Cancelled: return WorkerCode::Cancelled;
+                case LatchWait::TimedOut: return WorkerCode::Ok;
+                }
+                continue;
+            }
+
             const int victim = hedge_request[reserve_index].exchange(-1);
             if (victim < 0)
             {
@@ -1870,7 +2210,13 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                         }
                         else if (probe == ProbeResult::Expired)
                         {
-                            return WorkerCode::Ok;
+                            switch (wait_for_refresh())
+                            {
+                            case LatchWait::Resumed:  break;
+                            case LatchWait::Paused:   return WorkerCode::Paused;
+                            case LatchWait::Cancelled: return WorkerCode::Cancelled;
+                            case LatchWait::TimedOut: return WorkerCode::Ok;
+                            }
                         }
                     }
                 }
@@ -2228,6 +2574,26 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         job->error = "cancelled";
         job->set_state(JobState::Cancelled);
         ORIBUS_LOG_INFO("job %llu cancelled", static_cast<unsigned long long>(job->id));
+        return;
+    }
+
+    // A hot refresh can land in the tiny window where the grace window expires
+    // and the workers are already unwinding. The latch is clear but this pass
+    // still owns the descriptor; re-queue so the new target is used without
+    // losing the ranges that were flushed just above.
+    if (job->target_epoch.load() != process_target_epoch &&
+        job->link_latch_events.load() != process_latch_events &&
+        !job->link_expired.load() && job->get_state() == JobState::Downloading &&
+        (total == 0 || done < total))
+    {
+        save_job_state(*job);
+        close(fd);
+        job->speed.store(0.0);
+        job->error.clear();
+        job->set_state(JobState::Queued);
+        ORIBUS_LOG_INFO("job %llu re-queued after a live refresh, %s preserved",
+                        static_cast<unsigned long long>(job->id),
+                        format_bytes(done).c_str());
         return;
     }
 

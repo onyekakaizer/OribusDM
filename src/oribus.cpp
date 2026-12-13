@@ -5,6 +5,7 @@
 
 #include "boot_log.hpp"
 #include "ps4_statfs.hpp"
+#include "ps4_modules.hpp"
 #include "storage_diag.hpp"
 #include "storage_info.hpp"
 
@@ -842,10 +843,55 @@ StorageInfo storage_info(const std::string &path)
     if (path.rfind("/mnt/usb", 0) == 0)
         return resolve_usb_storage(probe, {kUsbDir, kUsbDir2});
 
-    // /user is the console's main user-data partition; when /data is not mounted
-    // yet it is a better answer than the root filesystem.
     const bool internal = path == "/" || path.rfind("/data", 0) == 0 ||
                           path.rfind("/user", 0) == 0;
+
+    // v1.0.22: ask the firmware's own counters first. On retail hardware the
+    // sandbox can refuse fstatfs() with EPERM (errno=1) and hide /user and
+    // /data from getfsstat(); libSceAppInstUtil / libkernel still know the real
+    // internal free space when the exports are present.
+    if (path.rfind("/data", 0) == 0 || path.rfind("/user", 0) == 0)
+    {
+        Ps4StorageReading reading;
+        if (ps4_internal_free_space(path, reading) && reading.ok)
+        {
+            StorageInfo info;
+            info.free_bytes = reading.free_bytes;
+            info.total_bytes = reading.total_bytes;
+            info.ok = info.total_bytes > 0;
+            info.mount = path;
+
+            if (info.ok)
+            {
+                StorageDiag diag;
+                diag.path = is_data_pkg_path(path) ? "/data/pkg" : path;
+                diag.provider = reading.provider;
+                diag.fstatfs_ok = true;
+                diag.mount = info.mount;
+                diag.total_bytes = info.total_bytes;
+                diag.free_bytes = info.free_bytes;
+                record_storage_diag(format_storage_diag(diag));
+
+                ORIBUS_LOG_INFO("[storage] primary provider %s answered for %s: "
+                                "total=%llu free=%llu",
+                                reading.provider.c_str(), path.c_str(),
+                                static_cast<unsigned long long>(info.total_bytes),
+                                static_cast<unsigned long long>(info.free_bytes));
+                boot_log_note("[storage] %s -> %s free=%llu",
+                              reading.provider.c_str(), path.c_str(),
+                              static_cast<unsigned long long>(info.free_bytes));
+                return info;
+            }
+        }
+        else if (!reading.detail.empty())
+        {
+            ORIBUS_LOG_INFO("[storage] primary provider miss for %s: %s",
+                            path.c_str(), reading.detail.c_str());
+        }
+    }
+
+    // /user is the console's main user-data partition; when /data is not mounted
+    // yet it is a better answer than the root filesystem.
     return resolve_storage(path, probe,
                            internal ? std::vector<std::string>{"/user"}
                                     : std::vector<std::string>{});

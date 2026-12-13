@@ -29,6 +29,8 @@ struct StorageDiag
     bool getfsstat_used = false;
     bool getfsstat_ok = false;
     std::string getfsstat_detail;  // "4 mounts", "unavailable (...)"
+    // v1.0.22 primary provider (libSceAppInstUtil / libkernel), when exported.
+    std::string provider;
     std::string mount;             // mount that answered
     uint64_t total_bytes = 0;
     uint64_t free_bytes = 0;
@@ -40,6 +42,9 @@ inline std::string format_storage_diag(const StorageDiag &diag)
 {
     std::string text = diag.path.empty() ? std::string("/data/pkg") : diag.path;
     text += ": ";
+
+    if (!diag.provider.empty())
+        text += diag.provider + "; ";
 
     if (diag.fstatfs_ok)
     {

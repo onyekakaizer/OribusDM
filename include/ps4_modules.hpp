@@ -37,6 +37,24 @@ int32_t load_system_module(const char *const *paths, size_t path_count,
                            const std::string &name_filter, uint32_t internal_id,
                            std::string &resolved_name, std::string &error);
 
+// Primary internal free-space provider for retail firmware. The sandboxed
+// fstatfs() can fail with EPERM (errno=1) and getfsstat() can hide /user and
+// /data entirely, so v1.0.22 resolves the firmware's own counters at runtime:
+//   libSceAppInstUtil.sprx -> sceAppInstUtilGetSize
+//   libkernel / libkernel_sys -> sceKernelGetFilesystemFreeSpace
+// Both are dlsym-only (no hard import), and a miss falls through to the
+// existing fstatfs()/getfsstat() path in storage_info().
+struct Ps4StorageReading
+{
+    bool ok = false;
+    uint64_t free_bytes = 0;
+    uint64_t total_bytes = 0;
+    std::string provider;   // e.g. "sceKernelGetFilesystemFreeSpace"
+    std::string detail;     // one-line diagnostic for storage_diag
+};
+
+bool ps4_internal_free_space(const std::string &path, Ps4StorageReading &out);
+
 } // namespace oribus
 
 #endif // ORIBUS_PS4_MODULES_HPP
