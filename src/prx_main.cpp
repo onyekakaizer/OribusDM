@@ -17,6 +17,8 @@
 #include "boot_log.hpp"
 #include "idm_engine.hpp"
 #include "oribus.hpp"
+#include "pkg_header.hpp"
+#include "prx_guard.hpp"
 #include "ps4_modules.hpp"
 #include "single_instance.hpp"
 #include "web_paste_server.hpp"
@@ -29,6 +31,10 @@
 #include <pthread.h>
 
 #include <orbis/libkernel.h>
+
+// libSceLibcInternal/libc exposes the host program name. The prototype is kept
+// local because the OpenOrbis header stubs it as a parameterless function.
+extern "C" const char *getprogname(void);
 
 using namespace oribus;
 
@@ -70,11 +76,51 @@ using SysUtilNotifyFn = int32_t (*)(int32_t type, const char *message);
 
 SysUtilNotifyFn g_sysutil_notify = nullptr;
 bool g_crt_initialized = false;
+std::atomic<bool> g_module_started{false};
 
 void plugin_notify(const char *message)
 {
     if (g_sysutil_notify != nullptr && message != nullptr)
         g_sysutil_notify(0, message);
+}
+
+// Read the host identity without trusting any single source:
+//   - getprogname() identifies the loaded program when libc knows it;
+//   - /app0/sce_sys/param.sfo TITLE_ID identifies the app mounted as app0.
+// SceShellUI runs as NPXS20001; ORBD00001 means the .pkg app; anything else
+// with a title id is a game. Unknown hosts are refused rather than guessed.
+PrxHostIdentity read_host_identity()
+{
+    PrxHostIdentity identity;
+
+    const char *process_name = getprogname();
+    if (process_name != nullptr)
+        identity.process_name = process_name;
+
+    FILE *file = fopen("/app0/sce_sys/param.sfo", "rb");
+    if (file != nullptr)
+    {
+        uint8_t data[4096];
+        const size_t length = fread(data, 1, sizeof(data), file);
+        fclose(file);
+
+        PkgSfoInfo sfo;
+        if (parse_sfo_window(data, length, sfo))
+            identity.title_id = sfo.title_id;
+    }
+
+    return identity;
+}
+
+PrxHostVerdict evaluate_host_guard()
+{
+    const PrxHostIdentity identity = read_host_identity();
+    const PrxHostVerdict verdict = classify_prx_host(identity);
+
+    boot_log_note("host guard: process='%s' title='%s' -> %s",
+                  identity.process_name.c_str(), identity.title_id.c_str(),
+                  prx_host_verdict_text(verdict));
+    return verdict;
 }
 
 bool resolve_sysutil_notification()
@@ -293,6 +339,15 @@ __attribute__((visibility("default"))) int32_t module_start(size_t argc, const v
     (void)argc;
     (void)argv;
 
+    // A loader may call _init and the exported module_start in the same load.
+    // This atomic is the single authoritative gate: the second call returns
+    // before touching CRT state, the lock, or the network stack.
+    if (g_module_started.exchange(true))
+    {
+        boot_log_note("module_start ignored: already initialized in this process");
+        return 0;
+    }
+
     // .init_array entry points are executed here because crtlib.o (which does
     // this for eboot.bin) is not linked into the PRX. Guarded: some loaders call
     // _init and the exported module_start in the same load.
@@ -305,6 +360,16 @@ __attribute__((visibility("default"))) int32_t module_start(size_t argc, const v
 
     boot_log_open();
     boot_log_note("OribusDM.prx module_start (v%s)", kAppVersion);
+
+    // Never let a [default] misconfiguration start a second engine inside the
+    // OribusDM .pkg app or a game process.
+    const PrxHostVerdict host_verdict = evaluate_host_guard();
+    if (host_verdict != PrxHostVerdict::AllowShellUI)
+    {
+        boot_log_note("module_start aborted: %s",
+                      prx_host_verdict_text(host_verdict));
+        return 0;
+    }
 
     resolve_sysutil_notification();
 
@@ -327,6 +392,7 @@ __attribute__((visibility("default"))) int32_t module_stop(size_t argc, const vo
     stop_runtime();
     set_notify_handler(nullptr);
     boot_log_close();
+    g_module_started.store(false);
     return 0;
 }
 

@@ -6,7 +6,8 @@
  * application compares that bundled copy against
  * /data/GoldHEN/plugins/OribusDM.prx and copies it only when it is missing or
  * byte-different, then ensures the plugin is listed exactly once under
- * [default] in /data/GoldHEN/plugins.ini.
+ * [SceShellUI] in /data/GoldHEN/plugins.ini and removes any stale [default]
+ * entry so GoldHEN never injects the PRX into games or the .pkg app.
  *
  * All helpers are header-only and parameterised by path so the host test suite
  * can exercise the byte-diff and INI idempotency rules without touching /data.
@@ -136,11 +137,20 @@ inline bool plugins_ini_is_section(const std::string &line, const std::string &n
     return to_lower(trim(trimmed.substr(1, trimmed.size() - 2))) == to_lower(name);
 }
 
-// Insert `entry` exactly once under [default], preserving every other line and
-// section. If the entry already exists in place the returned string is
-// byte-identical to the input (modulo CRLF normalisation), which makes the
-// operation safe to run on every boot.
-inline std::string ensure_plugins_ini_entry(const std::string &content, const std::string &entry)
+// GoldHEN injects [default] plugins into every title, including games and the
+// OribusDM .pkg app itself. The background PRX must only ever load into
+// SceShellUI, so the target section is explicit and [default] is purged.
+constexpr const char *kGoldhenPluginSection = "SceShellUI";
+constexpr const char *kGoldhenDefaultSection = "default";
+
+// Ensure `entry` appears exactly once under `target_section` while removing
+// every occurrence from `purge_section` (the historical [default] line).
+// Comments, unrelated entries and all other sections are preserved. Running
+// the function twice produces a byte-identical string.
+inline std::string ensure_plugins_ini_entry(
+    const std::string &content, const std::string &entry,
+    const std::string &target_section = kGoldhenPluginSection,
+    const std::string &purge_section = kGoldhenDefaultSection)
 {
     std::vector<std::string> lines;
     std::string current;
@@ -165,11 +175,14 @@ inline std::string ensure_plugins_ini_entry(const std::string &content, const st
         lines.push_back(current);
     }
 
-    std::vector<std::string> output;
-    output.reserve(lines.size() + 2);
+    const std::string target = to_lower(trim(target_section));
+    const std::string purge = to_lower(trim(purge_section));
 
-    bool in_default = false;
-    bool saw_default = false;
+    std::vector<std::string> output;
+    output.reserve(lines.size() + 3);
+
+    std::string in_section;
+    bool saw_target = false;
     bool inserted = false;
 
     for (const std::string &line : lines)
@@ -180,21 +193,21 @@ inline std::string ensure_plugins_ini_entry(const std::string &content, const st
 
         if (is_section)
         {
-            if (in_default && !inserted)
+            if (in_section == target && !inserted)
             {
                 output.push_back(entry);
                 inserted = true;
             }
 
-            in_default = plugins_ini_is_section(line, "default");
-            if (in_default)
-                saw_default = true;
+            in_section = to_lower(trim(trimmed.substr(1, trimmed.size() - 2)));
+            if (in_section == target)
+                saw_target = true;
 
             output.push_back(line);
             continue;
         }
 
-        if (in_default && plugins_ini_line_is_entry(line, entry))
+        if (in_section == target && plugins_ini_line_is_entry(line, entry))
         {
             if (!inserted)
             {
@@ -202,27 +215,28 @@ inline std::string ensure_plugins_ini_entry(const std::string &content, const st
                 output.push_back(line);
                 inserted = true;
             }
-            // Drop every duplicate under [default].
+            // Drop every duplicate under the target section.
+            continue;
+        }
+
+        if (in_section == purge && plugins_ini_line_is_entry(line, entry))
+        {
+            // Never let GoldHEN inject this PRX into games or the .pkg app.
             continue;
         }
 
         output.push_back(line);
     }
 
-    if (in_default && !inserted)
+    if (in_section == target && !inserted)
     {
         output.push_back(entry);
         inserted = true;
     }
 
-    if (!saw_default)
+    if (!saw_target)
     {
-        output.insert(output.begin(), entry);
-        output.insert(output.begin(), "[default]");
-    }
-    else if (!inserted)
-    {
-        // Defensive: a malformed file with no reachable end-of-[default] block.
+        output.push_back(std::string("[") + target_section + "]");
         output.push_back(entry);
     }
 
@@ -327,7 +341,8 @@ inline PluginInstallResult install_background_plugin_at(const std::string &sourc
         result.up_to_date = true;
     }
 
-    // plugins.ini: inject once under [default], preserving every other line.
+    // plugins.ini: inject once under [SceShellUI], purge [default], and
+    // preserve every other line.
     std::string ini_content;
     const bool ini_exists = read_text_file(ini, ini_content);
     const std::string updated = ensure_plugins_ini_entry(ini_content, destination);
