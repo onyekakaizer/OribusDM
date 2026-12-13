@@ -10,9 +10,11 @@
 #include "download_state.hpp"
 #include "http_client.hpp"
 #include "link_guard.hpp"
+#include "range_scheduler.hpp"
 #include "oribus.hpp"
 #include "thread_util.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -130,19 +132,14 @@ struct IdmEngine::Job
     bool single_retry_done = false;
 
     int chunk_count = 1;
-    uint64_t chunk_start[kMaxConnections] = {};
-    uint64_t chunk_end[kMaxConnections] = {};
-    std::atomic<uint64_t> chunk_done[kMaxConnections];
 
-    Job()
-    {
-        for (int i = 0; i < kMaxConnections; ++i)
-        {
-            chunk_done[i].store(0);
-            chunk_start[i] = 0;
-            chunk_end[i] = 0;
-        }
-    }
+    // Dynamic range claims, work stealing and the two reserve hedge slots.
+    // Every access goes through range_mutex; the scheduler itself is plain
+    // data so its arithmetic can be unit tested without threads.
+    RangeScheduler ranges;
+    std::mutex range_mutex;
+    std::atomic<bool> range_expired{false};
+    std::atomic<uint64_t> hedge_cooldown_until{0};
 
     HttpAuth auth() const
     {
@@ -173,26 +170,48 @@ namespace {
 class ChunkWriter
 {
 public:
-    ChunkWriter(int fd, IdmEngine::Job &job, int index, uint64_t base, uint64_t position)
-        : fd_(fd), job_(job), index_(index), base_(base), committed_(position)
+    ChunkWriter(int fd, IdmEngine::Job &job, int slot)
+        : fd_(fd), job_(job), slot_(slot), committed_(0)
     {
         buffer_.resize(kWriteBufferSize);
     }
 
     uint64_t position() const { return committed_; }
+    bool failed() const { return failed_; }
 
-    // DataSink entry point: copy into the batch, flushing whenever it is full.
+    void reset(uint64_t position)
+    {
+        used_ = 0;
+        committed_ = position;
+    }
+
+    // DataSink entry point. The claim's end may shrink while we are writing
+    // (a thief bisected it), so every copy is capped at the current boundary:
+    // the bytes past it belong to the thief.
     bool append(const uint8_t *data, size_t length)
     {
         if (failed_)
             return false;
 
         size_t offset = 0;
-
         while (offset < length)
         {
+            uint64_t end = 0;
+            {
+                std::lock_guard<std::mutex> guard(job_.range_mutex);
+                end = job_.ranges.claim(slot_).end;
+            }
+
+            const uint64_t write_pos = committed_ + used_;
+            if (write_pos >= end)
+                return false;
+
             const size_t room = buffer_.size() - used_;
-            const size_t take = (length - offset < room) ? (length - offset) : room;
+            const uint64_t allowed64 = end - write_pos;
+            const size_t allowed = allowed64 < room ? static_cast<size_t>(allowed64) : room;
+            const size_t take = std::min(allowed, length - offset);
+            if (take == 0)
+                return false;
 
             std::memcpy(buffer_.data() + used_, data + offset, take);
             used_ += take;
@@ -205,9 +224,6 @@ public:
         return true;
     }
 
-    // Write the pending batch at its absolute offset. Partial writes are retried;
-    // a hard failure is sticky so the worker reports a disk error rather than
-    // retrying the same broken volume as if it were a network hiccup.
     bool flush()
     {
         if (failed_)
@@ -224,7 +240,6 @@ public:
             {
                 if (errno == EINTR)
                     continue;
-
                 used_ = 0;
                 failed_ = true;
                 return false;
@@ -235,29 +250,27 @@ public:
                 failed_ = true;
                 return false;
             }
-
             written += static_cast<size_t>(rc);
         }
 
-        committed_ += static_cast<uint64_t>(used_);
-        job_.chunk_done[index_].store(committed_ - base_);
-        job_.done.fetch_add(static_cast<uint64_t>(used_));
+        committed_ += used_;
+
+        {
+            std::lock_guard<std::mutex> guard(job_.range_mutex);
+            const RangeClaim &claim = job_.ranges.claim(slot_);
+            const uint64_t span = claim.end > claim.begin ? claim.end - claim.begin : 0;
+            const uint64_t done = committed_ > claim.begin ? committed_ - claim.begin : 0;
+            job_.ranges.set_done(slot_, done > span ? span : done);
+        }
+
         used_ = 0;
         return true;
-    }
-
-    // Only valid with no pending bytes: used when a stream restarts at `position`.
-    void reset(uint64_t position)
-    {
-        used_ = 0;
-        committed_ = position;
     }
 
 private:
     int fd_;
     IdmEngine::Job &job_;
-    int index_;
-    uint64_t base_;
+    int slot_;
     uint64_t committed_;
     size_t used_ = 0;
     bool failed_ = false;
@@ -339,9 +352,25 @@ void save_job_state(IdmEngine::Job &job)
     state.cookie = job.cookie;
     state.total = job.total.load();
     state.ranged = job.ranged.load();
-    state.connections = job.chunk_count;
-    for (int i = 0; i < job.chunk_count; ++i)
-        state.chunk_done[i] = job.chunk_done[i].load();
+    state.connections = job.chunk_count > 0 ? job.chunk_count : 1;
+
+    // Completed intervals are the authoritative progress: they survive any
+    // number of splits and hedges, and they merge cleanly.
+    {
+        std::lock_guard<std::mutex> guard(job.range_mutex);
+        const std::vector<std::pair<uint64_t, uint64_t>> intervals = job.ranges.done_intervals();
+
+        state.has_ranges = true;
+        const size_t count = intervals.size() > static_cast<size_t>(kMaxDoneRanges)
+                                 ? static_cast<size_t>(kMaxDoneRanges)
+                                 : intervals.size();
+        state.done_range_count = static_cast<int>(count);
+        for (size_t i = 0; i < count; ++i)
+        {
+            state.done_range_start[i] = intervals[i].first;
+            state.done_range_end[i] = intervals[i].second;
+        }
+    }
 
     if (!write_text_file(job.state_path, serialize_download_state(state)))
         ORIBUS_LOG_WARN("could not persist state for %s", job.filename.c_str());
@@ -364,11 +393,63 @@ bool load_job_state(IdmEngine::Job &job)
     if (state.url != job.url)
         return false;
 
-    if (job.total.load() != 0 && state.total != 0 && state.total != job.total.load())
+    const uint64_t total = job.total.load();
+    if (total != 0 && state.total != 0 && state.total != total)
         return false;
 
-    if (state.connections != job.chunk_count)
+    std::vector<std::pair<uint64_t, uint64_t>> completed;
+
+    if (state.has_ranges)
+    {
+        for (int i = 0; i < state.done_range_count; ++i)
+            completed.push_back({state.done_range_start[i], state.done_range_end[i]});
+    }
+    else
+    {
+        // Legacy fixed-plan sidecar: rebuild the completed intervals from the
+        // saved chunk offsets and the plan those offsets belong to.
+        const int legacy = state.connections < 1
+                               ? 1
+                               : (state.connections > kMaxConnections ? kMaxConnections
+                                                                      : state.connections);
+        const ChunkPlan plan = plan_chunks(total, state.ranged, legacy);
+        if (plan.count != state.connections)
+            return false;
+
+        for (int i = 0; i < plan.count; ++i)
+        {
+            const uint64_t span = plan.end[i] == UINT64_MAX
+                                      ? UINT64_MAX
+                                      : plan.end[i] - plan.start[i] + 1;
+            const uint64_t done = std::min(state.chunk_done[i], span);
+            if (done > 0)
+                completed.push_back({plan.start[i], plan.start[i] + done});
+        }
+    }
+
+    // Only a genuinely ranged download may be split back into parallel
+    // claims; a single-stream sidecar must resume as one sequential stream.
+    const bool can_range = state.ranged && total >= kMinRangedSize;
+    if (!can_range && completed.size() > 1)
+    {
+        ORIBUS_LOG_WARN("state file %s has a multi-range single stream", job.state_path.c_str());
         return false;
+    }
+
+    uint64_t done = 0;
+    {
+        std::lock_guard<std::mutex> guard(job.range_mutex);
+        if (!job.ranges.restore(total, completed,
+                                can_range ? kMaxConnections : 1))
+        {
+            ORIBUS_LOG_WARN("state file %s has unusable ranges", job.state_path.c_str());
+            return false;
+        }
+        job.chunk_count = job.ranges.count();
+        done = job.ranges.total_done();
+    }
+    if (job.chunk_count < 1)
+        job.chunk_count = 1;
 
     // Headers are part of the session: resume with exactly what worked before.
     if (!state.referer.empty())
@@ -376,22 +457,8 @@ bool load_job_state(IdmEngine::Job &job)
     if (!state.cookie.empty())
         job.cookie = state.cookie;
 
-    job.ranged.store(state.ranged && job.chunk_count > 1);
-
-    uint64_t sum = 0;
-    for (int i = 0; i < job.chunk_count; ++i)
-    {
-        const uint64_t span = job.chunk_end[i] > job.chunk_start[i]
-                                  ? (job.chunk_end[i] - job.chunk_start[i] + 1)
-                                  : 0;
-        uint64_t value = state.chunk_done[i];
-        if (span > 0 && value > span)
-            value = span;
-        job.chunk_done[i].store(value);
-        sum += value;
-    }
-
-    job.done.store(sum);
+    job.ranged.store(can_range);
+    job.done.store(done);
     job.probed.store(true);
     return true;
 }
@@ -414,16 +481,11 @@ void apply_chunk_plan(IdmEngine::Job &job)
     if (cap > kMaxConnections)
         cap = kMaxConnections;
 
-    const ChunkPlan plan = plan_chunks(job.total.load(), job.ranged.load(), cap);
-
-    job.chunk_count = plan.count;
-    job.ranged.store(plan.ranged);
-
-    for (int i = 0; i < kMaxConnections; ++i)
-    {
-        job.chunk_start[i] = plan.start[i];
-        job.chunk_end[i] = plan.end[i];
-    }
+    std::lock_guard<std::mutex> guard(job.range_mutex);
+    job.ranges.reset(job.total.load(), job.ranged.load() ? cap : 1);
+    job.chunk_count = job.ranges.count();
+    if (job.chunk_count < 1)
+        job.chunk_count = 1;
 }
 
 std::string unique_destination(const std::string &dir, const std::string &filename)
@@ -1099,17 +1161,10 @@ void IdmEngine::restore_sessions()
             job->ranged.store(conns > 1 && size >= kMinRangedSize);
             job->probed.store(true);
 
-            // Resume on the exact boundaries the sidecar was written with. A
-            // v1.0.11 file holds an 8-way map; planning it with today's 12-way
-            // default would shift every start/end and silently mismatch the
-            // saved offsets, so the saved count is adopted before planning.
-            job->connection_cap = state.ranged ? conns : 1;
-            if (job->connection_cap < 1)
-                job->connection_cap = 1;
-            if (job->connection_cap > kMaxConnections)
-                job->connection_cap = kMaxConnections;
-
-            apply_chunk_plan(*job);
+            // The sidecar is authoritative: v1.0.17 files carry merged
+            // completed intervals (splits and hedges included) and older files
+            // carry a fixed chunk map, which load_job_state converts. No plan is
+            // applied first, so saved offsets are never re-mapped.
             if (!load_job_state(*job))
             {
                 ORIBUS_LOG_WARN("discarding unreadable state file %s", state_file.c_str());
@@ -1145,6 +1200,8 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     job->pause_req.store(false);
     job->link_expired.store(false);
     job->resume_refused.store(false);
+    job->range_expired.store(false);
+    job->hedge_cooldown_until.store(0);
 
     // --- Probe -------------------------------------------------------------
     if (!job->probed.load())
@@ -1204,16 +1261,13 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     }
 
     // --- Resume / planning ------------------------------------------------
-    apply_chunk_plan(*job);
-
     bool resumed = false;
     if (file_exists(job->state_path))
         resumed = load_job_state(*job);
 
     if (!resumed)
     {
-        for (int i = 0; i < kMaxConnections; ++i)
-            job->chunk_done[i].store(0);
+        apply_chunk_plan(*job);
         job->done.store(0);
         remove_state_file(*job);
     }
@@ -1221,10 +1275,6 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     const uint64_t total = job->total.load();
 
     // --- Pre-flight free-space check --------------------------------------
-    // Only a fresh output needs this. A resumed job already owns its extent on
-    // disk, so charging `total` against the free count again would reject a
-    // download that is in fact resumable. The margin also covers the .state
-    // sidecar and any later extraction.
     if (!resumed && total > 0)
     {
         const uint64_t available = free_space(job->dir);
@@ -1259,16 +1309,12 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         }
         else
         {
-            // exFAT/PFS can refuse to reserve the extent; writes still extend the
-            // file on demand, so this is a performance hint, never a failure.
             ORIBUS_LOG_WARN("pre-allocation failed for %s (errno=%d), growing on demand",
                             job->filename.c_str(), errno);
         }
     }
     else if (resumed && total > 0)
     {
-        // Never ftruncate here: the resumed file already spans `total` and may
-        // hold completed chunk data past the first missing byte.
         ORIBUS_LOG_INFO("resuming %s, keeping the existing %s allocation",
                         job->filename.c_str(), format_bytes(total).c_str());
     }
@@ -1283,274 +1329,483 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                     job->chunk_count,
                     format_bytes(job->done.load()).c_str());
 
-    // --- Workers ----------------------------------------------------------
-    const int worker_count = job->chunk_count;
-    std::vector<WorkerCode> outcomes(static_cast<size_t>(worker_count), WorkerCode::Ok);
+    // --- Worker bookkeeping ------------------------------------------------
+    std::vector<WorkerCode> outcomes(kMaxWorkers, WorkerCode::Ok);
     std::mutex error_mutex;
     std::string first_error;
+
+    auto note_error = [&](const std::string &text) {
+        std::lock_guard<std::mutex> guard(error_mutex);
+        if (first_error.empty())
+            first_error = text;
+    };
 
     const CancelCheck cancelled = [this, &job]() {
         return job->cancel_req.load() || job->pause_req.load() || !impl_->running.load();
     };
 
-    std::vector<oribus::Thread> workers;
-    workers.reserve(static_cast<size_t>(worker_count));
-
-    for (int index = 0; index < worker_count; ++index)
+    enum class ClaimResult
     {
-        workers.emplace_back();
-        const bool started = workers.back().start("oribus-chunk", [this, &job, &outcomes, &error_mutex,
-                                                                   &first_error, &cancelled,
-                                                                   fd, index, total]() {
-            const uint64_t base = job->chunk_start[index];
-            const uint64_t last = job->chunk_end[index];
-            const bool ranged = job->ranged.load();
-            uint64_t pos = base + job->chunk_done[index].load();
-            int attempts = 0;
+        Done,       // claim finished (or was clamped by a thief): keep working
+        Exit,       // stop this worker (expired link / throttle / retry budget)
+        Cancelled,
+        Paused,
+        Failed      // disk error
+    };
 
-            try
+    // Drain the current claim. Returns Done when the claim has no unread bytes
+    // left, including the case where a thief shrank `end` under us.
+    auto drain_claim = [&](int slot, ChunkWriter &writer) -> ClaimResult {
+        int attempts = 0;
+
+        for (;;)
+        {
+            if (job->cancel_req.load() || !impl_->running.load())
+                return ClaimResult::Cancelled;
+            if (job->pause_req.load())
+                return ClaimResult::Paused;
+
+            uint64_t pos = 0;
+            uint64_t end = 0;
             {
-            // One heap-backed batch buffer per worker. Progress counters only
-            // advance once a batch is on disk, so a pause/failure can never
-            // record bytes that are still sitting in RAM.
-            ChunkWriter writer(fd, *job, index, base, pos);
+                std::lock_guard<std::mutex> guard(job->range_mutex);
+                if (job->ranges.remaining(slot) == 0)
+                    return ClaimResult::Done;
+                pos = job->ranges.position(slot);
+                end = job->ranges.claim(slot).end;
+            }
+            if (pos >= end)
+                return ClaimResult::Done;
+
+            const bool ranged = job->ranged.load();
+            const int64_t request_end = (ranged && total > 0)
+                                            ? static_cast<int64_t>(end - 1)
+                                            : -1;
+
+            int status = 0;
+            uint64_t bytes = 0;
+            std::string error;
+            bool range_dropped = false;
+            std::string content_type;
+            bool content_length_known = false;
+            uint64_t content_length = 0;
+
             const DataSink sink = [&writer](const uint8_t *data, size_t length) -> bool {
                 return writer.append(data, length);
             };
 
-            for (;;)
+            const bool ok = HttpClient::fetch(job->url, pos, request_end, sink, cancelled,
+                                              &status, &bytes, &error, job->auth(),
+                                              &range_dropped, &content_type,
+                                              &content_length_known, &content_length);
+            const bool flushed = writer.flush();
+
+            if (!flushed)
             {
-                if (job->cancel_req.load() || !impl_->running.load())
+                note_error("cannot write to " + job->filename);
+                return ClaimResult::Failed;
+            }
+
+            if (ok)
+                return ClaimResult::Done;
+
+            if (job->cancel_req.load() || !impl_->running.load())
+                return ClaimResult::Cancelled;
+            if (job->pause_req.load())
+                return ClaimResult::Paused;
+
+            // The sink stops at a boundary that moved under us; that is not a
+            // network failure, the claim is simply finished.
+            {
+                std::lock_guard<std::mutex> guard(job->range_mutex);
+                if (job->ranges.remaining(slot) == 0)
+                    return ClaimResult::Done;
+            }
+
+            // A thief bisected this claim mid-read: re-open at the new, smaller
+            // boundary without spending a retry on it.
+            if (error == "sink rejected the data")
+                continue;
+
+            // An expired session link is not retryable. Return the claim so the
+            // remaining bytes stay in .state; other live sockets keep draining.
+            if (http_status_is_link_expired(status))
+            {
+                job->link_expired.store(true);
+                job->range_expired.store(true);
                 {
-                    outcomes[static_cast<size_t>(index)] = WorkerCode::Cancelled;
-                    return;
+                    char message[96];
+                    snprintf(message, sizeof(message), "HTTP %d (link expired)", status);
+                    note_error(message);
                 }
-                if (job->pause_req.load())
                 {
-                    outcomes[static_cast<size_t>(index)] = WorkerCode::Paused;
-                    return;
+                    std::lock_guard<std::mutex> guard(job->range_mutex);
+                    job->ranges.return_claim(slot);
                 }
-                if (total > 0 && pos > last)
+                ORIBUS_LOG_WARN("%s: HTTP %d, session link expired - progress preserved",
+                                job->filename.c_str(), status);
+                return ClaimResult::Exit;
+            }
+
+            if (range_dropped)
+            {
+                bool has_progress = false;
                 {
-                    outcomes[static_cast<size_t>(index)] = WorkerCode::Ok;
-                    return;
+                    std::lock_guard<std::mutex> guard(job->range_mutex);
+                    has_progress = job->ranges.total_done() > 0;
                 }
 
-                int status = 0;
-                uint64_t bytes = 0;
-                std::string error;
-                bool range_dropped = false;
+                ResponseMeta meta;
+                meta.status = status;
+                meta.content_type = content_type;
+                meta.content_length_known = content_length_known;
+                meta.content_length = content_length;
 
-                const int64_t request_end = ranged ? static_cast<int64_t>(last) : -1;
-                std::string content_type;
-                bool content_length_known = false;
-                uint64_t content_length = 0;
-                const bool ok = HttpClient::fetch(job->url, pos, request_end, sink, cancelled,
-                                                  &status, &bytes, &error, job->auth(),
-                                                  &range_dropped, &content_type,
-                                                  &content_length_known, &content_length);
-
-                // Settle the batch before deciding anything else: the sink may
-                // have accepted bytes that a cancelled/failed fetch left
-                // buffered, and those must not be re-downloaded unnecessarily.
-                const bool flushed = writer.flush();
-                pos = writer.position();
-
-                if (!flushed)
-                {
-                    {
-                        std::lock_guard<std::mutex> guard(error_mutex);
-                        if (first_error.empty())
-                            first_error = "cannot write to " + job->filename;
-                    }
-                    outcomes[static_cast<size_t>(index)] = WorkerCode::Failed;
-                    return;
-                }
-
-                if (ok)
-                {
-                    outcomes[static_cast<size_t>(index)] = WorkerCode::Ok;
-                    return;
-                }
-                if (job->cancel_req.load() || !impl_->running.load())
-                {
-                    outcomes[static_cast<size_t>(index)] = WorkerCode::Cancelled;
-                    return;
-                }
-                if (job->pause_req.load())
-                {
-                    outcomes[static_cast<size_t>(index)] = WorkerCode::Paused;
-                    return;
-                }
-
-                // An expired session link is not retryable: stop immediately
-                // and let the finaliser keep the partial file for a refresh.
-                if (http_status_is_link_expired(status))
+                if (response_invalidates_saved_progress(meta, total, has_progress))
                 {
                     job->link_expired.store(true);
+                    note_error(content_type_is_html(content_type)
+                                   ? "server returned an HTML page (progress kept)"
+                                   : "server payload size changed (progress kept)");
                     {
-                        std::lock_guard<std::mutex> guard(error_mutex);
-                        if (first_error.empty())
-                        {
-                            char message[96];
-                            snprintf(message, sizeof(message), "HTTP %d (link expired)", status);
-                            first_error = message;
-                        }
+                        std::lock_guard<std::mutex> guard(job->range_mutex);
+                        job->ranges.return_claim(slot);
                     }
-                    ORIBUS_LOG_WARN("%s: HTTP %d, session link expired - progress preserved",
-                                    job->filename.c_str(), status);
-                    outcomes[static_cast<size_t>(index)] = WorkerCode::Failed;
-                    return;
+                    return ClaimResult::Exit;
                 }
 
-                if (range_dropped)
+                if (has_progress)
                 {
-                    const bool has_progress = job->done.load() > 0;
-
-                    ResponseMeta meta;
-                    meta.status = status;
-                    meta.content_type = content_type;
-                    meta.content_length_known = content_length_known;
-                    meta.content_length = content_length;
-
-                    if (response_invalidates_saved_progress(meta, total, has_progress))
+                    job->resume_refused.store(true);
+                    note_error("server ignored Range requests (progress kept)");
                     {
-                        // A 200 where a range was requested, describing an HTML
-                        // page or a different payload. Keep every saved byte.
-                        job->link_expired.store(true);
-                        {
-                            std::lock_guard<std::mutex> guard(error_mutex);
-                            if (first_error.empty())
-                            {
-                                first_error = content_type_is_html(content_type)
-                                                  ? "server returned an HTML page (progress kept)"
-                                                  : "server payload size changed (progress kept)";
-                            }
-                        }
-                        ORIBUS_LOG_WARN("%s: response no longer matches %s - progress preserved",
-                                        job->filename.c_str(), format_bytes(job->done.load()).c_str());
-                        outcomes[static_cast<size_t>(index)] = WorkerCode::Failed;
-                        return;
+                        std::lock_guard<std::mutex> guard(job->range_mutex);
+                        job->ranges.return_claim(slot);
                     }
-
-                    if (has_progress)
-                    {
-                        // The host ignored Range but there is real progress on
-                        // disk. Restarting would throw it away, so stop and let
-                        // the user decide (refresh / cancel).
-                        job->resume_refused.store(true);
-                        {
-                            std::lock_guard<std::mutex> guard(error_mutex);
-                            if (first_error.empty())
-                                first_error = "server ignored Range requests (progress kept)";
-                        }
-                        outcomes[static_cast<size_t>(index)] = WorkerCode::Failed;
-                        return;
-                    }
-
-                    // Nothing downloaded yet: a clean single-stream restart is
-                    // lossless.
-                    job->range_ignored.store(true);
-                    {
-                        std::lock_guard<std::mutex> guard(error_mutex);
-                        if (first_error.empty())
-                            first_error = "server ignored Range requests";
-                    }
-                    outcomes[static_cast<size_t>(index)] = WorkerCode::Failed;
-                    return;
+                    return ClaimResult::Exit;
                 }
 
-                // HTTP 429/503 with a ranged plan means the host refused the
-                // stream count, not that the bytes are unavailable. Flag it and
-                // let the finaliser retry with fewer connections; burning the
-                // shared retry budget would only hammer the same limit.
-                if (ranged && (status == 429 || status == 503))
+                job->range_ignored.store(true);
+                note_error("server ignored Range requests");
                 {
-                    job->throttle_status.store(status);
-                    job->throttled.store(true);
-                    {
-                        std::lock_guard<std::mutex> guard(error_mutex);
-                        if (first_error.empty())
-                        {
-                            char msg[96];
-                            snprintf(msg, sizeof(msg), "host throttled %d connections (HTTP %d)",
-                                     job->chunk_count, status);
-                            first_error = msg;
-                        }
-                    }
-                    ORIBUS_LOG_WARN("%s: HTTP %d at %d connections, falling back",
-                                    job->filename.c_str(), status, job->chunk_count);
-                    outcomes[static_cast<size_t>(index)] = WorkerCode::Failed;
-                    return;
+                    std::lock_guard<std::mutex> guard(job->range_mutex);
+                    job->ranges.return_claim(slot);
                 }
-
-                ++attempts;
-                if (attempts > kMaxRetriesPerChunk)
-                {
-                    {
-                        std::lock_guard<std::mutex> guard(error_mutex);
-                        if (first_error.empty())
-                        {
-                            first_error = error.empty() ? "connection failed" : error;
-                            char suffix[96];
-                            snprintf(suffix, sizeof(suffix), " (HTTP %d)", status);
-                            first_error += suffix;
-                        }
-                    }
-                    outcomes[static_cast<size_t>(index)] = WorkerCode::Failed;
-                    return;
-                }
-
-                ORIBUS_LOG_WARN("retrying %s chunk %d (%s), attempt %d/%d",
-                                job->filename.c_str(), index,
-                                error.empty() ? "network error" : error.c_str(),
-                                attempts, kMaxRetriesPerChunk);
-
-                for (int sleep_slice = 0; sleep_slice < attempts * 5; ++sleep_slice)
-                {
-                    if (job->cancel_req.load() || job->pause_req.load() || !impl_->running.load())
-                        break;
-                    sceKernelUsleep(200 * 1000);
-                }
+                return ClaimResult::Exit;
             }
+
+            if (ranged && (status == 429 || status == 503))
+            {
+                job->throttle_status.store(status);
+                job->throttled.store(true);
+                {
+                    char msg[96];
+                    snprintf(msg, sizeof(msg), "host throttled %d connections (HTTP %d)",
+                             job->chunk_count, status);
+                    note_error(msg);
+                }
+                {
+                    std::lock_guard<std::mutex> guard(job->range_mutex);
+                    job->ranges.return_claim(slot);
+                }
+                ORIBUS_LOG_WARN("%s: HTTP %d at %d connections, falling back",
+                                job->filename.c_str(), status, job->chunk_count);
+                return ClaimResult::Exit;
+            }
+
+            ++attempts;
+            if (attempts > kMaxRetriesPerChunk)
+            {
+                {
+                    std::string message = error.empty() ? "connection failed" : error;
+                    char suffix[96];
+                    snprintf(suffix, sizeof(suffix), " (HTTP %d)", status);
+                    message += suffix;
+                    note_error(message);
+                }
+                {
+                    std::lock_guard<std::mutex> guard(job->range_mutex);
+                    job->ranges.return_claim(slot);
+                }
+                return ClaimResult::Exit;
+            }
+
+            ORIBUS_LOG_WARN("retrying %s slot %d (%s), attempt %d/%d",
+                            job->filename.c_str(), slot,
+                            error.empty() ? "network error" : error.c_str(),
+                            attempts, kMaxRetriesPerChunk);
+
+            for (int sleep_slice = 0; sleep_slice < attempts * 5; ++sleep_slice)
+            {
+                if (job->cancel_req.load() || job->pause_req.load() || !impl_->running.load())
+                    break;
+                sceKernelUsleep(200 * 1000);
+            }
+        }
+    };
+
+    // One worker slot: finish the current claim, then either pick up an
+    // unowned claim or bisect the largest remaining one.
+    auto worker_loop = [&](int slot) -> WorkerCode {
+        ChunkWriter writer(fd, *job, slot);
+
+        for (;;)
+        {
+            bool hedged = false;
+            {
+                std::lock_guard<std::mutex> guard(job->range_mutex);
+                if (job->ranges.remaining(slot) == 0)
+                {
+                    hedged = job->ranges.claim(slot).hedged;
+                    job->ranges.complete(slot);
+
+                    // A hedged victim exits: the reserve already took its work,
+                    // which is what keeps the active connection count at 16.
+                    if (hedged || job->link_expired.load())
+                        return WorkerCode::Ok;
+
+                    if (!job->ranges.acquire(slot) && !job->ranges.steal(slot))
+                        return WorkerCode::Ok;
+                }
+                writer.reset(job->ranges.position(slot));
+            }
+
+            switch (drain_claim(slot, writer))
+            {
+            case ClaimResult::Done:
+                break;
+            case ClaimResult::Exit:
+                return WorkerCode::Ok;
+            case ClaimResult::Cancelled:
+                return WorkerCode::Cancelled;
+            case ClaimResult::Paused:
+                return WorkerCode::Paused;
+            case ClaimResult::Failed:
+                return WorkerCode::Failed;
+            }
+        }
+    };
+
+    // --- Reserve hedge slots ----------------------------------------------
+    std::atomic<int> hedge_request[2];
+    std::atomic<bool> reserve_busy[2];
+    for (int r = 0; r < 2; ++r)
+    {
+        hedge_request[r].store(-1);
+        reserve_busy[r].store(false);
+    }
+    std::atomic<bool> stop_reserves{false};
+
+    auto reserve_loop = [&](int reserve_index) -> WorkerCode {
+        const int slot = kMaxConnections + reserve_index;
+
+        // A restored download may have more partial claims than primary slots;
+        // the reserves pick those up before becoming idle hedge capacity.
+        {
+            bool preassigned = false;
+            {
+                std::lock_guard<std::mutex> guard(job->range_mutex);
+                preassigned = job->ranges.remaining(slot) > 0;
+            }
+            if (preassigned)
+            {
+                const WorkerCode code = worker_loop(slot);
+                if (code != WorkerCode::Ok)
+                    return code;
+            }
+        }
+
+        for (;;)
+        {
+            if (stop_reserves.load() || job->cancel_req.load() || !impl_->running.load())
+                return WorkerCode::Ok;
+            if (job->pause_req.load())
+                return WorkerCode::Paused;
+
+            const int victim = hedge_request[reserve_index].exchange(-1);
+            if (victim < 0)
+            {
+                sceKernelUsleep(100 * 1000);
+                continue;
+            }
+
+            if (job->link_expired.load())
+            {
+                reserve_busy[reserve_index].store(false);
+                continue;
+            }
+
+            bool launched = false;
+            {
+                std::lock_guard<std::mutex> guard(job->range_mutex);
+                launched = job->ranges.launch_hedge(victim, slot);
+            }
+            if (!launched)
+            {
+                reserve_busy[reserve_index].store(false);
+                continue;
+            }
+
+            ChunkWriter probe_writer(fd, *job, slot);
+            uint64_t begin = 0;
+            uint64_t end = 0;
+            {
+                std::lock_guard<std::mutex> guard(job->range_mutex);
+                begin = job->ranges.claim(slot).begin;
+                end = job->ranges.claim(slot).end;
+            }
+            probe_writer.reset(begin);
+
+            bool committed = false;
+            const DataSink probe_sink = [&](const uint8_t *data, size_t length) -> bool {
+                if (!committed)
+                {
+                    // First clean chunk after a 206: only now do we stop the
+                    // sluggish socket and promote the reserve. If the victim
+                    // moved on while we connected, the commit is refused and
+                    // the probe is abandoned without touching anything.
+                    bool promoted = false;
+                    {
+                        std::lock_guard<std::mutex> guard(job->range_mutex);
+                        promoted = job->ranges.commit_hedge(slot);
+                    }
+                    if (!promoted)
+                        return false;
+                    committed = true;
+                }
+                return probe_writer.append(data, length);
+            };
+
+            int status = 0;
+            uint64_t bytes = 0;
+            std::string error;
+            bool range_dropped = false;
+            std::string content_type;
+            bool content_length_known = false;
+            uint64_t content_length = 0;
+            const int64_t request_end = total > 0 ? static_cast<int64_t>(end - 1) : -1;
+
+            const bool ok = HttpClient::fetch(job->url, begin, request_end, probe_sink, cancelled,
+                                              &status, &bytes, &error, job->auth(),
+                                              &range_dropped, &content_type,
+                                              &content_length_known, &content_length);
+            const bool flushed = probe_writer.flush();
+
+            if (!committed)
+            {
+                // The probe never proved itself: undo it and leave the live
+                // socket (and its claim) exactly as it was.
+                {
+                    std::lock_guard<std::mutex> guard(job->range_mutex);
+                    job->ranges.abort_hedge(slot);
+                }
+                job->hedge_cooldown_until.store(now_ms() + 15000);
+                ORIBUS_LOG_WARN("hedge probe for slot %d failed (%s); live socket kept",
+                                victim, error.empty() ? "no data" : error.c_str());
+                reserve_busy[reserve_index].store(false);
+                continue;
+            }
+
+            if (!flushed)
+            {
+                note_error("cannot write to " + job->filename);
+                return WorkerCode::Failed;
+            }
+
+            (void)ok;
+
+            // The reserve now owns the claim. If the probe fetch ended early,
+            // worker_loop resumes from the committed position with retries.
+            const WorkerCode code = worker_loop(slot);
+            if (code != WorkerCode::Ok)
+                return code;
+
+            reserve_busy[reserve_index].store(false);
+        }
+    };
+
+    // --- Start workers -----------------------------------------------------
+    const int primary_count = std::min(kMaxConnections, std::max(1, job->chunk_count));
+
+    std::vector<oribus::Thread> primaries;
+    primaries.reserve(static_cast<size_t>(primary_count));
+
+    for (int slot = 0; slot < primary_count; ++slot)
+    {
+        primaries.emplace_back();
+        const bool started = primaries.back().start("oribus-chunk", [&, slot]() {
+            WorkerCode code = WorkerCode::Ok;
+            try
+            {
+                code = worker_loop(slot);
             }
             catch (const std::exception &error)
             {
-                {
-                    std::lock_guard<std::mutex> guard(error_mutex);
-                    if (first_error.empty())
-                        first_error = error.what();
-                }
-                outcomes[static_cast<size_t>(index)] = WorkerCode::Failed;
+                note_error(error.what());
+                code = WorkerCode::Failed;
             }
             catch (...)
             {
-                {
-                    std::lock_guard<std::mutex> guard(error_mutex);
-                    if (first_error.empty())
-                        first_error = "worker exception";
-                }
-                outcomes[static_cast<size_t>(index)] = WorkerCode::Failed;
+                note_error("worker exception");
+                code = WorkerCode::Failed;
             }
+            outcomes[static_cast<size_t>(slot)] = code;
         });
 
         if (!started)
         {
-            outcomes[static_cast<size_t>(index)] = WorkerCode::Failed;
-            if (first_error.empty())
-                first_error = "could not start a download thread";
+            outcomes[static_cast<size_t>(slot)] = WorkerCode::Failed;
+            note_error("could not start a download thread");
         }
     }
 
-    // --- Monitor: live speed + periodic state flush ------------------------
+    std::vector<oribus::Thread> reserves;
+    reserves.reserve(2);
+
+    for (int r = 0; r < 2; ++r)
+    {
+        reserves.emplace_back();
+        const bool started = reserves.back().start("oribus-hedge", [&, r]() {
+            WorkerCode code = WorkerCode::Ok;
+            try
+            {
+                code = reserve_loop(r);
+            }
+            catch (const std::exception &error)
+            {
+                note_error(error.what());
+                code = WorkerCode::Failed;
+            }
+            catch (...)
+            {
+                note_error("hedge exception");
+                code = WorkerCode::Failed;
+            }
+            outcomes[static_cast<size_t>(kMaxConnections + r)] = code;
+        });
+
+        if (!started)
+            outcomes[static_cast<size_t>(kMaxConnections + r)] = WorkerCode::Failed;
+    }
+
+    // --- Monitor: progress, speed, periodic save, hedge decisions ----------
     std::atomic<bool> workers_done{false};
     oribus::Thread monitor;
-    monitor.start("oribus-monitor", [&job, &workers_done]() {
-        uint64_t last_done = job->done.load();
-        uint64_t last_saved_done = last_done;
+    monitor.start("oribus-monitor", [&]() {
+        uint64_t last_done = 0;
         auto last_time = std::chrono::steady_clock::now();
         auto last_save = last_time;
+        uint64_t last_saved_done = 0;
+        const uint64_t started_at = now_ms();
         double smoothed = 0.0;
+
+        // Rolling 5 s per-slot speed: (position - window start) / window time.
+        double speed5[kMaxWorkers] = {};
+        uint64_t window_pos[kMaxWorkers] = {};
+        uint64_t window_at[kMaxWorkers] = {};
+        uint64_t window_begin[kMaxWorkers] = {};
+        bool window_primed[kMaxWorkers] = {};
+        bool window_ready[kMaxWorkers] = {};
 
         while (!workers_done.load())
         {
@@ -1558,13 +1813,21 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             if (workers_done.load())
                 break;
 
+            uint64_t current = 0;
+            {
+                std::lock_guard<std::mutex> guard(job->range_mutex);
+                current = job->ranges.total_done();
+            }
+            job->done.store(current);
+
             const auto now = std::chrono::steady_clock::now();
             const double elapsed = std::chrono::duration<double>(now - last_time).count();
-            const uint64_t current = job->done.load();
 
             if (elapsed > 0.05)
             {
-                const double instant = static_cast<double>(current - last_done) / elapsed;
+                const double instant = current >= last_done
+                                           ? static_cast<double>(current - last_done) / elapsed
+                                           : 0.0;
                 smoothed = (smoothed <= 0.0) ? instant : (smoothed * 0.55 + instant * 0.45);
                 job->speed.store(smoothed);
                 last_done = current;
@@ -1581,18 +1844,136 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 }
                 last_save = now;
             }
+
+            // --- Hedged reserve straggler detection -----------------------
+            if (stop_reserves.load() || job->link_expired.load() ||
+                now_ms() - started_at < 10000 ||
+                now_ms() < job->hedge_cooldown_until.load())
+                continue;
+
+            double speeds[kMaxWorkers] = {};
+            bool ready[kMaxWorkers] = {};
+            uint64_t remaining[kMaxWorkers] = {};
+            double pool_sum = 0.0;
+            int active = 0;
+            const uint64_t window_now = now_ms();
+
+            {
+                std::lock_guard<std::mutex> guard(job->range_mutex);
+                for (int slot = 0; slot < kMaxWorkers; ++slot)
+                {
+                    const RangeClaim &claim = job->ranges.claim(slot);
+                    const bool live = claim.owner >= 0 && !claim.probing &&
+                                      job->ranges.remaining(slot) > 0;
+
+                    if (!live)
+                    {
+                        window_primed[slot] = false;
+                        window_ready[slot] = false;
+                        speed5[slot] = 0.0;
+                        continue;
+                    }
+
+                    const uint64_t pos = job->ranges.position(slot);
+                    remaining[slot] = job->ranges.remaining(slot);
+
+                    if (!window_primed[slot] || claim.begin != window_begin[slot])
+                    {
+                        window_pos[slot] = pos;
+                        window_at[slot] = window_now;
+                        speed5[slot] = 0.0;
+                        window_ready[slot] = false;
+                    }
+                    else if (window_now > window_at[slot] + 5000)
+                    {
+                        const uint64_t span = pos >= window_pos[slot]
+                                                  ? pos - window_pos[slot]
+                                                  : 0;
+                        speed5[slot] = static_cast<double>(span) * 1000.0 /
+                                       static_cast<double>(window_now - window_at[slot]);
+                        window_pos[slot] = pos;
+                        window_at[slot] = window_now;
+                        window_ready[slot] = true;
+                    }
+
+                    window_begin[slot] = claim.begin;
+                    window_primed[slot] = true;
+
+                    // A brand-new claim (after a steal or hedge) has no history
+                    // yet; do not judge it against the pool until one full
+                    // window has elapsed.
+                    speeds[slot] = window_ready[slot] ? speed5[slot] : 0.0;
+                    ready[slot] = window_ready[slot];
+                    if (window_ready[slot])
+                    {
+                        pool_sum += speed5[slot];
+                        ++active;
+                    }
+                }
+            }
+
+            if (active < 2)
+                continue;
+
+            const double pool_average = pool_sum / static_cast<double>(active);
+            if (pool_average <= 1.0)
+                continue;
+
+            int slowest = -1;
+            double slowest_speed = 0.0;
+            for (int slot = 0; slot < kMaxWorkers; ++slot)
+            {
+                if (!ready[slot] || remaining[slot] < kStealMinBytes)
+                    continue;
+                if (speeds[slot] >= pool_average * 0.25)
+                    continue;
+                if (slowest < 0 || speeds[slot] < slowest_speed)
+                {
+                    slowest = slot;
+                    slowest_speed = speeds[slot];
+                }
+            }
+
+            if (slowest < 0)
+                continue;
+
+            for (int r = 0; r < 2; ++r)
+            {
+                if (reserve_busy[r].exchange(true))
+                    continue;
+
+                hedge_request[r].store(slowest);
+                ORIBUS_LOG_INFO("[hedge] slot %d at %s/s vs pool %s/s - launching reserve %d",
+                                slowest, format_bytes(static_cast<uint64_t>(slowest_speed)).c_str(),
+                                format_bytes(static_cast<uint64_t>(pool_average)).c_str(), r);
+                break;
+            }
         }
 
         job->speed.store(0.0);
     });
 
-    for (auto &thread : workers)
+    for (auto &thread : primaries)
+        thread.join();
+
+    stop_reserves.store(true);
+    for (auto &thread : reserves)
         thread.join();
 
     workers_done.store(true);
     monitor.join();
 
     // --- Finalise ---------------------------------------------------------
+    uint64_t done = 0;
+    {
+        std::lock_guard<std::mutex> guard(job->range_mutex);
+        done = job->ranges.total_done();
+        job->chunk_count = job->ranges.count();
+    }
+    if (job->chunk_count < 1)
+        job->chunk_count = 1;
+    job->done.store(done);
+
     bool any_cancelled = false;
     bool any_paused = false;
     bool any_failed = false;
@@ -1619,14 +2000,12 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         return;
     }
 
-    // The server advertised ranges (or passed the probe) but answered with a
-    // full body. Restart once as a clean single stream rather than failing.
+    // The server advertised ranges but answered with a full body. Restart once
+    // as a clean single stream when nothing has been written yet.
     if (job->range_ignored.load() && job->ranged.load() && !job->single_retry_done)
     {
-        if (job->done.load() != 0)
+        if (done != 0)
         {
-            // Defensive: the worker only sets this with zero progress, but never
-            // let a restart discard saved bytes if that ever changes.
             save_job_state(*job);
             close(fd);
             job->error = "server ignored Range requests (progress saved)";
@@ -1642,8 +2021,10 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         ftruncate(fd, 0);
         close(fd);
 
-        for (int i = 0; i < kMaxConnections; ++i)
-            job->chunk_done[i].store(0);
+        {
+            std::lock_guard<std::mutex> guard(job->range_mutex);
+            job->ranges.reset(total, 1);
+        }
         job->done.store(0);
         job->speed.store(0.0);
         remove_state_file(*job);
@@ -1659,11 +2040,6 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     }
 
     // --- Concurrency fallback ------------------------------------------------
-    // A worker saw HTTP 429/503, i.e. the host refused this many parallel
-    // streams. Chunk boundaries depend on the stream count, so the partial
-    // offsets cannot be re-mapped: truncate, re-plan at roughly half the
-    // concurrency (16 -> 8 -> 4 -> 1) and start over. Only a ranged job can be
-    // demoted, which also guarantees this cannot loop once we reach 1.
     if (job->throttled.load() && job->ranged.load() && job->chunk_count > 1)
     {
         const int previous = job->chunk_count;
@@ -1677,8 +2053,10 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         ftruncate(fd, 0);
         close(fd);
 
-        for (int i = 0; i < kMaxConnections; ++i)
-            job->chunk_done[i].store(0);
+        {
+            std::lock_guard<std::mutex> guard(job->range_mutex);
+            job->ranges.reset(total, next > 1 ? next : 1);
+        }
         job->done.store(0);
         job->speed.store(0.0);
         remove_state_file(*job);
@@ -1700,25 +2078,25 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         job->error.clear();
         job->set_state(JobState::Paused);
         ORIBUS_LOG_INFO("job %llu paused at %s", static_cast<unsigned long long>(job->id),
-                        format_bytes(job->done.load()).c_str());
+                        format_bytes(done).c_str());
         return;
     }
 
-    if (any_failed || (total > 0 && job->done.load() < total))
+    if (any_failed || (total > 0 && done < total))
     {
-        // Fail and survive: flush the chunk bitmap, close the descriptor, and
-        // leave the partial file plus its .state sidecar exactly where they are.
+        // Fail and survive: flush the completed intervals, close the
+        // descriptor, and leave the partial file plus its sidecar in place.
         save_job_state(*job);
         close(fd);
         job->speed.store(0.0);
 
-        if (job->link_expired.load() && job->done.load() > 0)
+        if (job->link_expired.load() && done > 0)
         {
             job->error = "link expired (progress saved)";
             job->set_state(JobState::LinkExpired);
             ORIBUS_LOG_WARN("job %llu link expired at %s - progress preserved for a refresh",
                             static_cast<unsigned long long>(job->id),
-                            format_bytes(job->done.load()).c_str());
+                            format_bytes(done).c_str());
             return;
         }
 
@@ -1737,7 +2115,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     close(fd);
 
     if (total == 0)
-        job->total.store(job->done.load());
+        job->total.store(done);
 
     remove_state_file(*job);
     job->error.clear();
@@ -1745,7 +2123,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     job->speed.store(0.0);
 
     ORIBUS_LOG_INFO("job %llu complete: %s (%s)", static_cast<unsigned long long>(job->id),
-                    job->path.c_str(), format_bytes(job->done.load()).c_str());
+                    job->path.c_str(), format_bytes(done).c_str());
     notify("OribusDM: " + job->filename + " downloaded");
 
     if (impl_->auto_unzip.load() && is_zip_archive(job->path))
@@ -1776,7 +2154,6 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
         job->set_state(JobState::Completed);
     }
-
 }
 
 } // namespace oribus

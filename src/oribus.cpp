@@ -461,8 +461,21 @@ StorageInfo storage_info(const std::string &path)
         alignas(8) unsigned char raw[4096] = {};
 
         errno = 0;
-        const int fd = open(candidate.c_str(), O_RDONLY);
-        const int open_errno = (fd < 0) ? errno : 0;
+        int fd = open(candidate.c_str(), O_RDONLY);
+        int open_errno = (fd < 0) ? errno : 0;
+        bool file_fallback = false;
+        std::string probe_temp;
+
+        if (fd < 0 && storage_needs_file_fallback(open_errno))
+        {
+            // The sandbox refused a directory descriptor: fstatfs a regular
+            // file inside the mount instead.
+            errno = 0;
+            fd = open_storage_probe_file(candidate, probe_temp);
+            file_fallback = (fd >= 0);
+            if (fd < 0)
+                open_errno = errno;
+        }
 
         int fstatfs_rc = -1;
         int fstatfs_errno = 0;
@@ -474,11 +487,16 @@ StorageInfo storage_info(const std::string &path)
             close(fd);
         }
 
+        if (!probe_temp.empty())
+            unlink(probe_temp.c_str());
+
         if (fstatfs_rc != 0)
         {
             if (log_this)
-                ORIBUS_LOG_WARN("[storage] probe %s failed: open=%d errno=%d fstatfs=%d errno=%d",
-                                candidate.c_str(), fd, open_errno, fstatfs_rc, fstatfs_errno);
+                ORIBUS_LOG_WARN("[storage] probe %s failed: open=%d errno=%d fallback=%d "
+                                "fstatfs=%d errno=%d",
+                                candidate.c_str(), fd, open_errno, file_fallback ? 1 : 0,
+                                fstatfs_rc, fstatfs_errno);
             return info;
         }
 
@@ -502,13 +520,14 @@ StorageInfo storage_info(const std::string &path)
 
         if (log_this)
             ORIBUS_LOG_INFO("[storage] probe %s: total=%llu free=%llu "
-                            "(bsize=%llu blocks=%llu bavail=%lld)",
+                            "(bsize=%llu blocks=%llu bavail=%lld fallback=%d)",
                             candidate.c_str(),
                             static_cast<unsigned long long>(info.total_bytes),
                             static_cast<unsigned long long>(info.free_bytes),
                             static_cast<unsigned long long>(st.f_bsize),
                             static_cast<unsigned long long>(st.f_blocks),
-                            static_cast<long long>(st.f_bavail));
+                            static_cast<long long>(st.f_bavail),
+                            file_fallback ? 1 : 0);
         return info;
     };
 #endif

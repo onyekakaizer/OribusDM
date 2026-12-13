@@ -15,7 +15,7 @@ namespace oribus {
 // Application metadata
 // ---------------------------------------------------------------------------
 constexpr const char *kAppName    = "OribusDM";
-constexpr const char *kAppVersion = "1.0.16";
+constexpr const char *kAppVersion = "1.0.17";
 constexpr const char *kTitleId    = "ORBD00001";
 
 // Default destinations.
@@ -31,6 +31,8 @@ constexpr const char *kLogPath = "/data/pkg/oribusdm.log";
 // header limit (16 KiB) still uses only 256 KiB of the 4 MiB libSceHttp pool
 // (see the static_assert in http_client.cpp), so 16 streams cannot starve it.
 constexpr int    kMaxConnections   = 16;
+// 16 primary workers plus two hedged reserve slots (18 libSceHttp connections).
+constexpr int    kMaxWorkers       = 18;
 constexpr uint64_t kMinRangedSize  = 1 * 1024 * 1024;   // below 1 MiB: single stream
 
 // Both buffers are heap-allocated per worker (never on the thread stack):

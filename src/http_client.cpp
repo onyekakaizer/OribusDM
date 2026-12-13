@@ -122,10 +122,10 @@ constexpr size_t kMaxHeaderBytes = kResponseHeaderLimit;
 
 // Compile-time guard for the v1.0.7 regression: every simultaneous response
 // header buffer must never be able to consume the HTTP pool, or every
-// sceHttpSendRequest() starts failing with a pool error. At 16 connections the
-// budget is 16 KiB * 16 = 256 KiB, comfortably inside the 1 MiB quarter-share
-// of the 4 MiB pool.
-static_assert(kResponseHeaderLimit * kMaxConnections <= kHttpPoolSize / 4,
+// sceHttpSendRequest() starts failing with a pool error. The engine can hold
+// kMaxWorkers connections (16 primary + 2 hedged reserves): 16 KiB * 18 =
+// 288 KiB, still comfortably inside the 1 MiB quarter-share of the 4 MiB pool.
+static_assert(kResponseHeaderLimit * kMaxWorkers <= kHttpPoolSize / 4,
               "response header buffers would starve the libSceHttp pool - raise "
               "kHttpPoolSize or lower kResponseHeaderLimit");
 

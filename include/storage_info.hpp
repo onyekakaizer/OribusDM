@@ -14,9 +14,13 @@
 #define ORIBUS_STORAGE_INFO_HPP
 
 #include <algorithm>
+#include <cerrno>
 #include <functional>
 #include <string>
 #include <vector>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "oribus.hpp"
 
@@ -105,6 +109,37 @@ inline StorageInfo resolve_usb_storage(const StorageProbe &probe,
     }
 
     return StorageInfo{};
+}
+
+// Retail sandboxes can refuse O_RDONLY on a directory descriptor. Those errors
+// are worth retrying on a regular file inside the same mount; ENOENT is not
+// (the parent-mount walk handles a missing leaf).
+inline bool storage_needs_file_fallback(int err)
+{
+    return err == EISDIR || err == EACCES || err == EPERM || err == EBADF || err == EINVAL;
+}
+
+// Open <dir>/oribusdm.log, else create <dir>/.oribusdm_probe, so fstatfs() can
+// run on a regular-file descriptor. `temp_path` is set when a probe file was
+// created and must be unlinked by the caller.
+inline int open_storage_probe_file(const std::string &dir, std::string &temp_path)
+{
+    temp_path.clear();
+    if (dir.empty())
+        return -1;
+
+    const std::string base = (dir.back() == '/') ? dir : dir + "/";
+
+    const std::string log_path = base + "oribusdm.log";
+    int fd = open(log_path.c_str(), O_RDONLY);
+    if (fd >= 0)
+        return fd;
+
+    const std::string probe_path = base + ".oribusdm_probe";
+    fd = open(probe_path.c_str(), O_RDONLY | O_CREAT, 0600);
+    if (fd >= 0)
+        temp_path = probe_path;
+    return fd;
 }
 
 } // namespace oribus

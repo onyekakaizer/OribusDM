@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 16-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.16`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.17`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 302](https://img.shields.io/badge/host%20tests-324%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.16-4C8DFF)
+![Host tests: 302](https://img.shields.io/badge/host%20tests-402%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.17-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -29,7 +29,8 @@ GoldHEN's package installer already watches.
 
 * **Native FreeBSD/Orbis application** — x86-64, C++17, LLVM + LLD, linked against
   the firmware's own `libSceHttp`/`libSceSsl`/`libSceNet` stacks.
-* **16-stream HTTP `Range` engine** with adaptive concurrency and byte-exact resume.
+* **16-stream HTTP `Range` engine** with dynamic work stealing, two hedged
+  reserve slots and byte-exact resume.
 * **Two first-class interfaces** — a DualShock 4 dashboard on the TV and a
   responsive web UI at `http://<PS4-IP>:8080`.
 * **A single `eboot.bin` inside a standard homebrew `.pkg`** — no daemon, no
@@ -39,7 +40,8 @@ GoldHEN's package installer already watches.
 
 | Capability | Detail |
 | --- | --- |
-| Parallel ranged downloads | up to **16** `Range:` streams per file, re-planned automatically |
+| Parallel ranged downloads | **16 primary** `Range:` streams + **2 hedged reserves** (18 connections max), re-split on completion |
+| Straggler handling | a reserve probes a slow span; the live socket is only dropped after the probe proves itself |
 | Disk I/O | **256 KiB** batched positional `pwrite()` per worker (`ChunkWriter`) |
 | Pre-allocation | `ftruncate()` reserves the extent before the first byte |
 | Free-space guard | `statfs()` pre-flight with a **64 MiB** safety margin |
@@ -59,10 +61,11 @@ GoldHEN's package installer already watches.
         └────┬────┘
              │  plan_chunks(total, connections)
              ▼
-        ┌─────────┐   16 workers, each owns:
-        │ ENGINE  │     • a 256 KiB read buffer (heap)
-        │ 16-way  │     • a 256 KiB write batch → one pwrite() extent
-        └────┬────┘
+        ┌─────────┐   16 claims + 2 reserve hedge slots:
+        │ ENGINE  │     • a 256 KiB read buffer (heap) per worker
+        │ claims  │     • a 256 KiB write batch → one pwrite() extent
+        └────┬────┘     • finished workers bisect the largest claim
+             │            (>= 4 MiB); slow spans get a hedged probe
              │  every 2 s: chunk offsets → <file>.state
              ▼
         ┌─────────┐   ftruncate(total) → fsync → optional unzip
@@ -95,14 +98,15 @@ GoldHEN's package installer already watches.
 
 ### 16-stream range engine with adaptive back-off
 
-The engine opens up to `kMaxConnections = 16` parallel TLS connections, each
-requesting its own `Range: bytes=start-end`. The libSceHttp response-header budget
-is a compile-time invariant rather than a comment:
+The engine opens 16 primary TLS connections and can hold two hedged reserves
+(`kMaxWorkers = 18`), each requesting its own `Range: bytes=start-end`. The
+libSceHttp response-header budget is a compile-time invariant rather than a
+comment:
 
 ```cpp
-static_assert(kResponseHeaderLimit * kMaxConnections <= kHttpPoolSize / 4,
+static_assert(kResponseHeaderLimit * kMaxWorkers <= kHttpPoolSize / 4,
               "response header buffers would starve the libSceHttp pool");
-// 16 * 16 KiB = 256 KiB  <=  4 MiB / 4 = 1 MiB
+// 18 * 16 KiB = 288 KiB  <=  4 MiB / 4 = 1 MiB
 ```
 
 When a host answers a ranged request with **HTTP 429 or 503**, that is treated as
@@ -113,6 +117,32 @@ mis-resumed; once a single stream is reached the ladder cannot demote further, s
 it always terminates. A 429 on a single stream is a real rate limit and fails
 normally. The equivalent `8 → 4 → 1` and `12 → 6 → 3 → 1` ladders still apply to a
 job restored from an older sidecar.
+
+### Work stealing and hedged reserves (v1.0.17)
+
+A fixed 16-way split is only optimal while every stream runs at the same speed.
+Two mechanisms adapt to stragglers without ever risking a live socket:
+
+* **Work stealing.** When a worker finishes its range it finds the active claim
+  with the largest unread span. If at least 4 MiB remain, it bisects that span at
+  the midpoint, clamps the victim's `end` (the victim's socket stays open and
+  simply stops at the new boundary) and takes the upper half.
+* **Hedged reserve (16 + 2).** After a 10 s warmup, a worker whose rolling 5 s
+  speed is below 25% of the pool average (with >= 4 MiB left) gets a reserve
+  probe: a fresh request at its current offset while the slow socket keeps
+  running. Only when that probe returns `206` **and** delivers its first clean
+  chunk does OribusDM clamp the victim and hand the remaining span to the
+  reserve; the old socket closes, so the active count returns to 16. A probe
+  that fails (`401`/`403`/`410`, timeout, or a `200` mismatch) is abandoned with
+  a 15 s cooldown and the live socket is left completely untouched. The commit
+  also verifies the victim still owns the same claim, so a worker that finished
+  and moved on during the probe can never be clamped by mistake.
+* **Expired links during a steal** return the stolen span to the claim table and
+  to `.state` instead of failing the job; the other live sockets keep draining
+  before the job settles into **Link expired**.
+
+Progress is persisted as merged completed byte intervals, so any number of
+splits and hedges survives pause, resume and `Link expired` exactly.
 
 ### `ChunkWriter` — 256 KiB batched positional writes
 
@@ -218,7 +248,9 @@ the kernel counters, and its `syscall()` is a stub that returns `-1`/`ENOSYS`
 without entering the kernel. OribusDM therefore opens the mount and calls
 `fstatfs()` on the descriptor — libc forwards it to libkernel's real `_fstatfs`
 — reading the reply through the FreeBSD 9 layout with compile-time asserted
-field offsets. A missing leaf walks up `/data/pkg → /data → /user → /`; USB
+field offsets. If the sandbox refuses a directory descriptor (`EISDIR`/`EACCES`),
+the probe retries on a regular file inside the mount (`oribusdm.log`, or a
+temporary `.oribusdm_probe`) so the counters still resolve. A missing leaf walks up `/data/pkg → /data → /user → /`; USB
 sticks are tried at `/mnt/usb0` then `/mnt/usb1` and never fall back to internal
 space. The first probes log their exact `open`/`fstatfs` return codes and
 `errno` to `/data/pkg/oribusdm.log`, so a refused mount is immediately
@@ -281,7 +313,7 @@ download cannot be deleted.
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.16.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.17.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -320,7 +352,7 @@ make distclean && make release
 ```
 
 `make release` produces `OribusDM.pkg` and a versioned snapshot at
-`releases/OribusDM-v1.0.16.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.17.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -346,8 +378,8 @@ runs on a workstation under `-DORIBUS_HOST_BUILD`:
 /tmp/oribus_host_test
 ```
 
-**324 assertions across 19 host test groups.** Without an archive fixture the
-extraction group is skipped (311 assertions); to run all of them, generate the
+**402 assertions across 21 host test groups.** Without an archive fixture the
+extraction group is skipped (389 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash

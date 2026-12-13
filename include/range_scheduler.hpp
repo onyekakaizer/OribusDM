@@ -1,0 +1,468 @@
+/* OribusDM - PS4 download manager
+ * range_scheduler.hpp - dynamic range claims, work stealing and hedged reserves.
+ *
+ * The engine starts with kMaxConnections claims tiling the file. Each claim is
+ * owned by one worker slot (0..15 primary, 16..17 reserve hedge). When a worker
+ * finishes its claim it may bisect the largest remaining claim (>= 4 MiB) and
+ * take the upper half; the victim keeps its socket and simply stops at the new
+ * boundary.
+ *
+ * A reserve hedge opens a fresh request at a slow worker's current offset while
+ * the slow socket keeps running. The claim is only committed (victim clamped,
+ * reserve promoted) after the probe has delivered its first chunk; a failed
+ * probe leaves the victim untouched.
+ *
+ * All mutating operations are meant to be called under the engine's
+ * range_mutex. The type itself is plain data so the arithmetic can be unit
+ * tested without threads.
+ *
+ * Progress is a set of completed byte intervals, which is what makes splits and
+ * hedges survive pause/resume: every byte is either in a completed interval or
+ * in exactly one claim.
+ */
+#ifndef ORIBUS_RANGE_SCHEDULER_HPP
+#define ORIBUS_RANGE_SCHEDULER_HPP
+
+#include <algorithm>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+#include "oribus.hpp"
+
+namespace oribus {
+
+// A worker only steals a meaningful tail; below this it is not worth the
+// request setup.
+constexpr uint64_t kStealMinBytes = 4ULL * 1024 * 1024;
+
+struct RangeClaim
+{
+    uint64_t begin = 0;      // inclusive; immutable while owned
+    uint64_t end = 0;        // exclusive; may shrink when stolen / hedged
+    uint64_t done = 0;       // committed bytes from begin (never > end - begin)
+    int owner = -1;          // worker slot, or -1 when unowned
+    bool probing = false;    // hedge reserve that has not proven itself yet
+    int hedge_victim = -1;   // victim slot while probing
+    uint64_t hedge_victim_begin = 0;  // victim claim identity at launch
+    uint64_t hedge_victim_end = 0;
+    bool hedged = false;     // this claim was replaced by a reserve: exit, don't re-steal
+};
+
+class RangeScheduler
+{
+public:
+    void clear()
+    {
+        total_ = 0;
+        completed_.clear();
+        for (int i = 0; i < kMaxWorkers; ++i)
+            claims_[i] = RangeClaim{};
+    }
+
+    uint64_t total() const { return total_; }
+
+    bool empty(int slot) const
+    {
+        if (slot < 0 || slot >= kMaxWorkers)
+            return true;
+        return remaining(slot) == 0 && claims_[slot].done == 0;
+    }
+
+    const RangeClaim &claim(int slot) const { return claims_[slot]; }
+
+    uint64_t position(int slot) const
+    {
+        const RangeClaim &c = claims_[slot];
+        const uint64_t end = c.end > c.begin ? c.end : c.begin;
+        const uint64_t pos = c.begin + c.done;
+        return pos < end ? pos : end;
+    }
+
+    uint64_t remaining(int slot) const
+    {
+        const RangeClaim &c = claims_[slot];
+        if (c.end <= c.begin)
+            return 0;
+        const uint64_t span = c.end - c.begin;
+        return c.done >= span ? 0 : span - c.done;
+    }
+
+    int count() const
+    {
+        int n = 0;
+        for (int i = 0; i < kMaxWorkers; ++i)
+            if (remaining(i) > 0)
+                ++n;
+        return n;
+    }
+
+    int active_count() const
+    {
+        int n = 0;
+        for (int i = 0; i < kMaxWorkers; ++i)
+            if (claims_[i].owner >= 0 && !claims_[i].probing && remaining(i) > 0)
+                ++n;
+        return n;
+    }
+
+    // Fresh plan: `connections` claims tiling [0, total). total == 0 means an
+    // unknown length and yields one open-ended claim.
+    void reset(uint64_t total, int connections)
+    {
+        clear();
+        total_ = total;
+
+        if (connections < 1)
+            connections = 1;
+        if (connections > kMaxConnections)
+            connections = kMaxConnections;
+
+        if (total == 0)
+        {
+            claims_[0] = RangeClaim{0, UINT64_MAX, 0, 0, false, -1};
+            return;
+        }
+
+        const uint64_t base = total / static_cast<uint64_t>(connections);
+        uint64_t offset = 0;
+        for (int i = 0; i < connections; ++i)
+        {
+            const bool last = (i == connections - 1);
+            const uint64_t size = last ? (total - offset) : base;
+            claims_[i] = RangeClaim{offset, offset + size, 0, i, false, -1};
+            offset += size;
+        }
+    }
+
+    // Restore from completed intervals: gaps become claims, split across up to
+    // `connections` slots so a resumed download still runs in parallel.
+    // Returns false when the intervals are not usable.
+    bool restore(uint64_t total, const std::vector<std::pair<uint64_t, uint64_t>> &completed,
+                 int connections)
+    {
+        clear();
+        total_ = total;
+
+        std::vector<std::pair<uint64_t, uint64_t>> merged;
+        for (const auto &range : completed)
+        {
+            if (range.second <= range.first)
+                continue;
+            if (total > 0 && range.second > total)
+                return false;
+            merged.push_back(range);
+        }
+        std::sort(merged.begin(), merged.end());
+
+        std::vector<std::pair<uint64_t, uint64_t>> normalized;
+        for (const auto &range : merged)
+        {
+            if (!normalized.empty() && range.first <= normalized.back().second)
+            {
+                normalized.back().second = std::max(normalized.back().second, range.second);
+            }
+            else
+            {
+                normalized.push_back(range);
+            }
+        }
+        completed_ = normalized;
+
+        if (total == 0)
+        {
+            // Unknown length: only a single prefix can have been completed.
+            if (completed_.size() > 1)
+                return false;
+            if (!completed_.empty() && completed_[0].first != 0)
+                return false;
+
+            const uint64_t start = completed_.empty() ? 0 : completed_[0].second;
+            claims_[0] = RangeClaim{start, UINT64_MAX, 0, 0, false, -1};
+            return true;
+        }
+
+        // Complement of the completed intervals.
+        std::vector<std::pair<uint64_t, uint64_t>> gaps;
+        uint64_t cursor = 0;
+        for (const auto &range : completed_)
+        {
+            if (range.first > cursor)
+                gaps.push_back({cursor, range.first});
+            cursor = std::max(cursor, range.second);
+        }
+        if (cursor < total)
+            gaps.push_back({cursor, total});
+
+        if (connections < 1)
+            connections = 1;
+        if (connections > kMaxConnections)
+            connections = kMaxConnections;
+
+        // Split the largest gaps until every connection has work.
+        while (static_cast<int>(gaps.size()) < connections)
+        {
+            size_t best = 0;
+            uint64_t best_span = 0;
+            for (size_t i = 0; i < gaps.size(); ++i)
+            {
+                const uint64_t span = gaps[i].second - gaps[i].first;
+                if (span > best_span)
+                {
+                    best_span = span;
+                    best = i;
+                }
+            }
+            if (best_span < 2)
+                break;
+
+            const uint64_t mid = gaps[best].first + best_span / 2;
+            const std::pair<uint64_t, uint64_t> upper{mid, gaps[best].second};
+            gaps[best].second = mid;
+            gaps.insert(gaps.begin() + static_cast<long>(best) + 1, upper);
+        }
+
+        // Up to kMaxWorkers claims: slots 16/17 are reserves that process a
+        // pre-assigned claim before they go idle.
+        for (size_t i = 0; i < gaps.size() && i < static_cast<size_t>(kMaxWorkers); ++i)
+            claims_[i] = RangeClaim{gaps[i].first, gaps[i].second, 0, static_cast<int>(i), false, -1};
+
+        return true;
+    }
+
+    // Move the largest unowned claim into `slot`. Returns false when there is
+    // nothing to pick up.
+    bool acquire(int slot)
+    {
+        if (slot < 0 || slot >= kMaxWorkers || remaining(slot) > 0)
+            return false;
+
+        int best = -1;
+        uint64_t best_remaining = 0;
+        for (int i = 0; i < kMaxWorkers; ++i)
+        {
+            if (i == slot)
+                continue;
+            if (claims_[i].owner >= 0 || claims_[i].probing)
+                continue;
+            const uint64_t left = remaining(i);
+            if (left > best_remaining)
+            {
+                best_remaining = left;
+                best = i;
+            }
+        }
+
+        if (best < 0 || best_remaining == 0)
+            return false;
+
+        claims_[slot] = claims_[best];
+        claims_[slot].owner = slot;
+        claims_[slot].probing = false;
+        claims_[slot].hedge_victim = -1;
+        claims_[best] = RangeClaim{};
+        return true;
+    }
+
+    // Bisect the active claim with the largest remaining span. The victim keeps
+    // its socket; only its `end` moves, so its next write is capped.
+    bool steal(int slot)
+    {
+        if (total_ == 0 || slot < 0 || slot >= kMaxWorkers || remaining(slot) > 0)
+            return false;
+
+        int victim = -1;
+        uint64_t best_remaining = 0;
+        for (int i = 0; i < kMaxWorkers; ++i)
+        {
+            if (i == slot || claims_[i].owner < 0 || claims_[i].probing)
+                continue;
+            const uint64_t left = remaining(i);
+            if (left > best_remaining)
+            {
+                best_remaining = left;
+                victim = i;
+            }
+        }
+
+        if (victim < 0 || best_remaining < kStealMinBytes)
+            return false;
+
+        const uint64_t old_end = claims_[victim].end;
+        const uint64_t mid = position(victim) + best_remaining / 2;
+        if (mid <= claims_[victim].begin || mid >= old_end)
+            return false;
+
+        claims_[victim].end = mid;
+        if (claims_[victim].done > mid - claims_[victim].begin)
+            claims_[victim].done = mid - claims_[victim].begin;
+
+        claims_[slot] = RangeClaim{mid, old_end, 0, slot, false, -1};
+        return true;
+    }
+
+    // Create a probing hedge at the victim's current offset. The victim keeps
+    // running; the claim overlaps it until commit_hedge().
+    bool launch_hedge(int victim, int reserve)
+    {
+        if (total_ == 0 || victim < 0 || victim >= kMaxWorkers || reserve < kMaxWorkers - 2 ||
+            reserve >= kMaxWorkers)
+            return false;
+        if (remaining(reserve) > 0 || claims_[victim].owner < 0 ||
+            claims_[victim].probing || remaining(victim) < kStealMinBytes)
+            return false;
+
+        const uint64_t pos = position(victim);
+        claims_[reserve] = RangeClaim{pos, claims_[victim].end, 0, reserve, true, victim};
+        claims_[reserve].hedge_victim_begin = claims_[victim].begin;
+        claims_[reserve].hedge_victim_end = claims_[victim].end;
+        return true;
+    }
+
+    // Promote the reserve: the victim stops at the hedge's start and its done
+    // is capped so the two claims cannot double count.
+    bool commit_hedge(int reserve)
+    {
+        if (reserve < 0 || reserve >= kMaxWorkers || !claims_[reserve].probing)
+            return false;
+
+        const int victim = claims_[reserve].hedge_victim;
+        if (victim < 0 || victim >= kMaxWorkers)
+            return false;
+
+        // The victim may have finished its claim and moved on (or been stolen
+        // from) while the probe was connecting. In that case the hedge no
+        // longer owns a coherent span: abandon it and leave everything alone.
+        if (claims_[victim].owner != victim ||
+            claims_[victim].begin != claims_[reserve].hedge_victim_begin ||
+            claims_[victim].end != claims_[reserve].hedge_victim_end)
+            return false;
+
+        {
+            const uint64_t new_end = claims_[reserve].begin;
+            if (new_end >= claims_[victim].begin && new_end < claims_[victim].end)
+                claims_[victim].end = new_end;
+            const uint64_t span = claims_[victim].end > claims_[victim].begin
+                                      ? claims_[victim].end - claims_[victim].begin
+                                      : 0;
+            if (claims_[victim].done > span)
+                claims_[victim].done = span;
+            claims_[victim].hedged = true;
+        }
+
+        claims_[reserve].probing = false;
+        claims_[reserve].hedge_victim = -1;
+        return true;
+    }
+
+    void abort_hedge(int reserve)
+    {
+        if (reserve >= kMaxWorkers - 2 && reserve < kMaxWorkers)
+            claims_[reserve] = RangeClaim{};
+    }
+
+    // Mark a claim finished and fold it into the completed set.
+    void complete(int slot)
+    {
+        if (slot < 0 || slot >= kMaxWorkers)
+            return;
+
+        RangeClaim &c = claims_[slot];
+        if (c.end > c.begin)
+            add_completed(c.begin, c.begin + std::min(c.done, c.end - c.begin));
+        c = RangeClaim{};
+    }
+
+    // Keep the remaining span but release ownership (expired link / failure),
+    // so another worker or the next resume can pick it up.
+    void return_claim(int slot)
+    {
+        if (slot < 0 || slot >= kMaxWorkers)
+            return;
+        claims_[slot].owner = -1;
+        claims_[slot].probing = false;
+        claims_[slot].hedge_victim = -1;
+        if (remaining(slot) == 0)
+            complete(slot);
+    }
+
+    void set_done(int slot, uint64_t done)
+    {
+        if (slot < 0 || slot >= kMaxWorkers)
+            return;
+        const uint64_t span = claims_[slot].end > claims_[slot].begin
+                                  ? claims_[slot].end - claims_[slot].begin
+                                  : 0;
+        claims_[slot].done = std::min(done, span);
+    }
+
+    uint64_t total_done() const
+    {
+        uint64_t done = 0;
+        for (const auto &range : completed_)
+            done += range.second - range.first;
+
+        for (int i = 0; i < kMaxWorkers; ++i)
+        {
+            const RangeClaim &c = claims_[i];
+            if (c.probing)
+                continue;
+            const uint64_t span = c.end > c.begin ? c.end - c.begin : 0;
+            done += std::min(c.done, span);
+        }
+
+        return done;
+    }
+
+    // Completed intervals, merged, for the .state sidecar.
+    std::vector<std::pair<uint64_t, uint64_t>> done_intervals() const
+    {
+        std::vector<std::pair<uint64_t, uint64_t>> ranges = completed_;
+        for (int i = 0; i < kMaxWorkers; ++i)
+        {
+            const RangeClaim &c = claims_[i];
+            if (c.probing || c.done == 0)
+                continue;
+            const uint64_t span = c.end > c.begin ? c.end - c.begin : 0;
+            const uint64_t used = std::min(c.done, span);
+            if (used > 0)
+                ranges.push_back({c.begin, c.begin + used});
+        }
+        return merge_ranges(ranges);
+    }
+
+    static std::vector<std::pair<uint64_t, uint64_t>>
+    merge_ranges(std::vector<std::pair<uint64_t, uint64_t>> ranges)
+    {
+        std::sort(ranges.begin(), ranges.end());
+        std::vector<std::pair<uint64_t, uint64_t>> out;
+        for (const auto &range : ranges)
+        {
+            if (range.second <= range.first)
+                continue;
+            if (!out.empty() && range.first <= out.back().second)
+                out.back().second = std::max(out.back().second, range.second);
+            else
+                out.push_back(range);
+        }
+        return out;
+    }
+
+private:
+    void add_completed(uint64_t start, uint64_t end)
+    {
+        if (end <= start)
+            return;
+        std::vector<std::pair<uint64_t, uint64_t>> ranges = completed_;
+        ranges.push_back({start, end});
+        completed_ = merge_ranges(std::move(ranges));
+    }
+
+    uint64_t total_ = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> completed_;
+    RangeClaim claims_[kMaxWorkers];
+};
+
+} // namespace oribus
+
+#endif // ORIBUS_RANGE_SCHEDULER_HPP

@@ -20,9 +20,11 @@
 #include "link_guard.hpp"
 #include "oribus.hpp"
 #include "ps4_statfs.hpp"
+#include "range_scheduler.hpp"
 #include "storage_info.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -587,10 +589,303 @@ void test_storage_fallback()
 
     check(usb_mount_point().empty(), "host build reports no USB mount");
 
+    // Regular-file fstatfs fallback (retail sandboxes can refuse directory
+    // descriptors). EISDIR/EACCES are retryable; ENOENT is left to the parent
+    // mount walk.
+    check(storage_needs_file_fallback(EISDIR), "EISDIR triggers the file fallback");
+    check(storage_needs_file_fallback(EACCES), "EACCES triggers the file fallback");
+    check(storage_needs_file_fallback(EPERM), "EPERM triggers the file fallback");
+    check(!storage_needs_file_fallback(ENOENT), "ENOENT is not a file-fallback case");
+
+    const std::string probe_dir = "/tmp/oribus_storage_probe";
+    system("rm -rf /tmp/oribus_storage_probe");
+    check(make_dirs(probe_dir), "probe directory created");
+
+    std::string probe_temp;
+    int probe_fd = open_storage_probe_file(probe_dir, probe_temp);
+    check(probe_fd >= 0, "regular-file fallback opens a descriptor");
+    check(!probe_temp.empty(), "created probe file is reported for cleanup");
+    check(file_exists(probe_temp), "probe file exists");
+    if (probe_fd >= 0)
+        close(probe_fd);
+    if (!probe_temp.empty())
+        remove_file(probe_temp);
+    check(probe_temp.empty() || !file_exists(probe_temp), "probe file is removed after use");
+
+    check(write_text_file(probe_dir + "/oribusdm.log", "log\n"), "probe log written");
+    probe_temp.clear();
+    probe_fd = open_storage_probe_file(probe_dir, probe_temp);
+    check(probe_fd >= 0 && probe_temp.empty(),
+          "an existing log file is preferred over creating a temp probe");
+    if (probe_fd >= 0)
+        close(probe_fd);
+    remove_file(probe_dir + "/oribusdm.log");
+
     // The real host probe must resolve a normal directory.
     const StorageInfo live = storage_info("/tmp");
     check(live.ok && live.total_bytes > 0, "live probe resolves /tmp");
     check(free_space("/tmp") > 0, "free_space uses the resolved probe");
+}
+
+void test_range_scheduler()
+{
+    printf("[range-scheduler]\n");
+    const uint64_t mib = 1024 * 1024;
+
+    RangeScheduler fresh;
+    fresh.reset(100 * mib, 16);
+    check(fresh.count() == 16, "fresh plan creates 16 claims");
+    check(fresh.total_done() == 0, "fresh plan has no progress");
+    check(fresh.done_intervals().empty(), "fresh plan has no completed intervals");
+
+    bool tiles = true;
+    uint64_t cursor = 0;
+    for (int i = 0; i < 16; ++i)
+    {
+        if (fresh.claim(i).begin != cursor)
+            tiles = false;
+        cursor = fresh.claim(i).end;
+    }
+    check(tiles && cursor == 100 * mib, "claims tile the whole file");
+
+    // Completion -> steal.
+    RangeScheduler s;
+    s.reset(100 * mib, 2);
+    check(s.claim(0).begin == 0 && s.claim(0).end == 50 * mib, "two-way split");
+    s.set_done(0, 50 * mib);
+    s.complete(0);
+    check(s.total_done() == 50 * mib, "completed claim is counted");
+    check(s.count() == 1, "completed claim leaves the remaining set");
+    check(s.steal(0), "finished worker steals from the largest claim");
+    check(s.claim(1).end == 75 * mib, "victim end is clamped at the midpoint");
+    check(s.claim(0).begin == 75 * mib && s.claim(0).end == 100 * mib,
+          "thief owns the upper half");
+    check(s.remaining(0) == 25 * mib && s.remaining(1) == 25 * mib,
+          "both halves have work");
+
+    // 4 MiB threshold.
+    RangeScheduler small;
+    small.reset(6 * mib, 2);
+    small.set_done(0, 3 * mib);
+    small.complete(0);
+    check(!small.steal(0), "steal refuses a span below 4 MiB");
+
+    RangeScheduler edge;
+    edge.reset(8 * mib, 2);
+    edge.set_done(0, 4 * mib);
+    edge.complete(0);
+    check(edge.steal(0), "steal accepts exactly 4 MiB");
+
+    // Hedge: connect first, commit only on success.
+    RangeScheduler h;
+    h.reset(100 * mib, 2);
+    h.set_done(1, 10 * mib);   // victim position 60 MiB
+    check(h.launch_hedge(1, 16), "hedge launches at the victim offset");
+    check(h.claim(16).begin == 60 * mib && h.claim(16).end == 100 * mib,
+          "hedge covers the victim remainder");
+    check(h.claim(16).probing, "hedge starts as a probe");
+
+    h.set_done(1, 20 * mib);   // victim advances while the probe runs
+    check(h.commit_hedge(16), "hedge commits after its first chunk");
+    check(h.claim(1).end == 60 * mib, "victim stops at the hedge start");
+    check(h.claim(1).done == 10 * mib, "victim progress capped to the new end");
+    check(!h.claim(16).probing, "reserve is promoted");
+    check(h.total_done() == 10 * mib, "overlap is not double counted");
+    h.set_done(16, 5 * mib);
+    check(h.total_done() == 15 * mib, "reserve progress counts once");
+
+    // Aborted hedge leaves the live socket's claim untouched.
+    RangeScheduler a;
+    a.reset(100 * mib, 2);
+    a.set_done(1, 10 * mib);
+    a.launch_hedge(1, 17);
+    a.abort_hedge(17);
+    check(a.claim(1).end == 100 * mib && a.claim(1).done == 10 * mib,
+          "aborted hedge leaves the victim untouched");
+    check(a.remaining(17) == 0, "aborted hedge slot is free");
+
+    // Expired-link return + acquisition by another worker.
+    RangeScheduler r;
+    r.reset(100 * mib, 2);
+    r.set_done(0, 5 * mib);
+    r.return_claim(0);
+    check(r.claim(0).owner == -1, "returned claim is unowned");
+    check(r.acquire(2), "another worker acquires the returned claim");
+    check(r.claim(2).begin == 0 && r.claim(2).done == 5 * mib,
+          "acquired claim keeps its progress");
+    check(r.claim(0).end == 0, "source slot is cleared");
+
+    // Restore from completed intervals.
+    const std::vector<std::pair<uint64_t, uint64_t>> completed = {{0, 50 * mib}};
+    RangeScheduler restored;
+    check(restored.restore(100 * mib, completed, 4), "restore accepts completed intervals");
+    check(restored.total_done() == 50 * mib, "restore keeps completed bytes");
+    check(restored.count() == 4, "restore splits the gap across workers");
+    check(restored.claim(0).begin == 50 * mib, "restored claims start after completed data");
+    uint64_t restored_remaining = 0;
+    for (int i = 0; i < 4; ++i)
+        restored_remaining += restored.remaining(i);
+    check(restored_remaining == 50 * mib, "restored claims cover exactly the gap");
+
+    const std::vector<std::pair<uint64_t, uint64_t>> bad = {{0, 200 * mib}};
+    RangeScheduler rejected;
+    check(!rejected.restore(100 * mib, bad, 4), "restore rejects intervals past the end");
+
+    // Unknown-length resume keeps the completed prefix and stays single-stream.
+    const std::vector<std::pair<uint64_t, uint64_t>> prefix = {{0, 5 * mib}};
+    RangeScheduler unknown;
+    check(unknown.restore(0, prefix, 1), "unknown-length resume accepts a completed prefix");
+    check(unknown.total_done() == 5 * mib, "unknown-length resume keeps the prefix");
+    check(unknown.count() == 1 && unknown.claim(0).begin == 5 * mib &&
+              unknown.claim(0).end == UINT64_MAX,
+          "unknown-length resume continues from the prefix");
+    check(!unknown.steal(1), "unknown-length downloads never steal");
+
+    const std::vector<std::pair<uint64_t, uint64_t>> two_prefixes = {{0, mib}, {2 * mib, 3 * mib}};
+    RangeScheduler bad_unknown;
+    check(!bad_unknown.restore(0, two_prefixes, 1),
+          "unknown-length resume rejects disjoint prefixes");
+
+    // Only the two reserve slots may host hedges.
+    RangeScheduler hedge_slots;
+    hedge_slots.reset(200 * mib, 3);
+    hedge_slots.set_done(0, 10 * mib);
+    hedge_slots.set_done(1, 10 * mib);
+    check(hedge_slots.launch_hedge(0, 16), "reserve slot 16 accepts a hedge");
+    check(hedge_slots.launch_hedge(1, 17), "reserve slot 17 accepts a hedge");
+    check(!hedge_slots.launch_hedge(2, 15), "primary slots cannot host a reserve hedge");
+
+    // The victim can finish and take another claim while the probe connects;
+    // the commit must then be refused so the wrong span is never clamped.
+    RangeScheduler moved;
+    moved.reset(100 * mib, 2);
+    moved.set_done(1, 10 * mib);
+    moved.launch_hedge(1, 16);
+    moved.set_done(1, 50 * mib);
+    moved.complete(1);
+    check(!moved.commit_hedge(16), "hedge commit is refused if the victim moved on");
+    moved.abort_hedge(16);
+
+    // A victim whose end was stolen also invalidates the probe.
+    RangeScheduler stolen;
+    stolen.reset(100 * mib, 2);
+    stolen.set_done(1, 10 * mib);
+    stolen.launch_hedge(1, 17);
+    stolen.set_done(0, 50 * mib);
+    stolen.complete(0);
+    check(stolen.steal(0), "another worker steals from the hedged victim");
+    check(!stolen.commit_hedge(17), "hedge commit is refused if the victim was stolen from");
+    stolen.abort_hedge(17);
+
+    // Adjacent completed ranges merge in the sidecar representation.
+    RangeScheduler m;
+    m.reset(100 * mib, 2);
+    m.set_done(0, 50 * mib);
+    m.complete(0);
+    m.set_done(1, 10 * mib);
+    const auto intervals = m.done_intervals();
+    check(intervals.size() == 1 && intervals[0].first == 0 &&
+              intervals[0].second == 60 * mib,
+          "adjacent completed ranges merge");
+}
+
+void test_range_state()
+{
+    printf("[range-state]\n");
+    const uint64_t mib = 1024 * 1024;
+
+    // Build a realistic dynamic layout: one completed claim, one stolen half,
+    // and a committed hedge on the victim.
+    RangeScheduler s;
+    s.reset(100 * mib, 2);
+    s.set_done(0, 50 * mib);
+    s.complete(0);                       // completed [0, 50)
+
+    s.set_done(1, 10 * mib);             // victim position 60
+    check(s.steal(0), "a finished worker steals from the busy victim");
+    // victim [50,80), slot0 [80,100)
+
+    s.set_done(1, 5 * mib);              // victim position 55
+    check(s.launch_hedge(1, 16), "hedge launches on the victim");
+    check(s.commit_hedge(16), "hedge commits");
+    // victim [50,55), reserve [55,80)
+
+    s.set_done(16, 5 * mib);             // reserve position 60
+    s.set_done(0, 5 * mib);              // stolen half position 85
+
+    const uint64_t expected_done = 65 * mib;
+    check(s.total_done() == expected_done, "split + hedge progress adds up");
+
+    const auto intervals = s.done_intervals();
+    check(intervals.size() == 2, "completed intervals merge across splits");
+    check(intervals[0].first == 0 && intervals[0].second == 60 * mib,
+          "first completed interval covers 0..60 MiB");
+    check(intervals[1].first == 80 * mib && intervals[1].second == 85 * mib,
+          "second completed interval covers 80..85 MiB");
+
+    DownloadState state;
+    state.url = "https://example.com/game.pkg";
+    state.filename = "game.pkg";
+    state.total = 100 * mib;
+    state.ranged = true;
+    state.connections = 2;
+    state.has_ranges = true;
+    state.done_range_count = static_cast<int>(intervals.size());
+    for (size_t i = 0; i < intervals.size(); ++i)
+    {
+        state.done_range_start[i] = intervals[i].first;
+        state.done_range_end[i] = intervals[i].second;
+    }
+
+    const std::string text = serialize_download_state(state);
+    check(text.find("ranges=1") != std::string::npos, "state records the range format");
+    check(text.find("done_ranges=2") != std::string::npos, "state records the interval count");
+
+    DownloadState parsed;
+    std::string error;
+    check(parse_download_state(text, parsed, &error), "range state parses");
+    check(parsed.has_ranges && parsed.done_range_count == 2, "range flag round trips");
+    check(parsed.done_range_start[0] == 0 && parsed.done_range_end[0] == 60 * mib,
+          "first interval round trips");
+
+    std::vector<std::pair<uint64_t, uint64_t>> completed;
+    for (int i = 0; i < parsed.done_range_count; ++i)
+        completed.push_back({parsed.done_range_start[i], parsed.done_range_end[i]});
+
+    RangeScheduler resumed;
+    check(resumed.restore(parsed.total, completed, 16), "resume restores the intervals");
+    check(resumed.total_done() == expected_done, "resume keeps every downloaded byte");
+    uint64_t remaining = 0;
+    for (int i = 0; i < kMaxWorkers; ++i)
+        remaining += resumed.remaining(i);
+    check(remaining == 100 * mib - expected_done, "resume covers exactly the missing bytes");
+
+    // A failed hedge (403/410 on the reserve) must leave the slow worker alone.
+    RangeScheduler failed_probe;
+    failed_probe.reset(100 * mib, 2);
+    failed_probe.set_done(1, 10 * mib);
+    const auto before = failed_probe.done_intervals();
+    failed_probe.launch_hedge(1, 17);
+    failed_probe.abort_hedge(17);
+    const auto after = failed_probe.done_intervals();
+    check(failed_probe.claim(1).end == 100 * mib && failed_probe.claim(1).done == 10 * mib,
+          "403/410 probe failure leaves the slow worker streaming");
+    check(before == after, "failed hedge changes no completed bytes");
+
+    // Expired link on a stolen range: the span returns to the pool intact.
+    RangeScheduler expired;
+    expired.reset(100 * mib, 2);
+    expired.set_done(0, 50 * mib);
+    expired.complete(0);
+    expired.steal(0);
+    const uint64_t stolen_begin = expired.claim(0).begin;
+    const uint64_t stolen_end = expired.claim(0).end;
+    expired.return_claim(0);
+    check(expired.claim(0).owner == -1, "expired stolen claim is returned");
+    check(expired.claim(0).begin == stolen_begin && expired.claim(0).end == stolen_end,
+          "expired stolen span stays in the table");
+    check(expired.acquire(2), "another worker can take the returned span");
+    check(expired.claim(2).begin == stolen_begin, "returned span is re-acquirable");
 }
 
 void test_ps4_statfs_abi()
@@ -1236,6 +1531,8 @@ int main(int argc, char **argv)
     test_partitioning();
     test_storage_fallback();
     test_ps4_statfs_abi();
+    test_range_scheduler();
+    test_range_state();
     test_link_guard();
     test_clear_confirmation();
     test_disk_space_policy();

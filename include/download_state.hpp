@@ -29,6 +29,11 @@ namespace oribus {
 
 constexpr const char *kDownloadStateMagic = "ORIBUSDM-STATE 1";
 
+// A download may be split into more intervals than the initial 16 connections
+// (work stealing and hedges create extra boundaries). Completed intervals are
+// merged, so at most one per active claim is ever stored.
+constexpr int kMaxDoneRanges = 32;
+
 struct DownloadState
 {
     std::string url;
@@ -42,7 +47,16 @@ struct DownloadState
     uint64_t total = 0;
     bool ranged = false;
     int connections = 1;
+
+    // Legacy fixed-plan progress (pre-v1.0.17 sidecars).
     uint64_t chunk_done[kMaxConnections] = {};
+
+    // v1.0.17: merged completed byte intervals. This is the authoritative
+    // representation once `has_ranges` is set; it survives splits and hedges.
+    bool has_ranges = false;
+    int done_range_count = 0;
+    uint64_t done_range_start[kMaxDoneRanges] = {};
+    uint64_t done_range_end[kMaxDoneRanges] = {};
 
     void clear()
     {
@@ -55,6 +69,13 @@ struct DownloadState
         connections = 1;
         for (int i = 0; i < kMaxConnections; ++i)
             chunk_done[i] = 0;
+        has_ranges = false;
+        done_range_count = 0;
+        for (int i = 0; i < kMaxDoneRanges; ++i)
+        {
+            done_range_start[i] = 0;
+            done_range_end[i] = 0;
+        }
     }
 };
 
@@ -134,6 +155,23 @@ inline std::string serialize_download_state(const DownloadState &state)
     data += std::string("ranged=") + (state.ranged ? "1" : "0") + '\n';
     data += "conns=" + std::to_string(state.connections) + '\n';
 
+    if (state.has_ranges)
+    {
+        const int count = state.done_range_count < 0
+                              ? 0
+                              : (state.done_range_count > kMaxDoneRanges ? kMaxDoneRanges
+                                                                         : state.done_range_count);
+        data += "ranges=1\n";
+        data += "done_ranges=" + std::to_string(count) + '\n';
+        for (int i = 0; i < count; ++i)
+        {
+            data += "done" + std::to_string(i) + "=" +
+                    std::to_string(state.done_range_start[i]) + "-" +
+                    std::to_string(state.done_range_end[i]) + '\n';
+        }
+        return data;
+    }
+
     const int count = state.connections < 1
                           ? 1
                           : (state.connections > kMaxConnections ? kMaxConnections : state.connections);
@@ -156,6 +194,7 @@ inline bool parse_download_state(const std::string &data, DownloadState &out, st
     }
 
     bool have_chunk[kMaxConnections] = {};
+    bool have_done[kMaxDoneRanges] = {};
 
     for (const std::string &raw_line : split(data, '\n'))
     {
@@ -200,6 +239,40 @@ inline bool parse_download_state(const std::string &data, DownloadState &out, st
             if (parse_u64_dec(value, parsed))
                 out.connections = static_cast<int>(parsed);
         }
+        else if (key == "ranges")
+        {
+            out.has_ranges = (value == "1");
+        }
+        else if (key == "done_ranges")
+        {
+            uint64_t parsed = 0;
+            if (parse_u64_dec(value, parsed) && parsed <= kMaxDoneRanges)
+                out.done_range_count = static_cast<int>(parsed);
+        }
+        else if (starts_with(key, "done"))
+        {
+            const std::string index_text = key.substr(4);
+            if (index_text.empty())
+                continue;
+
+            const size_t dash = value.find('-');
+            if (dash == std::string::npos)
+                continue;
+
+            uint64_t start = 0;
+            uint64_t end = 0;
+            if (!parse_u64_dec(value.substr(0, dash), start) ||
+                !parse_u64_dec(value.substr(dash + 1), end))
+                continue;
+
+            const int index = atoi(index_text.c_str());
+            if (index >= 0 && index < kMaxDoneRanges && end > start)
+            {
+                out.done_range_start[index] = start;
+                out.done_range_end[index] = end;
+                have_done[index] = true;
+            }
+        }
         else if (starts_with(key, "chunk"))
         {
             uint64_t parsed = 0;
@@ -221,16 +294,50 @@ inline bool parse_download_state(const std::string &data, DownloadState &out, st
         return false;
     }
 
-    if (out.connections < 1 || out.connections > kMaxConnections)
+    if (out.connections < 1 || out.connections > kMaxWorkers)
     {
         if (error)
             *error = "state file has an invalid connection count";
         return false;
     }
 
-    for (int i = 0; i < out.connections; ++i)
-        if (!have_chunk[i])
-            out.chunk_done[i] = 0;
+    if (out.has_ranges)
+    {
+        if (out.done_range_count < 0 || out.done_range_count > kMaxDoneRanges)
+        {
+            if (error)
+                *error = "state file has an invalid completed-range count";
+            return false;
+        }
+
+        for (int i = 0; i < out.done_range_count; ++i)
+        {
+            if (!have_done[i])
+            {
+                if (error)
+                    *error = "state file is missing a completed range";
+                return false;
+            }
+            if (out.done_range_end[i] <= out.done_range_start[i])
+            {
+                if (error)
+                    *error = "state file has an empty completed range";
+                return false;
+            }
+            if (out.total > 0 && out.done_range_end[i] > out.total)
+            {
+                if (error)
+                    *error = "state file has a completed range past the end";
+                return false;
+            }
+        }
+    }
+    else
+    {
+        for (int i = 0; i < out.connections && i < kMaxConnections; ++i)
+            if (!have_chunk[i])
+                out.chunk_done[i] = 0;
+    }
 
     return true;
 }
