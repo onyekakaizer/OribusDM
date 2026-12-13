@@ -31,7 +31,6 @@
 #include "link_guard.hpp"
 #include "log_tail.hpp"
 #include "oribus.hpp"
-#include "payload_layout.hpp"
 #include "pkg_header.hpp"
 #include "plugin_installer.hpp"
 #include "prx_guard.hpp"
@@ -62,6 +61,7 @@
 #include <thread>
 #include <vector>
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -91,6 +91,24 @@ std::string read_file(const std::string &path)
     if (!read_text_file(path, data))
         return "<missing>";
     return data;
+}
+
+std::vector<std::string> directory_entries(const std::string &path)
+{
+    std::vector<std::string> entries;
+    DIR *dir = opendir(path.c_str());
+    if (dir == nullptr)
+        return entries;
+    while (const dirent *entry = readdir(dir))
+    {
+        const std::string name = entry->d_name;
+        if (name == "." || name == "..")
+            continue;
+        entries.push_back(name);
+    }
+    closedir(dir);
+    std::sort(entries.begin(), entries.end());
+    return entries;
 }
 
 void test_strings()
@@ -4341,93 +4359,66 @@ void test_storage_log_gate()
           "reset re-enables the first log");
 }
 
-void test_payload_layout()
+void test_release_layout()
 {
-    printf("[payload-layout]\n");
+    printf("[release-layout]\n");
 
-    check(payload::kHeaderSize == 64 && payload::kEntryOffset == 64,
-          "the BinLoader payload header is 64 bytes and the entry starts at 64");
-    check(payload::kVersion == 1, "the payload layout version is 1");
-    check(payload::kEntryJumpOpcode == 0xEB, "the header starts with a rel8 jump");
+    // v1.0.39: OribusDM ships as one self-contained .pkg. The incomplete
+    // kernel loader blob, its payload/ build tree and every retired payload-port
+    // reference are gone; releases/ carries exactly one artifact.
+    check(std::string(kAppVersion) == "1.0.39",
+          "the application identifies as v1.0.39");
 
-    uint8_t header[payload::kHeaderSize];
-    payload::write_header(header, sizeof(header));
-    check(header[0] == 0xEB && header[1] == 0x3E,
-          "the jump is E9/EB +62, landing on offset 64");
-    check(std::memcmp(header + 2, payload::kMagic, sizeof(payload::kMagic)) == 0,
-          "the magic sits at offset 2");
-    check(payload::read_u32(header + 10) == 1 &&
-              payload::read_u32(header + 14) == 64 &&
-              payload::read_u32(header + 18) == 64,
-          "version, header size and entry offset are encoded");
-    check(payload::validate_header(header, sizeof(header)),
-          "a freshly built header validates");
-    check(!payload::validate_header(header, sizeof(header) - 1),
-          "a truncated header is rejected");
-
-    uint8_t corrupt[payload::kHeaderSize];
-    std::memcpy(corrupt, header, sizeof(header));
-    corrupt[0] = 0x90;
-    check(!payload::validate_header(corrupt, sizeof(corrupt)),
-          "a missing entry jump invalidates the blob");
-    std::memcpy(corrupt, header, sizeof(header));
-    corrupt[1] = 0x00;
-    check(!payload::validate_header(corrupt, sizeof(corrupt)),
-          "a jump that misses the entry offset is rejected");
-    std::memcpy(corrupt, header, sizeof(header));
-    corrupt[2] = 'X';
-    check(!payload::validate_header(corrupt, sizeof(corrupt)),
-          "a wrong magic is rejected");
-
-    // Masked signature scan used for allproc/proc_rwmem resolution.
-    const uint8_t bytes[] = {0x48, 0x8B, 0x05, 0xAA, 0xBB, 0xCC, 0xDD, 0x48, 0x85, 0xC0};
-    const uint8_t mask[] = {0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF};
-    const uint8_t haystack[] = {0x00, 0x11, 0x48, 0x8B, 0x05, 0x01, 0x02, 0x03,
-                                0x04, 0x48, 0x85, 0xC0, 0x22};
-    payload::Pattern pattern;
-    pattern.bytes = bytes;
-    pattern.mask = mask;
-    pattern.length = sizeof(bytes);
-    const uint8_t *match = payload::scan_pattern(haystack, sizeof(haystack), pattern);
-    check(match == haystack + 2, "the wildcard signature matches at the expected offset");
-    check(!payload::pattern_matches(haystack, pattern),
-          "the masked pattern does not match plain data");
-    check(payload::scan_pattern(haystack, 4, pattern) == nullptr,
-          "a truncated buffer cannot match");
-
-    // Process-table validation and SceShellUI selection.
-    payload::ProcIdentity table[3] = {{1, "SceSysCore"}, {38, "eboot.bin"},
-                                      {90, "CUSA12345"}};
-    check(payload::validate_proc_table(table, 3),
-          "an ascending, printable process table is accepted");
-    check(payload::proc_identity_is_shellui(table[1]),
-          "PID 38 is the home screen even when the name is eboot.bin");
-    check(payload::proc_identity_is_shellui({7, "SceShellUI"}),
-          "a SceShellUI process name is accepted");
-    check(!payload::proc_identity_is_shellui(table[2]),
-          "a game process is not the home screen");
-    check(!payload::validate_proc_table(table, 1) || table[0].pid != 0,
-          "a zero-pid table is rejected");
-    payload::ProcIdentity broken[2] = {{38, "SceShellUI"}, {12, "SceSysCore"}};
-    check(!payload::validate_proc_table(broken, 2),
-          "a non-monotonic process table is rejected");
-    payload::ProcIdentity bad_comm[1] = {{1, "\x01\x02"}};
-    check(!payload::validate_proc_table(bad_comm, 1),
-          "a non-printable comm is rejected");
-
-    // The built artifact, when present, starts with the exact layout.
-    std::vector<uint8_t> blob;
-    if (read_binary_file("releases/OribusDM-Loader.bin", blob) && !blob.empty())
+    std::vector<std::string> release_entries;
+    for (const std::string &name : directory_entries("releases"))
     {
-        check(payload::validate_header(blob.data(), blob.size()),
-              "releases/OribusDM-Loader.bin has the expected header/entry layout");
-        check(blob.size() > payload::kEntryOffset,
-              "the payload contains code after the 64-byte header");
+        if (!name.empty() && name.front() == '.')
+            continue; // Finder's .DS_Store is not a release artifact
+        release_entries.push_back(name);
     }
-    else
-    {
-        printf("    (releases/OribusDM-Loader.bin not built; header checked in memory)\n");
-    }
+    check(release_entries.size() == 1,
+          "releases/ ships exactly one artifact");
+    check(release_entries.size() == 1 &&
+              release_entries.front() == "OribusDM-v1.0.39.pkg",
+          "the only release artifact is OribusDM-v1.0.39.pkg");
+    check(file_size("releases/OribusDM-v1.0.39.pkg") > 1024 * 1024,
+          "the release package is a real multi-megabyte package");
+
+    check(!file_exists("releases/OribusDM-Loader.bin"),
+          "the incomplete kernel loader blob is not shipped");
+    check(!file_exists("releases/OribusDM.prx"),
+          "the PRX is bundled in the .pkg, not shipped as a loose artifact");
+    check(!dir_exists("payload"), "the payload/ build tree is removed");
+    check(!file_exists("include/payload_layout.hpp"),
+          "the payload layout header is removed");
+    check(!file_exists("tools/payload_link.x"),
+          "the payload linker script is removed");
+
+    const std::string makefile = read_file("Makefile");
+    check(makefile.find("OribusDM-Loader.bin") == std::string::npos,
+          "the Makefile has no kernel loader target");
+    check(makefile.find("payload/") == std::string::npos,
+          "the Makefile no longer references payload/");
+    check(makefile.find("SEMVER      := 1.0.39") != std::string::npos,
+          "the Makefile names the v1.0.39 artifact");
+    // The retired status token is assembled here so the literal never returns
+    // to the tree; the checks below are the regression guard.
+    const std::string retired_port = ":" + std::to_string(9000 + 90);
+    check(makefile.find(retired_port) == std::string::npos,
+          "the Makefile has no retired payload-port status text");
+
+    const std::string readme = read_file("README.md");
+    check(readme != "<missing>", "the README is readable");
+    check(readme.find(retired_port) == std::string::npos,
+          "the README documents no retired payload port");
+    check(readme.find("OribusDM-Loader.bin") == std::string::npos,
+          "the README does not point at the removed loader");
+
+    const std::string status = read_file("include/prx_status.hpp");
+    check(status.find(retired_port) == std::string::npos,
+          "the TV HUD carries no retired payload-port text");
+    check(status.find("Mode: Standalone Daemon (:8080)") != std::string::npos,
+          "the HUD declares the standalone :8080 daemon");
 }
 
 void test_shellui_injector()
@@ -4584,9 +4575,8 @@ void test_shellui_injector()
           "the plan explains why it will inject");
 
     // ---- HUD ----------------------------------------------------------
-    check(tv_mode_status_line(false) ==
-              "Mode: Standalone (:8080) | Background PRX: Ready for :9090 payload",
-          "the standalone HUD line points at the :9090 payload");
+    check(tv_mode_status_line(false) == "Mode: Standalone Daemon (:8080)",
+          "the standalone HUD line names the :8080 daemon");
     check(tv_mode_status_line(true) ==
               "Mode: Active (:8080) | Background PRX: serving",
           "the active HUD line reports the PRX serving :8080");
@@ -5259,7 +5249,7 @@ int main(int argc, char **argv)
     test_control_api();
     test_plugin_installer();
     test_inject_log();
-    test_payload_layout();
+    test_release_layout();
     test_shellui_injector();
     test_prx_host_guard();
     test_prx_status_report();

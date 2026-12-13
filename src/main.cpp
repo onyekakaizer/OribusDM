@@ -446,9 +446,9 @@ bool Application::initialise()
     tv_client_.configure(kTvClientHost, kWebPort);
     client_mode_ = probe_background_plugin();
 
-    // v1.0.38: userland PRX injection is gone. The .pkg stages the PRX on
-    // /data/GoldHEN/plugins/OribusDM.prx and starts standalone; the companion
-    // OribusDM-Loader.bin (GoldHEN BinLoader :9090) loads it into SceShellUI.
+    // v1.0.39: OribusDM is a standalone :8080 daemon. Userland injection is
+    // gone and there is no external payload to send: the .pkg stages its PRX at
+    // /data/GoldHEN/plugins/OribusDM.prx and starts its own engine + web server.
     bool engine_ok = false;
     if (client_mode_)
     {
@@ -727,7 +727,7 @@ void Application::refresh_plugin_status_from_log(bool force)
         prx_status_known_ = true;
     }
 
-    // v1.0.38 HUD: standalone vs. PRX-active, plus how to start the plugin.
+    // v1.0.39 HUD: standalone daemon vs. live client of an active PRX.
     plugin_hud_text_ = tv_mode_status_line(client_mode_);
 }
 

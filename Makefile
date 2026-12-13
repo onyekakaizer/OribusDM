@@ -3,7 +3,7 @@
 #  Native macOS / Linux build using the OpenOrbis PS4 toolchain.
 #
 #    make            build OribusDM.pkg
-#    make plugin     build releases/OribusDM.prx (GoldHEN background plugin)
+#    make plugin     build the GoldHEN background plugin (build/OribusDM.prx)
 #    make env        print the detected toolchain paths
 #    make assets     regenerate icon0/pic1/pic0 from tools/gen_assets.py
 #    make font       regenerate the bitmap font header
@@ -13,8 +13,8 @@
 
 TITLE       := OribusDM
 # VERSION is what goes into param.sfo (max 8 chars); SEMVER names the artefact.
-VERSION     := 1.38
-SEMVER      := 1.0.38
+VERSION     := 1.39
+SEMVER      := 1.0.39
 TITLE_ID    := ORBD00001
 CONTENT_ID  := IV0000-ORBD00001_00-ORIBUSDM00000000
 
@@ -32,16 +32,11 @@ GP4         := pkg.gp4
 PKG         := OribusDM.pkg
 OBJ_DIR     := $(BUILD_DIR)/obj
 
-# v1.0.38 standalone GoldHEN BinLoader (:9090) kernel payload. The blob is a
-# position-independent freestanding x86-64 image with a 64-byte header.
-LOADER       := releases/OribusDM-Loader.bin
-LOADER_ELF   := $(BUILD_DIR)/OribusDM_Loader.elf
-LOADER_SRC   := payload/prx_loader_payload.cpp payload/prx_loader_entry.S
-LOADER_LINK  := tools/payload_link.x
-
 # v1.0.25 companion GoldHEN plugin. The PRX is built from the same engine/web
 # sources with -DORIBUS_PRX, excluding the VideoOut/Pad application front end.
-PLUGIN       := releases/OribusDM.prx
+# The plugin is an internal package asset, not a standalone release artifact:
+# it is built here and bundled into the .pkg at /app0/assets/OribusDM.prx.
+PLUGIN       := $(BUILD_DIR)/OribusDM.prx
 PRX_ASSET    := assets/OribusDM.prx
 PRX_ELF      := $(BUILD_DIR)/OribusDM_prx.elf
 PRX_OELF     := $(BUILD_DIR)/OribusDM_prx.oelf
@@ -143,16 +138,6 @@ PRX_LDFLAGS = -m elf_x86_64 -pie --script $(PRX_LINK) -e _init --eh-frame-hdr \
               --export-dynamic-symbol=module_stop \
               -L$(TOOLCHAIN)/lib $(PRX_LIBS)
 
-# Freestanding kernel-payload build. No libc, no exceptions/RTTI, no red zone
-# (kernel context), no PIC (the blob is position-independent by construction).
-LOADER_CXXFLAGS := --target=x86_64-pc-freebsd12-elf -ffreestanding -fno-exceptions \
-                   -fno-rtti -fno-stack-protector -fno-builtin -mno-red-zone \
-                   -fno-pic -fno-pie -O2 -isysroot $(TOOLCHAIN) \
-                   -isystem $(TOOLCHAIN)/include -isystem $(TOOLCHAIN)/include/c++/v1 \
-                   $(INCLUDES) -std=c++17 -Wall -Wextra
-OBJCOPY ?= $(firstword $(wildcard /opt/homebrew/opt/llvm/bin/llvm-objcopy \
-                                  /usr/local/opt/llvm/bin/llvm-objcopy) llvm-objcopy)
-
 ASSETS    := $(PRX_ASSET) $(filter-out $(PRX_ASSET),$(wildcard assets/**/*))
 MODULES   := $(wildcard sce_module/*)
 SYSFILES  := sce_sys/param.sfo sce_sys/icon0.png sce_sys/pic1.png sce_sys/pic0.png \
@@ -163,26 +148,9 @@ PKG_FILES := $(EBOOT) $(SYSFILES) $(MODULES) $(ASSETS)
 # ---------------------------------------------------------------------------
 # Targets
 # ---------------------------------------------------------------------------
-.PHONY: all clean distclean env assets font check-tools plugin payload
+.PHONY: all clean distclean env assets font check-tools plugin
 
 all: $(PKG)
-
-# ---------------------------------------------------------------------------
-# GoldHEN BinLoader kernel payload
-# ---------------------------------------------------------------------------
-payload: $(LOADER)
-
-$(LOADER): $(LOADER_SRC) $(LOADER_LINK) include/payload_layout.hpp
-	@echo "==> building $(LOADER)"
-	@mkdir -p $(BUILD_DIR)
-	@$(CXX) $(LOADER_CXXFLAGS) -c payload/prx_loader_payload.cpp -o $(BUILD_DIR)/payload_main.o
-	@$(CXX) $(LOADER_CXXFLAGS) -c payload/prx_loader_entry.S -o $(BUILD_DIR)/payload_entry.o
-	@$(LD) -m elf_x86_64 -T $(LOADER_LINK) -o $(LOADER_ELF) \
-		$(BUILD_DIR)/payload_entry.o $(BUILD_DIR)/payload_main.o
-	@mkdir -p $(dir $(LOADER))
-	@$(OBJCOPY) -O binary $(LOADER_ELF) $(LOADER)
-	@test -s $(LOADER) || (echo "payload build produced an empty blob"; exit 1)
-	@echo "==> $(LOADER) built: $$(du -h $(LOADER) | cut -f1)"
 
 # ---------------------------------------------------------------------------
 # Companion GoldHEN plugin (no SDL2 / VideoOut / Pad dependencies)
@@ -269,9 +237,10 @@ font: include/font8x8.hpp
 include/font8x8.hpp: tools/gen_font.py
 	@python3 tools/gen_font.py 13
 
-# Snapshot the validated package under releases/ (tracked in git).
+# Snapshot the validated package under releases/ (tracked in git). releases/
+# ships exactly one artifact: the versioned .pkg. The PRX is an internal asset.
 .PHONY: release
-release: $(PKG) $(PLUGIN) $(LOADER)
+release: $(PKG)
 	@mkdir -p releases
 	@cp -f $(PKG) releases/$(TITLE)-v$(SEMVER).pkg
 	@echo "==> releases/$(TITLE)-v$(SEMVER).pkg ($$(du -h $(PKG) | cut -f1))"
@@ -296,7 +265,7 @@ clean:
 	@echo "==> cleaned build artefacts"
 
 distclean: clean
-	@rm -f $(PKG) $(PLUGIN) $(LOADER) sce_sys/param.sfo
+	@rm -f $(PKG) $(PLUGIN) sce_sys/param.sfo
 	@echo "==> removed generated package and plugin"
 
 -include $(DEP_FILES)

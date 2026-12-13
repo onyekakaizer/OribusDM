@@ -150,12 +150,12 @@ inline std::string prx_status_host_label_with_pid(const PrxStatusInfo &info)
     return label;
 }
 
-// v1.0.38 TV HUD mode line. Standalone means this app owns :8080 and the PRX is
-// not running; a running PRX is loaded with the BinLoader :9090 payload.
+// v1.0.39 TV HUD mode line. OribusDM is a standalone daemon at :8080; when the
+// packaged PRX already owns :8080 the app reports itself as a live client.
 inline std::string tv_mode_status_line(bool prx_active)
 {
     return prx_active ? "Mode: Active (:8080) | Background PRX: serving"
-                      : "Mode: Standalone (:8080) | Background PRX: Ready for :9090 payload";
+                      : "Mode: Standalone Daemon (:8080)";
 }
 
 inline std::string prx_status_hud_detail(const PrxStatusInfo &info)

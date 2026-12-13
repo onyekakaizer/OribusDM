@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 24-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.38`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.39`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 1430](https://img.shields.io/badge/host%20tests-1443%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.38-4C8DFF)
+![Host tests: 1425](https://img.shields.io/badge/host%20tests-1438%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.39-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -62,11 +62,11 @@ GoldHEN's package installer already watches.
   **35% of the session peak for 10 s**), `/api/status`, the web card and the TV
   HUD show **“Fresh link will boost speed”** with a one-click **Refresh Link**
   action, before the transfer hard-stops.
-* **Standalone app + GoldHEN BinLoader payload** — the `.pkg` no longer calls a
-  failing userland syscall at startup. It stages
-  `/data/GoldHEN/plugins/OribusDM.prx` and runs standalone on `:8080`; the
-  companion **`OribusDM-Loader.bin`** is sent over GoldHEN's BinLoader (`:9090`)
-  from a Mac/PC to load the PRX into `SceShellUI`.
+* **Self-contained standalone daemon** — the `.pkg` starts its own engine and
+  web UI on `:8080` with no external loader, no companion binary and no
+  userland syscall at startup. It stages
+  `/data/GoldHEN/plugins/OribusDM.prx` for GoldHEN's next boot and otherwise
+  runs entirely from the package.
 * **No symbol collisions, no relocation-time syscalls** — `OribusDM.prx` is
   built with `-fvisibility=hidden` plus a version script (only
   `module_start`/`module_stop` are exported), links `-Bsymbolic`, and has **no**
@@ -104,7 +104,7 @@ GoldHEN's package installer already watches.
 | Direct install | drag & drop a `.pkg`: BGFT/ShellCore streams it from the browser through a loopback Range relay into `/user/app` |
 | Background downloads | optional GoldHEN plugin (`OribusDM.prx`) runs the engine + `:8080` in `SceShellUI`/games; the same **128 MiB** async writer ceiling, allocated on demand |
 | Auto-install | the `.pkg` copies its bundled plugin to `/data/GoldHEN/plugins/OribusDM.prx` only when missing/byte-different, then idempotently ensures it is listed once under `[NPXS20001]`, `[SceShellUI]` and `[ShellUI]` and **removes** it from `[global]`/`[default]`, preserving every other line and writing a `.bak` |
-| Background PRX | the `.pkg` stages `/data/GoldHEN/plugins/OribusDM.prx` (never `[default]`/`[global]`) and `releases/OribusDM-Loader.bin` loads it into `SceShellUI` through GoldHEN BinLoader (`:9090`) |
+| Background PRX | the `.pkg` stages `/data/GoldHEN/plugins/OribusDM.prx` (never `[default]`/`[global]`); GoldHEN loads it into `SceShellUI` through `plugins.ini`, with no external payload to send |
 | TV client mode | if the plugin already serves `127.0.0.1:8080`, the app polls `/api/status` and forwards controls instead of starting a second engine |
 | Remote controls | browser **Pause / Resume / Cancel** on every job card via `POST /api/{pause,resume,cancel}` |
 | Saved-file install | **Install** on any saved `.pkg` via `POST /api/install`; BGFT's `RegisterTaskByStorageEx` installs the existing file without a second copy |
@@ -668,7 +668,8 @@ so the fix is visible on the TV before the transfer stalls.
 ## Background plugin — downloads while a game runs
 
 The standalone app is still the primary interface, but v1.0.25 introduced a
-companion GoldHEN plugin: **`releases/OribusDM.prx`**. v1.0.26 added
+companion GoldHEN plugin, **`OribusDM.prx`**, bundled inside the `.pkg` at
+`/app0/assets/OribusDM.prx`. v1.0.26 added
 saved-package installs and Auto-Install; v1.0.27/v1.0.28 hardened startup and
 added on-console diagnostics; v1.0.29 registered every GoldHEN section scheme;
 v1.0.30 gave it the warm standby rotation and the 128 MiB async writer. v1.0.31
@@ -718,57 +719,32 @@ explicitly identifies `ORBD00001` or a `CUSA`/`PPSA` game, returns `0`
 immediately, before the engine runtime is heap-allocated or the instance lock is
 touched.
 
-### Starting the PRX: GoldHEN BinLoader payload (`:9090`)
+### Standalone by design (`:8080`)
 
-The `.pkg` app starts **standalone** and never calls a userland injection
-syscall (on retail OrbisOS `ptrace` and `syscall 594` return `errno 78`). On
-every launch it still stages the bundled plugin at
-`/data/GoldHEN/plugins/OribusDM.prx`, so the PRX is always ready on disk.
-
-To run it in `SceShellUI`, send the companion kernel payload to GoldHEN's
-BinLoader from a Mac or PC on the same network:
-
-```bash
-nc -w 3 <PS4_IP> 9090 < releases/OribusDM-Loader.bin
-```
-
-`OribusDM-Loader.bin` is a position-independent x86-64 OrbisOS kernel payload:
-
-1. `kern_base` is resolved from `rdmsr(0xC0000082)` (LSTAR / `Xfast_syscall`)
-   and an ELF-image scan — no hardcoded firmware address.
-2. `allproc` and `proc_rwmem` are found with masked signature scans, and the
-   `struct proc` layout is chosen from a candidate table that is validated
-   against the live process list (strictly increasing PIDs, printable comms).
-3. `SceShellUI` is identified by PID 38 or the `NPXS20001`/`SceShellUI`/`ShellUI`
-   names.
-
-The payload validates every primitive before touching memory and returns
-silently on a firmware it does not recognise. This build stops at the validated
-discovery: the final trapframe redirection needed for the userland hand-off
-cannot be proven safe across firmwares, and a guessed trapframe would risk a
-kernel panic. `[NPXS20001]`/`[SceShellUI]`/`[ShellUI]` in `plugins.ini` remains
-the fallback for the next boot, and the PRX's own `getppid() == 1` guard keeps it
-out of `ORBD00001` and every game.
+The `.pkg` app starts **standalone**: it owns `:8080`, runs the engine itself
+and never calls a userland injection syscall (on retail OrbisOS `ptrace` and
+`syscall 594` return `errno 78`). There is no companion payload to download,
+build or send. On every launch the app stages the bundled plugin at
+`/data/GoldHEN/plugins/OribusDM.prx` and registers it in `plugins.ini`, so
+GoldHEN loads it into `SceShellUI` at the next boot; until then the standalone
+daemon is the complete download manager.
 
 The TV HUD reports the mode in the **BACKGROUND PLUGIN** line:
 
-* `Mode: Standalone (:8080) | Background PRX: Ready for :9090 payload` — this app
-  owns `:8080`; send the payload to start the PRX.
-* `Mode: Active (:8080) | Background PRX: serving` — the PRX owns `:8080` and the
-  app is a thin client.
+* `Mode: Standalone Daemon (:8080)` — this app owns `:8080` and serves the web
+  UI itself.
+* `Mode: Active (:8080) | Background PRX: serving` — the PRX owns `:8080` and
+  the app is a thin client.
 
-The guard result is written as one line to `/data/pkg/.oribusdm_prx.log`
+The PRX guard result is written as one line to `/data/pkg/.oribusdm_prx.log`
 (process, title, verdict, pid, `server=running|not-started`). The `.pkg` app
 reads that file and shows it in the HUD.
 
-The TV HUD reports the result in the **BACKGROUND PLUGIN** line:
-
 Press **R3** in the TV UI to run the same install/update repair manually at any
-time. If the app copied a newer PRX and `:8080` is not currently served, R3
-immediately re-runs the live injection, so a first install never requires a
-reboot. When an older plugin is still live, the new file simply takes over the
-next time `SceShellUI` (or the console) restarts — the running module is never
-unloaded underneath its own download.
+time. It copies the bundled PRX only when it is missing or byte-different and
+rewrites `plugins.ini`; GoldHEN loads the new file when `SceShellUI` (or the
+console) next starts, and the running module is never unloaded underneath its
+own download.
 
 ### Live TV client mode
 
@@ -816,15 +792,15 @@ the debug registrar is tried. The Auto-Install toggle is persisted in
 toast announces `Installing <filename>...`. Both paths run while a game is in
 the foreground because the PRX owns the BGFT handles inside SceShellUI.
 
-Build it with `make plugin` (outputs `releases/OribusDM.prx`). Enable plugin
-loading in GoldHEN's Plugins menu; the auto-installed `plugins.ini` entry is
-enough.
+Build it with `make plugin` (outputs `build/OribusDM.prx`; the `.pkg` bundles
+that file at `/app0/assets/OribusDM.prx`). Enable plugin loading in GoldHEN's
+Plugins menu; the auto-installed `plugins.ini` entry is enough.
 
 ---
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.38.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.39.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -832,9 +808,10 @@ enough.
    `http://<PS4-IP>:8080`.
 4. On a PC or phone on the same network, open that address, paste direct links and
    tap **Download on PS4** — or press `OPTIONS` on the controller and type a URL.
-5. Optional, to keep `:8080` alive while a game runs: from a Mac/PC send the
-   bundled payload to GoldHEN's BinLoader —
-   `nc -w 3 <PS4_IP> 9090 < releases/OribusDM-Loader.bin`.
+
+That is the whole install. OribusDM needs no companion binary, no FTP step and
+no second device: the package contains the engine, the web UI and the optional
+GoldHEN plugin.
 
 OribusDM is a homebrew package (`APP_TYPE` 1, category `gd`), so it installs
 alongside retail titles and requires a JB-enabled console (GoldHEN or equivalent).
@@ -865,10 +842,11 @@ make env                  # confirm toolchain, clang, LLD and source discovery
 make distclean && make release
 ```
 
-`make release` produces `OribusDM.pkg`, the background plugin at
-`releases/OribusDM.prx`, the BinLoader payload at
-`releases/OribusDM-Loader.bin`, and a versioned snapshot at
-`releases/OribusDM-v1.0.38.pkg`. Validate it with the toolchain's own checker:
+`make release` produces `OribusDM.pkg` and a versioned snapshot at
+`releases/OribusDM-v1.0.39.pkg`. `releases/` ships exactly that one package —
+the background plugin is built as an internal asset (`build/OribusDM.prx`) and
+bundled at `/app0/assets/OribusDM.prx`. Validate the package with the
+toolchain's own checker:
 
 ```bash
 # macOS
@@ -877,7 +855,7 @@ make distclean && make release
 ~/OpenOrbis/bin/linux/PkgTool.Core   pkg_validate OribusDM.pkg
 ```
 
-Other useful targets: `make plugin` (rebuild `releases/OribusDM.prx`),
+Other useful targets: `make plugin` (rebuild `build/OribusDM.prx`),
 `make assets` (regenerate the full-bleed square `icon0` and the `pic0`/`pic1`
 backgrounds), `make font` (rebuild the bitmap font header), `make clean` (keep the
 package), `make distclean` (remove everything generated).
@@ -926,10 +904,11 @@ tail racing — plus `NPXS20001`-first registration), the v1.0.36 **crash-free
 loop, the `self=68`/`parent=38` direct-parent rule, the procfs directory
 fallback and the self/parent failure diagnostics), and the v1.0.37
 **init-parent / kernel-load** release (`[default]`/`[global]` always purged and
-the `getppid() == 1` PRX guard), and the v1.0.38 **BinLoader** release (the
-payload header/entry layout and masked-signature `/ allproc` helpers, the
-`/data/GoldHEN/plugins/OribusDM.prx` staging constants, and the standalone HUD
-mode line) — builds and runs on a workstation under `-DORIBUS_HOST_BUILD`:
+the `getppid() == 1` PRX guard), and the v1.0.39 **standalone** release (the
+single-artifact `releases/` layout with no loader blob, the removal of the
+external payload and its status text, and the
+`Mode: Standalone Daemon (:8080)` HUD line) —
+builds and runs on a workstation under `-DORIBUS_HOST_BUILD`:
 
 ```bash
 /usr/bin/clang++ -std=c++17 -O1 -Iinclude -DORIBUS_HOST_BUILD \
@@ -938,8 +917,8 @@ mode line) — builds and runs on a workstation under `-DORIBUS_HOST_BUILD`:
 /tmp/oribus_host_test
 ```
 
-**1443 assertions across 55 host test groups.** Without an archive fixture the
-extraction group is skipped (1430 assertions); to run all of them, generate the
+**1438 assertions across 54 host test groups.** Without an archive fixture the
+extraction group is skipped (1425 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash
@@ -963,14 +942,13 @@ A clean run ends with `ALL CHECKS PASSED (0 failures)`.
 ```
 .
 ├── src/                    # engine, HTTP client, console UI, web server, PRX entry
-├── payload/                # GoldHEN BinLoader kernel payload (OribusDM-Loader.bin)
 ├── include/                # project headers (+ vendored miniz.h)
 ├── assets/                 # generated OribusDM.prx bundled into the .pkg
 ├── tools/                  # host tests, PRX linker script, asset/font generators
 ├── docs/                   # screenshots and example boot/probe traces
 ├── sce_module/             # OpenOrbis runtime modules (libc, libSceFios2)
 ├── sce_sys/                # package metadata, icons, attribution screen
-├── releases/               # validated .pkg snapshots + OribusDM.prx
+├── releases/               # one validated artifact: the versioned .pkg
 ├── Makefile
 └── LICENSE
 ```
@@ -980,14 +958,12 @@ A clean run ends with `ALL CHECKS PASSED (0 failures)`.
 ## Compatibility and limitations
 
 * **Requires a JB-enabled PS4** (GoldHEN or equivalent) to install and run.
-* **Background downloads require GoldHEN plugin loading.** The bundled PRX is
-  auto-installed and registered under `[NPXS20001]`/`[SceShellUI]`/`[ShellUI]`.
-  The app starts standalone and stages the PRX; to run it inside `SceShellUI`
-  send `releases/OribusDM-Loader.bin` to GoldHEN's BinLoader (`:9090`) from a
-  Mac/PC. The payload validates kernel discovery and refuses to patch an
-  unrecognised firmware; `[NPXS20001]`/`[SceShellUI]`/`[ShellUI]` remains the
-  next-boot fallback. The app and the plugin never run two engines at once
-  (single-instance lock).
+* **The standalone app needs nothing else.** Downloads, the web UI and saved-file
+  installs all run inside the `.pkg` on `:8080`; there is no payload to send.
+  Background downloads require GoldHEN plugin loading: the bundled PRX is
+  auto-installed and registered under `[NPXS20001]`/`[SceShellUI]`/`[ShellUI]`,
+  so GoldHEN picks it up at the next boot. The app and the plugin never run two
+  engines at once (single-instance lock).
 * **The plugin lives inside SceShellUI.** A game with an unusually tight memory
   budget can still evict it; downloads resume from their `.state` sidecars when
   the plugin or app starts again. The app never loads the plugin into a game or
