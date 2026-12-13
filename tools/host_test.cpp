@@ -888,6 +888,80 @@ void test_range_state()
     check(expired.claim(2).begin == stolen_begin, "returned span is re-acquirable");
 }
 
+void test_link_latch()
+{
+    printf("[link-latch]\n");
+    const uint64_t mib = 1024 * 1024;
+
+    // Worker A finishes, steals the upper half from victim B.
+    RangeScheduler s;
+    s.reset(100 * mib, 2);
+    s.set_done(0, 50 * mib);
+    s.complete(0);
+    check(s.steal(0), "worker A steals the upper half");
+    check(s.claim(1).end == 75 * mib, "victim B is clamped at the midpoint");
+    check(s.claim(0).begin == 75 * mib && s.claim(0).end == 100 * mib,
+          "thief A owns [75,100)");
+
+    // A 403 or 410 on the stolen range flips the job-wide latch.
+    bool link_expired = false;
+    for (const int status : {403, 410})
+        link_expired = link_expired || http_status_is_link_expired(status);
+    check(link_expired, "403/410 flips the job-wide link_expired latch");
+
+    // The stolen span goes back to the still-connected victim.
+    check(s.return_stolen_span(0), "stolen span is returned to the victim");
+    check(s.claim(1).end == 100 * mib, "victim end is extended back to old_end");
+    check(s.claim(1).owner == 1, "victim still owns the restored claim");
+    check(s.claim(0).end == 0, "thief is retired quietly");
+
+    // With the latch set, a finished worker issues no steal or hedge request.
+    bool issued = false;
+    if (!link_expired)
+        issued = s.steal(2) || s.launch_hedge(1, 16);
+    check(!issued, "latched job issues no further steal/hedge requests");
+
+    // The victim drains the restored span and the download completes cleanly.
+    s.set_done(1, 10 * mib);
+    check(s.total_done() == 60 * mib, "victim progress is preserved after the restore");
+    s.set_done(1, 50 * mib);
+    s.complete(1);
+    check(s.total_done() == 100 * mib, "victim completes the whole file");
+    check(s.count() == 0, "no claims remain after completion");
+    const auto intervals = s.done_intervals();
+    check(intervals.size() == 1 && intervals[0].first == 0 && intervals[0].second == 100 * mib,
+          "completed intervals cover the file exactly");
+
+    // If the victim already moved on, the span stays unowned so .state keeps it.
+    RangeScheduler moved;
+    moved.reset(100 * mib, 2);
+    moved.set_done(0, 50 * mib);
+    moved.complete(0);
+    moved.steal(0);
+    moved.set_done(1, 25 * mib);
+    moved.complete(1);
+    check(!moved.return_stolen_span(0), "span stays unowned when the victim moved on");
+    check(moved.claim(0).owner == -1 && moved.claim(0).begin == 75 * mib,
+          "unowned stolen span remains available to .state");
+
+    // A thief that was itself bisected must not extend the original victim:
+    // that would overlap the newer claim.
+    RangeScheduler nested;
+    nested.reset(100 * mib, 2);
+    nested.set_done(0, 50 * mib);
+    nested.complete(0);
+    nested.steal(0);                 // slot0 [75,100), victim1 [50,75)
+    nested.set_done(1, 20 * mib);    // victim1 remaining 5 MiB
+    check(nested.steal(2), "a third worker steals from the thief");
+    check(nested.claim(0).end == 87 * mib + 512 * 1024, "thief is bisected at the midpoint");
+    check(!nested.return_stolen_span(0), "bisected thief cannot restore the original victim");
+    check(nested.claim(1).end == 75 * mib, "original victim is not extended past the newer split");
+    check(nested.claim(0).owner == -1, "bisected thief span stays unowned");
+
+    // A retired thief cannot be returned twice.
+    check(!s.return_stolen_span(0), "retired thief cannot be returned twice");
+}
+
 void test_ps4_statfs_abi()
 {
     printf("[ps4-statfs]\n");
@@ -1533,6 +1607,7 @@ int main(int argc, char **argv)
     test_ps4_statfs_abi();
     test_range_scheduler();
     test_range_state();
+    test_link_latch();
     test_link_guard();
     test_clear_confirmation();
     test_disk_space_policy();

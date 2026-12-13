@@ -15,7 +15,7 @@ namespace oribus {
 // Application metadata
 // ---------------------------------------------------------------------------
 constexpr const char *kAppName    = "OribusDM";
-constexpr const char *kAppVersion = "1.0.17";
+constexpr const char *kAppVersion = "1.0.18";
 constexpr const char *kTitleId    = "ORBD00001";
 
 // Default destinations.

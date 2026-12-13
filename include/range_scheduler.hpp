@@ -47,6 +47,11 @@ struct RangeClaim
     uint64_t hedge_victim_begin = 0;  // victim claim identity at launch
     uint64_t hedge_victim_end = 0;
     bool hedged = false;     // this claim was replaced by a reserve: exit, don't re-steal
+
+    // Set on a stolen claim so an expired link can hand the span back to the
+    // victim instead of leaving a hole behind.
+    int stolen_from = -1;
+    uint64_t stolen_old_end = 0;
 };
 
 class RangeScheduler
@@ -260,6 +265,8 @@ public:
         claims_[slot].owner = slot;
         claims_[slot].probing = false;
         claims_[slot].hedge_victim = -1;
+        claims_[slot].stolen_from = -1;
+        claims_[slot].stolen_old_end = 0;
         claims_[best] = RangeClaim{};
         return true;
     }
@@ -298,6 +305,8 @@ public:
             claims_[victim].done = mid - claims_[victim].begin;
 
         claims_[slot] = RangeClaim{mid, old_end, 0, slot, false, -1};
+        claims_[slot].stolen_from = victim;
+        claims_[slot].stolen_old_end = old_end;
         return true;
     }
 
@@ -384,6 +393,36 @@ public:
         claims_[slot].hedge_victim = -1;
         if (remaining(slot) == 0)
             complete(slot);
+    }
+
+    // Expired link on a stolen span: give [mid, old_end) back to the victim by
+    // extending its end, but only if it still owns the exact claim that was
+    // bisected. Otherwise leave the span unowned so .state keeps it.
+    bool return_stolen_span(int slot)
+    {
+        if (slot < 0 || slot >= kMaxWorkers)
+            return false;
+
+        RangeClaim &thief = claims_[slot];
+        const int victim = thief.stolen_from;
+        const uint64_t mid = thief.begin;
+        const uint64_t old_end = thief.stolen_old_end;
+
+        // Only restore when the thief still owns the full [mid, old_end) span:
+        // if it was bisected again, extending the original victim would overlap
+        // the newer claim.
+        if (victim >= 0 && victim < kMaxWorkers && victim != slot && old_end > mid &&
+            thief.end == old_end &&
+            claims_[victim].owner == victim && !claims_[victim].probing &&
+            !claims_[victim].hedged && claims_[victim].end == mid)
+        {
+            claims_[victim].end = old_end;
+            claims_[slot] = RangeClaim{};
+            return true;
+        }
+
+        return_claim(slot);
+        return false;
     }
 
     void set_done(int slot, uint64_t done)

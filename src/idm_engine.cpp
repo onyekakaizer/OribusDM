@@ -812,6 +812,10 @@ bool IdmEngine::refresh_url(uint64_t id, const std::string &new_url,
     job->single_retry_done = false;
     job->pause_req.store(false);
     job->cancel_req.store(false);
+    // A fresh link clears the single-strike latch so stealing/hedging resumes.
+    job->link_expired.store(false);
+    job->range_expired.store(false);
+    job->hedge_cooldown_until.store(0);
     job->http_status.store(0);
     job->error.clear();
     job->speed.store(0.0);
@@ -866,6 +870,9 @@ void IdmEngine::resume(uint64_t id)
         {
             job->pause_req.store(false);
             job->cancel_req.store(false);
+            job->link_expired.store(false);
+            job->range_expired.store(false);
+            job->hedge_cooldown_until.store(0);
             job->error.clear();
             job->set_state(JobState::Queued);
             impl_->global_pause.store(false);
@@ -949,6 +956,9 @@ void IdmEngine::resume_all()
             {
                 job->pause_req.store(false);
                 job->cancel_req.store(false);
+                job->link_expired.store(false);
+                job->range_expired.store(false);
+                job->hedge_cooldown_until.store(0);
                 job->error.clear();
                 job->set_state(JobState::Queued);
             }
@@ -1365,6 +1375,12 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             if (job->pause_req.load())
                 return ClaimResult::Paused;
 
+            // Job-wide single strike: once the latch is set, no worker opens
+            // another request. Sockets already inside fetch() finish their
+            // current range and are not replaced.
+            if (job->link_expired.load())
+                return ClaimResult::Exit;
+
             uint64_t pos = 0;
             uint64_t end = 0;
             {
@@ -1440,7 +1456,10 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 }
                 {
                     std::lock_guard<std::mutex> guard(job->range_mutex);
-                    job->ranges.return_claim(slot);
+                    // If this was a stolen span, extend the victim back to the
+                    // original end when it is still streaming; otherwise the
+                    // span stays unowned and .state keeps it.
+                    job->ranges.return_stolen_span(slot);
                 }
                 ORIBUS_LOG_WARN("%s: HTTP %d, session link expired - progress preserved",
                                 job->filename.c_str(), status);
@@ -1469,7 +1488,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                                    : "server payload size changed (progress kept)");
                     {
                         std::lock_guard<std::mutex> guard(job->range_mutex);
-                        job->ranges.return_claim(slot);
+                        job->ranges.return_stolen_span(slot);
                     }
                     return ClaimResult::Exit;
                 }
@@ -1607,7 +1626,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 std::lock_guard<std::mutex> guard(job->range_mutex);
                 preassigned = job->ranges.remaining(slot) > 0;
             }
-            if (preassigned)
+            if (preassigned && !job->link_expired.load())
             {
                 const WorkerCode code = worker_loop(slot);
                 if (code != WorkerCode::Ok)
@@ -1695,13 +1714,44 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             {
                 // The probe never proved itself: undo it and leave the live
                 // socket (and its claim) exactly as it was.
+                bool expired = http_status_is_link_expired(status);
+                if (!expired && range_dropped)
+                {
+                    bool has_progress = false;
+                    {
+                        std::lock_guard<std::mutex> guard(job->range_mutex);
+                        has_progress = job->ranges.total_done() > 0;
+                    }
+
+                    ResponseMeta meta;
+                    meta.status = status;
+                    meta.content_type = content_type;
+                    meta.content_length_known = content_length_known;
+                    meta.content_length = content_length;
+                    expired = response_invalidates_saved_progress(meta, total, has_progress);
+                }
+
                 {
                     std::lock_guard<std::mutex> guard(job->range_mutex);
                     job->ranges.abort_hedge(slot);
                 }
-                job->hedge_cooldown_until.store(now_ms() + 15000);
-                ORIBUS_LOG_WARN("hedge probe for slot %d failed (%s); live socket kept",
-                                victim, error.empty() ? "no data" : error.c_str());
+
+                if (expired)
+                {
+                    // One expired probe is enough: stop every future steal and
+                    // hedge, and let the authenticated sockets drain.
+                    job->link_expired.store(true);
+                    job->range_expired.store(true);
+                    ORIBUS_LOG_WARN("hedge probe for slot %d hit an expired link; "
+                                    "latch set, live sockets keep draining", victim);
+                }
+                else
+                {
+                    job->hedge_cooldown_until.store(now_ms() + 15000);
+                    ORIBUS_LOG_WARN("hedge probe for slot %d failed (%s); live socket kept",
+                                    victim, error.empty() ? "no data" : error.c_str());
+                }
+
                 reserve_busy[reserve_index].store(false);
                 continue;
             }

@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 16-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.17`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.18`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 302](https://img.shields.io/badge/host%20tests-402%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.17-4C8DFF)
+![Host tests: 302](https://img.shields.io/badge/host%20tests-423%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.18-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -118,7 +118,7 @@ it always terminates. A 429 on a single stream is a real rate limit and fails
 normally. The equivalent `8 → 4 → 1` and `12 → 6 → 3 → 1` ladders still apply to a
 job restored from an older sidecar.
 
-### Work stealing and hedged reserves (v1.0.17)
+### Work stealing and hedged reserves (v1.0.18)
 
 A fixed 16-way split is only optimal while every stream runs at the same speed.
 Two mechanisms adapt to stragglers without ever risking a live socket:
@@ -137,9 +137,13 @@ Two mechanisms adapt to stragglers without ever risking a live socket:
   a 15 s cooldown and the live socket is left completely untouched. The commit
   also verifies the victim still owns the same claim, so a worker that finished
   and moved on during the probe can never be clamped by mistake.
-* **Expired links during a steal** return the stolen span to the claim table and
-  to `.state` instead of failing the job; the other live sockets keep draining
-  before the job settles into **Link expired**.
+* **Single-strike latch.** The first `401`/`403`/`410` (or an expired `200`
+  mismatch) on a steal or a hedge flips a job-wide `link_expired` latch. A
+  stolen span is handed back to the victim by extending its end when it is still
+  connected; otherwise the span stays unowned in `.state`. The thief or reserve
+  retires without a retry, and no further steal or hedge request is issued — the
+  remaining authenticated sockets drain to completion before the job settles
+  into **Link expired**.
 
 Progress is persisted as merged completed byte intervals, so any number of
 splits and hedges survives pause, resume and `Link expired` exactly.
@@ -313,7 +317,7 @@ download cannot be deleted.
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.17.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.18.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -352,7 +356,7 @@ make distclean && make release
 ```
 
 `make release` produces `OribusDM.pkg` and a versioned snapshot at
-`releases/OribusDM-v1.0.17.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.18.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -378,8 +382,8 @@ runs on a workstation under `-DORIBUS_HOST_BUILD`:
 /tmp/oribus_host_test
 ```
 
-**402 assertions across 21 host test groups.** Without an archive fixture the
-extraction group is skipped (389 assertions); to run all of them, generate the
+**423 assertions across 22 host test groups.** Without an archive fixture the
+extraction group is skipped (410 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash
