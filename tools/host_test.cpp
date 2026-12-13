@@ -21,9 +21,13 @@
 #include "link_guard.hpp"
 #include "log_tail.hpp"
 #include "oribus.hpp"
+#include "pkg_header.hpp"
 #include "ps4_statfs.hpp"
 #include "range_scheduler.hpp"
+#include "storage_diag.hpp"
 #include "storage_info.hpp"
+#include "stream_bridge.hpp"
+#include "worker_startup.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -1446,6 +1450,482 @@ void test_getfsstat_mounts()
           "a non-NUL-terminated mntonname is bounded by MNAMELEN");
 }
 
+namespace {
+
+void test_put_be32(uint8_t *p, uint32_t value)
+{
+    p[0] = static_cast<uint8_t>(value >> 24);
+    p[1] = static_cast<uint8_t>((value >> 16) & 0xFF);
+    p[2] = static_cast<uint8_t>((value >> 8) & 0xFF);
+    p[3] = static_cast<uint8_t>(value & 0xFF);
+}
+
+void test_put_be64(uint8_t *p, uint64_t value)
+{
+    test_put_be32(p, static_cast<uint32_t>(value >> 32));
+    test_put_be32(p + 4, static_cast<uint32_t>(value & 0xFFFFFFFFu));
+}
+
+void test_put_le16(uint8_t *p, uint16_t value)
+{
+    p[0] = static_cast<uint8_t>(value & 0xFF);
+    p[1] = static_cast<uint8_t>(value >> 8);
+}
+
+void test_put_le32(uint8_t *p, uint32_t value)
+{
+    p[0] = static_cast<uint8_t>(value & 0xFF);
+    p[1] = static_cast<uint8_t>((value >> 8) & 0xFF);
+    p[2] = static_cast<uint8_t>((value >> 16) & 0xFF);
+    p[3] = static_cast<uint8_t>(value >> 24);
+}
+
+std::string test_base64_encode(const std::string &data)
+{
+    static const char *alphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    std::string out;
+    size_t i = 0;
+    while (i + 2 < data.size())
+    {
+        const uint32_t value = (static_cast<uint8_t>(data[i]) << 16) |
+                               (static_cast<uint8_t>(data[i + 1]) << 8) |
+                               static_cast<uint8_t>(data[i + 2]);
+        out += alphabet[(value >> 18) & 0x3F];
+        out += alphabet[(value >> 12) & 0x3F];
+        out += alphabet[(value >> 6) & 0x3F];
+        out += alphabet[value & 0x3F];
+        i += 3;
+    }
+
+    if (i < data.size())
+    {
+        uint32_t value = static_cast<uint8_t>(data[i]) << 16;
+        if (i + 1 < data.size())
+            value |= static_cast<uint8_t>(data[i + 1]) << 8;
+        out += alphabet[(value >> 18) & 0x3F];
+        out += alphabet[(value >> 12) & 0x3F];
+        out += (i + 1 < data.size()) ? alphabet[(value >> 6) & 0x3F] : '=';
+        out += '=';
+    }
+
+    return out;
+}
+
+// Lay out a minimal but valid param.sfo with TITLE / TITLE_ID / APP_VER.
+size_t build_test_sfo(uint8_t *buffer, size_t capacity, const char *title,
+                      const char *title_id, const char *app_ver)
+{
+    struct Field
+    {
+        const char *key;
+        const char *value;
+    };
+
+    const Field fields[3] = {{"TITLE", title}, {"TITLE_ID", title_id}, {"APP_VER", app_ver}};
+    const uint32_t entries = 3;
+    const size_t header = 20 + entries * 16;
+
+    size_t key_cursor = header;
+    size_t key_offsets[3] = {};
+    for (uint32_t i = 0; i < entries; ++i)
+    {
+        key_offsets[i] = key_cursor - header;
+        const size_t length = std::strlen(fields[i].key) + 1;
+        std::memcpy(buffer + key_cursor, fields[i].key, length);
+        key_cursor += length;
+    }
+    while ((key_cursor % 4) != 0)
+        buffer[key_cursor++] = 0;
+
+    const size_t data_table = key_cursor;
+    size_t data_cursor = data_table;
+    size_t data_offsets[3] = {};
+    size_t data_lengths[3] = {};
+
+    for (uint32_t i = 0; i < entries; ++i)
+    {
+        data_offsets[i] = data_cursor - data_table;
+        const size_t length = std::strlen(fields[i].value);
+        std::memcpy(buffer + data_cursor, fields[i].value, length);
+        buffer[data_cursor + length] = 0;
+        data_lengths[i] = length;
+        data_cursor += length + 1;
+    }
+    while ((data_cursor % 4) != 0)
+        buffer[data_cursor++] = 0;
+
+    // The SFO magic is the byte sequence 00 50 53 46; the rest of the
+    // structure is little-endian.
+    buffer[0] = 0x00;
+    buffer[1] = 'P';
+    buffer[2] = 'S';
+    buffer[3] = 'F';
+    test_put_le32(buffer + 4, 0x00000101);
+    test_put_le32(buffer + 8, static_cast<uint32_t>(header));
+    test_put_le32(buffer + 12, static_cast<uint32_t>(data_table));
+    test_put_le32(buffer + 16, entries);
+
+    for (uint32_t i = 0; i < entries; ++i)
+    {
+        uint8_t *entry = buffer + 20 + i * 16;
+        test_put_le16(entry + 0, static_cast<uint16_t>(key_offsets[i]));
+        test_put_le16(entry + 2, 0x0204);
+        test_put_le32(entry + 4, static_cast<uint32_t>(data_lengths[i]));
+        test_put_le32(entry + 8, static_cast<uint32_t>(data_lengths[i] + 1));
+        test_put_le32(entry + 12, static_cast<uint32_t>(data_offsets[i]));
+    }
+
+    return data_cursor;
+}
+
+} // namespace
+
+void test_pkg_header_parsing()
+{
+    printf("[pkg-header]\n");
+
+    const std::string content_id = "IV0000-ORBD00001_00-ORIBUSDM00000000";
+    std::vector<uint8_t> pkg(4096, 0);
+
+    test_put_be32(pkg.data() + 0x00, 0x7F434E54);
+    test_put_be32(pkg.data() + 0x04, 0x1A);
+    test_put_be64(pkg.data() + 0x20, 0x2000);
+    test_put_be64(pkg.data() + 0x28, 123456789);
+    test_put_be32(pkg.data() + 0x74, 0x1A);
+    test_put_be32(pkg.data() + 0x80, 0x20190102);
+    test_put_be64(pkg.data() + 0x430, 987654321ULL);
+    std::memcpy(pkg.data() + 0x40, content_id.c_str(), content_id.size());
+
+    const size_t sfo_size = build_test_sfo(pkg.data() + 0x800, pkg.size() - 0x800,
+                                           "My Game", "ORBD00001", "01.23");
+    check(sfo_size > 0, "synthetic param.sfo built");
+
+    PkgHeaderInfo info = parse_pkg_header(pkg.data(), pkg.size(), 987654321ULL, "Game.pkg");
+    check(info.valid, "valid PKG header parses");
+    check(info.content_id == content_id, "content id parsed");
+    check(info.title == "My Game", "title parsed from the embedded param.sfo");
+    check(info.title_id == "ORBD00001", "title id parsed");
+    check(info.version == "01.23", "APP_VER parsed");
+    check(info.package_size == 987654321ULL, "package size comes from the browser");
+    check(info.header_package_size == 987654321ULL, "header package size parsed at 0x430");
+    check(info.body_offset == 0x2000ULL, "body offset parsed");
+    check(info.body_size == 123456789ULL, "body size parsed from the header");
+    check(info.content_type == 0x1A, "content type parsed at 0x74");
+
+    PkgHeaderInfo header_only = parse_pkg_header(pkg.data(), pkg.size(), 0, "Game.pkg");
+    check(header_only.valid && header_only.package_size == 987654321ULL,
+          "the header size is used when the browser reports none");
+
+    // No SFO in the window: the file stem is the title and the version date is
+    // the fallback version string.
+    std::vector<uint8_t> plain(4096, 0);
+    std::memcpy(plain.data(), pkg.data(), 0x100);
+    memset(plain.data() + 0x100, 0, plain.size() - 0x100);
+    PkgHeaderInfo fallback = parse_pkg_header(plain.data(), plain.size(), 4096, "Fallback.PKG");
+    check(fallback.valid, "header without an SFO still parses");
+    check(fallback.title == "Fallback", "title falls back to the file stem");
+    check(fallback.version == "20190102", "version falls back to the version date");
+
+    std::vector<uint8_t> bad_magic = pkg;
+    bad_magic[0] = 0;
+    PkgHeaderInfo bad = parse_pkg_header(bad_magic.data(), bad_magic.size(), 4096, "x.pkg");
+    check(!bad.valid && bad.error.find("magic") != std::string::npos,
+          "bad magic is rejected");
+
+    std::vector<uint8_t> short_header(0x40, 0);
+    check(!parse_pkg_header(short_header.data(), short_header.size(), 4096, "x.pkg").valid,
+          "a short header is rejected");
+
+    std::vector<uint8_t> bad_id = pkg;
+    memset(bad_id.data() + 0x40, 0, 0x24);
+    memcpy(bad_id.data() + 0x40, "NOT-A-CONTENT-ID", 16);
+    PkgHeaderInfo malformed = parse_pkg_header(bad_id.data(), bad_id.size(), 4096, "x.pkg");
+    check(!malformed.valid && malformed.error.find("content id") != std::string::npos,
+          "malformed content id is rejected");
+
+    check(pkg_content_id_valid(content_id), "content id validator accepts a real id");
+    check(!pkg_content_id_valid("IV0000-BAD"), "content id validator rejects short ids");
+    check(pkg_title_id_from_content_id(content_id) == "ORBD00001", "title id derivation");
+
+    // Base64 upload path used by the browser.
+    const std::string payload("\x00\x01\x02hello\xFF", 10);
+    bool decode_ok = false;
+    const std::string encoded = test_base64_encode(payload);
+    check(base64_decode(encoded, &decode_ok) == payload && decode_ok,
+          "base64 round trips the header");
+    base64_decode("not base64!!", &decode_ok);
+    check(!decode_ok, "invalid base64 is rejected");
+}
+
+void test_stream_bridge()
+{
+    printf("[stream-bridge]\n");
+
+    // --- Range parsing -----------------------------------------------------
+    uint64_t start = 0;
+    uint64_t end = 0;
+    bool partial = false;
+    check(parse_byte_range("bytes=0-9", 100, start, end, partial) && start == 0 && end == 9 && partial,
+          "bytes=0-9");
+    check(parse_byte_range("bytes=10-", 100, start, end, partial) && start == 10 && end == 99 &&
+              partial,
+          "bytes=10-");
+    check(parse_byte_range("bytes=-20", 100, start, end, partial) && start == 80 && end == 99,
+          "suffix range");
+    check(parse_byte_range("", 100, start, end, partial) && start == 0 && end == 99 && !partial,
+          "no Range means the whole file");
+    check(parse_byte_range("bytes=0-9,20-29", 100, start, end, partial) && end == 9,
+          "the first range of a multi-range request is used");
+    check(!parse_byte_range("items=0-1", 100, start, end, partial), "non-bytes unit is rejected");
+    check(!parse_byte_range("bytes=100-", 100, start, end, partial), "start at EOF is rejected");
+    check(!parse_byte_range("bytes=9-0", 100, start, end, partial), "reversed range is rejected");
+    check(content_range_header(10, 19, 100) == "bytes 10-19/100", "Content-Range format");
+
+    const std::string head_headers = stream_head_headers(12345);
+    check(head_headers.find("200 OK") != std::string::npos, "HEAD answers 200 OK");
+    check(head_headers.find("Accept-Ranges: bytes") != std::string::npos,
+          "HEAD advertises byte ranges");
+    check(head_headers.find("Content-Type: application/octet-stream") != std::string::npos,
+          "HEAD advertises the binary content type");
+    check(head_headers.find("Content-Length: 12345") != std::string::npos,
+          "HEAD carries the exact size");
+
+    const std::string range_headers = stream_get_headers(10, 19, 100, true);
+    check(range_headers.find("206 Partial Content") != std::string::npos,
+          "a Range GET answers 206");
+    check(range_headers.find("Content-Range: bytes 10-19/100") != std::string::npos,
+          "a Range GET carries Content-Range");
+    check(range_headers.find("Content-Length: 10") != std::string::npos,
+          "a Range GET carries the window length");
+    const std::string whole_headers = stream_get_headers(0, 99, 100, false);
+    check(whole_headers.find("200 OK") != std::string::npos &&
+              whole_headers.find("Content-Range") == std::string::npos,
+          "a full GET is a plain 200 without Content-Range");
+
+    // --- URL parsing -------------------------------------------------------
+    std::string id;
+    std::string filename;
+    check(parse_stream_target("/stream/sabc123/Game.pkg", id, filename) && id == "sabc123" &&
+              filename == "Game.pkg",
+          "stream target parsed");
+    check(parse_stream_target("/stream/sabc123/Game.pkg?x=1", id, filename) &&
+              filename == "Game.pkg",
+          "query stripped from the filename");
+    check(!parse_stream_target("/api/stream-pull/sabc123", id, filename),
+          "non-stream paths are rejected");
+    check(stream_ends_with_pkg("Game.PKG") && !stream_ends_with_pkg("Game.zip"),
+          "PKG extension check");
+
+    check(query_parameter("/api/x?a=1&token=42", "token") == "42", "query token parsed");
+    check(query_parameter("/api/x", "token").empty(), "missing query parameter");
+
+    // --- Fallback path -----------------------------------------------------
+    std::vector<std::string> taken = {"/data/pkg/Game.pkg", "/data/pkg/Game-1.pkg"};
+    const std::string chosen = stream_fallback_path(
+        "/data/pkg", "Game.pkg",
+        [&taken](const std::string &path) {
+            return std::find(taken.begin(), taken.end(), path) != taken.end();
+        });
+    check(chosen == "/data/pkg/Game-2.pkg", "fallback path avoids clobbering an existing file");
+    check(stream_fallback_path("/data/pkg", "Raw", nullptr) == "/data/pkg/Raw.pkg",
+          "fallback path adds the .pkg extension");
+    check(stream_install_unavailable_message("0x80020001", "/data/pkg/Game.pkg")
+              .find("saving to /data/pkg/Game.pkg") != std::string::npos,
+          "fallback message names the save path");
+
+    // --- Install state mapping --------------------------------------------
+    StreamProgressHint hint;
+    check(stream_state_from_hint(hint, 10, 100) == StreamState::Transferring,
+          "unavailable module + partial relay = transferring");
+    check(stream_state_from_hint(hint, 100, 100) == StreamState::Promoting,
+          "complete relay promotes");
+    hint.available = true;
+    hint.transferred = 40;
+    check(stream_state_from_hint(hint, 10, 100) == StreamState::Transferring,
+          "BGFT progress keeps the state transferring");
+    hint.transferred = 100;
+    check(stream_state_from_hint(hint, 100, 100) == StreamState::Promoting,
+          "BGFT transfer complete promotes");
+    hint.preparing_percent = 100;
+    hint.local_copy_percent = 100;
+    hint.task_complete = true;
+    check(stream_state_from_hint(hint, 100, 100) == StreamState::Installed,
+          "BGFT completion installs");
+    hint.error_result = -1;
+    check(stream_state_from_hint(hint, 100, 100) == StreamState::Error,
+          "BGFT error is reported");
+
+    // --- Install relay: GET reader -> pull -> push -> take_chunk ----------
+    auto install = std::make_shared<StreamSession>("s1", "Game.pkg", 3 * 4096, StreamMode::Install,
+                                                   4096);
+    const uint64_t reader = install->open_reader(0, install->size() - 1);
+    check(reader != 0, "GET opens a reader");
+
+    StreamTicket ticket;
+    std::string error;
+    check(install->next_pull(ticket, error) && ticket.start == 0 && ticket.end == 4095,
+          "first pull covers the first chunk");
+
+    check(!install->deliver(ticket.token, std::string(10, 'x'), error),
+          "a short push is rejected");
+    check(install->deliver(ticket.token, std::string(4096, 'A'), error),
+          "a full chunk is accepted");
+
+    std::string chunk;
+    uint64_t remaining = 0;
+    check(install->take_chunk(reader, chunk, remaining, 1000) == 1 && chunk.size() == 4096 &&
+              chunk[0] == 'A',
+          "the GET thread receives the pushed chunk");
+    check(install->transferred() == 4096, "transferred advances after the socket write");
+    check(remaining == 2 * 4096, "remaining reflects the reader span");
+
+    check(install->next_pull(ticket, error) && ticket.start == 4096 && ticket.end == 8191,
+          "second pull continues at the next offset");
+    check(install->deliver(ticket.token, std::string(4096, 'B'), error), "second chunk accepted");
+    check(install->take_chunk(reader, chunk, remaining, 1000) == 1, "second chunk delivered");
+
+    check(install->next_pull(ticket, error) && ticket.start == 8192 && ticket.end == 12287,
+          "third pull continues");
+    check(install->deliver(ticket.token, std::string(4096, 'C'), error), "third chunk accepted");
+    check(install->take_chunk(reader, chunk, remaining, 1000) == 1, "third chunk delivered");
+
+    check(install->transferred() == 3 * 4096 && install->percent() == 100,
+          "the whole file is transferred");
+    check(install->state() == StreamState::Promoting, "a complete relay moves to promoting");
+    check(install->take_chunk(reader, chunk, remaining, 50) == -1, "a finished reader exits");
+    check(!install->next_pull(ticket, error), "no pulls remain after the reader finishes");
+
+    // --- Save fallback relay ----------------------------------------------
+    std::string saved(3 * 4096, '\0');
+    auto save = std::make_shared<StreamSession>("s2", "Game.pkg", 3 * 4096, StreamMode::Save, 4096);
+    save->set_save_path("/data/pkg/Game.pkg");
+    save->set_save_sink([&saved](uint64_t offset, const uint8_t *data, size_t length,
+                                 std::string &sink_error) -> bool {
+        if (offset + length > saved.size())
+        {
+            sink_error = "out of range";
+            return false;
+        }
+        std::memcpy(&saved[static_cast<size_t>(offset)], data, length);
+        return true;
+    });
+
+    StreamTicket save_ticket;
+    check(save->next_pull(save_ticket, error) && save_ticket.start == 0,
+          "save mode hands out sequential chunks");
+    check(save->deliver(save_ticket.token, std::string(4096, 'D'), error),
+          "save mode accepts the first chunk");
+    check(save->state() == StreamState::Transferring, "save mode is transferring");
+    check(saved[0] == 'D' && saved[4095] == 'D', "the sink wrote the first chunk");
+
+    check(save->next_pull(save_ticket, error) && save_ticket.start == 4096,
+          "save mode continues sequentially");
+    check(save->deliver(save_ticket.token, std::string(4096, 'E'), error), "second save chunk");
+    check(save->next_pull(save_ticket, error) && save_ticket.start == 8192, "third save chunk");
+    check(save->deliver(save_ticket.token, std::string(4096, 'F'), error), "third save chunk");
+    check(save->state() == StreamState::Saved && save->percent() == 100,
+          "a complete save reports saved");
+    check(saved[8192] == 'F', "the final save chunk landed at its offset");
+
+    // A failing sink turns the fallback into an error instead of a stall.
+    auto broken = std::make_shared<StreamSession>("s3", "Game.pkg", 4096, StreamMode::Save, 4096);
+    broken->set_save_sink([](uint64_t, const uint8_t *, size_t, std::string &sink_error) {
+        sink_error = "disk full";
+        return false;
+    });
+    StreamTicket broken_ticket;
+    check(broken->next_pull(broken_ticket, error), "broken sink still pulls");
+    check(!broken->deliver(broken_ticket.token, std::string(4096, 'x'), error),
+          "broken sink reports failure");
+    check(broken->state() == StreamState::Error, "broken sink becomes an error");
+
+    // --- Registry ----------------------------------------------------------
+    StreamSessionRegistry registry(2);
+    auto first = registry.create("a.pkg", 4096, StreamMode::Save);
+    auto second = registry.create("b.pkg", 4096, StreamMode::Save);
+    check(registry.find(first->id()) == first && registry.find(second->id()) == second,
+          "registry resolves sessions by id");
+    check(registry.snapshot().size() == 2, "registry lists sessions");
+    check(registry.create("c.pkg", 4096, StreamMode::Save) == nullptr,
+          "the registry refuses a new session while every slot is active");
+    check(registry.snapshot().size() == 2, "the active sessions are untouched");
+
+    first->set_error("finished for the test");
+    auto third = registry.create("c.pkg", 4096, StreamMode::Save);
+    check(third != nullptr && registry.snapshot().size() == 2,
+          "a terminal session is evicted to make room");
+    check(registry.find(first->id()) == nullptr, "the finished session is retired");
+    check(registry.find(second->id()) == second, "the other session survives");
+    registry.abort_all();
+    check(third->state() == StreamState::Waiting, "abort leaves the session state untouched");
+}
+
+void test_worker_stagger()
+{
+    printf("[worker-stagger]\n");
+
+    check(kWorkerConnectStaggerMs == 35, "initial connect stagger is 35 ms");
+    check(worker_connect_delay_ms(0) == 0, "slot 0 connects immediately");
+    check(worker_connect_delay_ms(1) == 35, "slot 1 waits one step");
+    check(worker_connect_delay_ms(15) == 525, "slot 15 waits 525 ms");
+    check(kWorkerConnectStaggerMaxMs == 525, "the full 16-slot window is 525 ms");
+    check(worker_connect_delay_ms(16) == 0, "reserve slots are not staggered");
+    check(worker_connect_delay_ms(-1) == 0, "negative slots clamp to zero");
+}
+
+void test_storage_diag()
+{
+    printf("[storage-diag]\n");
+
+    StorageDiag ok;
+    ok.path = "/data/pkg";
+    ok.fstatfs_ok = true;
+    ok.mount = "/data";
+    ok.total_bytes = 2000000000ULL;
+    ok.free_bytes = 123456789ULL;
+    const std::string ok_text = format_storage_diag(ok);
+    check(ok_text.find("/data/pkg: fstatfs ok") == 0, "successful probe text");
+    check(ok_text.find("mount=/data") != std::string::npos, "successful mount is named");
+    check(ok_text.find("total=2000000000") != std::string::npos, "total bytes are included");
+    check(ok_text.find("free=123456789") != std::string::npos, "free bytes are included");
+
+    StorageDiag failed;
+    failed.path = "/data/pkg";
+    failed.open_errno = 13;
+    failed.fstatfs_errno = 13;
+    failed.file_fallback = true;
+    failed.getfsstat_used = true;
+    failed.getfsstat_ok = true;
+    failed.getfsstat_detail = "matched";
+    failed.mount = "/user";
+    failed.total_bytes = 100;
+    failed.free_bytes = 50;
+    const std::string failed_text = format_storage_diag(failed);
+    check(failed_text.find("fstatfs failed errno=13") != std::string::npos,
+          "fstatfs errno is reported");
+    check(failed_text.find("file fallback") != std::string::npos, "file fallback is reported");
+    check(failed_text.find("getfsstat matched") != std::string::npos,
+          "getfsstat fallback is reported");
+    check(failed_text.find("mount=/user") != std::string::npos, "getfsstat mount is named");
+
+    StorageDiag unmatched;
+    unmatched.path = "/data/pkg";
+    unmatched.fstatfs_errno = 2;
+    unmatched.getfsstat_used = true;
+    unmatched.getfsstat_detail = "no matching mount";
+    const std::string unmatched_text = format_storage_diag(unmatched);
+    check(unmatched_text.find("no matching mount") != std::string::npos,
+          "an unmatched mount is reported");
+
+    check(ok_text.find('\n') == std::string::npos &&
+              failed_text.find('\n') == std::string::npos &&
+              unmatched_text.find('\n') == std::string::npos,
+          "diagnostics stay on one line");
+    check(failed_text.size() < 240, "diagnostics stay concise");
+}
+
 void test_ps4_statfs_abi()
 {
     printf("[ps4-statfs]\n");
@@ -2095,6 +2575,10 @@ int main(int argc, char **argv)
     test_link_latch();
     test_chunk_writer();
     test_redirects();
+    test_pkg_header_parsing();
+    test_stream_bridge();
+    test_worker_stagger();
+    test_storage_diag();
     test_log_endpoint();
     test_saved_file_sizes();
     test_getfsstat_mounts();

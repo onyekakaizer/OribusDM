@@ -11,6 +11,10 @@
 #include "job_locks.hpp"
 #include "log_tail.hpp"
 #include "oribus.hpp"
+#include "package_installer.hpp"
+#include "pkg_header.hpp"
+#include "storage_diag.hpp"
+#include "stream_bridge.hpp"
 #include "thread_util.hpp"
 
 #include <algorithm>
@@ -18,14 +22,19 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <exception>
 #include <vector>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -35,7 +44,8 @@ namespace oribus {
 
 namespace {
 
-constexpr size_t kMaxRequestBytes = 32 * 1024;
+// The stream-push relay carries one binary chunk; leave room for headers.
+constexpr size_t kMaxServerRequestBytes = kStreamChunkBytes + 32 * 1024;
 
 bool name_in_list(const std::vector<std::string> &names, const std::string &name)
 {
@@ -196,6 +206,24 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
     display: inline-block;
   }
   a.mini:hover { filter: brightness(1.12); }
+  .dropzone {
+    display: flex; align-items: center; gap: 14px; justify-content: space-between;
+    padding: 16px; border: 1.5px dashed var(--line); border-radius: 14px;
+    background: #0e141d; cursor: pointer; transition: border-color .15s ease, background .15s ease;
+  }
+  .dropzone.over { border-color: var(--accent); background: #101b2b; }
+  .dropzone .drop-ico {
+    width: 44px; height: 44px; flex: 0 0 auto; border-radius: 12px; display: grid;
+    place-items: center; font-weight: 800; font-size: 12px; letter-spacing: .5px;
+    color: #fff; background: linear-gradient(145deg, var(--accent), #7a5cff);
+  }
+  .dropzone .drop-copy { flex: 1 1 auto; min-width: 0; }
+  .dropzone .drop-copy b { font-size: 14px; }
+  .dropzone .drop-copy .sub2 { color: var(--muted); font-size: 12px; margin-top: 3px; }
+  .pkgline { display: flex; justify-content: space-between; gap: 10px; color: var(--muted);
+    font-size: 12px; margin-top: 8px; }
+  .pkgline #pkg-state { color: var(--text); font-weight: 600; }
+  .pkgline #pkg-speed { color: var(--accent-2); font-weight: 600; white-space: nowrap; }
   .toast {
     position: fixed; left: 50%; bottom: 26px; transform: translate(-50%, 20px);
     background: #16324f; border: 1px solid #27507a; color: #dbe9ff;
@@ -257,6 +285,28 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
     </div>
   </div>
 
+  <div class="card">
+    <label>Direct install (PKG)</label>
+    <div id="pkg-drop" class="dropzone">
+      <div class="drop-ico">PKG</div>
+      <div class="drop-copy">
+        <b>Drop a .pkg here</b>
+        <div class="sub2">or choose a file &mdash; the console installs it without a second copy</div>
+      </div>
+      <button id="pkg-pick" class="mini" type="button">Choose .pkg</button>
+      <input id="pkg-file" type="file" accept=".pkg" hidden>
+    </div>
+    <div class="bar" style="margin-top:12px"><i id="pkg-bar" style="width:0%"></i></div>
+    <div class="pkgline">
+      <span id="pkg-state">No package selected</span>
+      <span id="pkg-pct"></span>
+    </div>
+    <div class="pkgline">
+      <span id="pkg-note">The browser streams the package straight into the PS4 installer. Keep this tab open until it finishes.</span>
+      <span id="pkg-speed"></span>
+    </div>
+  </div>
+
   <div class="status">
     <h2>Console queue</h2>
     <div id="jobs"><div class="job"><div class="name">Loading…</div></div></div>
@@ -293,6 +343,18 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
   var usbBtn = document.getElementById('usb-btn');
   var hintTarget = document.getElementById('hint-target');
   var footTarget = document.getElementById('foot-target');
+
+  // Direct install (drag & drop PKG -> BGFT) state.
+  var pkgDrop = document.getElementById('pkg-drop');
+  var pkgPick = document.getElementById('pkg-pick');
+  var pkgInput = document.getElementById('pkg-file');
+  var pkgState = document.getElementById('pkg-state');
+  var pkgPct = document.getElementById('pkg-pct');
+  var pkgBar = document.getElementById('pkg-bar');
+  var pkgNote = document.getElementById('pkg-note');
+  var pkgSpeed = document.getElementById('pkg-speed');
+  var pkgRelay = null;
+  var pkgUnloadGuard = false;
 
   function anyRefreshOpen() {
     for (var key in refreshOpen) {
@@ -491,11 +553,242 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
     });
   }
 
+  // ---------------------------------------------------------------------
+  // Direct install: the browser owns the File and feeds BGFT's Range reads.
+  // ---------------------------------------------------------------------
+  function pkgUi(stateText, percent, noteText, speedText, bad) {
+    if (pkgState) {
+      pkgState.textContent = stateText;
+      pkgState.style.color = bad ? '#ff5f6d' : '';
+    }
+    if (pkgBar && typeof percent === 'number')
+      pkgBar.style.width = Math.max(0, Math.min(100, percent)).toFixed(1) + '%';
+    if (pkgPct && typeof percent === 'number')
+      pkgPct.textContent = percent.toFixed(1) + '%';
+    if (noteText && pkgNote) pkgNote.textContent = noteText;
+    if (pkgSpeed) pkgSpeed.textContent = speedText || '';
+  }
+
+  function readSlice(file, start, end) {
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () { resolve(reader.result); };
+      reader.onerror = function () { reject(reader.error || new Error('read failed')); };
+      reader.readAsArrayBuffer(file.slice(start, end));
+    });
+  }
+
+  function pkgFail(message) {
+    if (!pkgRelay) return;
+    pkgRelay.running = false;
+    pkgUi('Relay stopped', null, message, '', true);
+  }
+
+  function pkgFinish(state, error) {
+    if (!pkgRelay) return;
+    pkgRelay.running = false;
+    if (state === 'installed') {
+      pkgUi('Installed on the PS4', 100,
+            'The package is on the home screen. You can close this tab.', '');
+      flash('Package installed on the PS4');
+    } else if (state === 'saved') {
+      pkgUi('Saved to /data/pkg', 100,
+            'The PS4 installer was unavailable, so the file was saved instead.', '');
+      flash('Saved to /data/pkg');
+    } else {
+      pkgUi('Install failed', null, error || 'The console reported an error.', '', true);
+    }
+  }
+
+  function pkgLoop() {
+    if (!pkgRelay || !pkgRelay.running) return;
+    var id = pkgRelay.id;
+
+    fetch('api/stream-pull/' + id, { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (!pkgRelay || !pkgRelay.running) return;
+
+        if (data.ok === false) { pkgFail(data.error || 'The relay stopped'); return; }
+        if (data.state === 'installed' || data.state === 'saved' || data.state === 'error') {
+          pkgFinish(data.state, data.error);
+          return;
+        }
+        if (!data.pending) { setTimeout(pkgLoop, 30); return; }
+
+        var offset = data.start;
+        var length = data.end - data.start + 1;
+
+        readSlice(pkgRelay.file, data.start, data.end + 1).then(function (buffer) {
+          return fetch('api/stream-push/' + id + '?token=' + data.token, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: buffer
+          });
+        }).then(function (r) { return r.json(); }).then(function (res) {
+          if (!pkgRelay || !pkgRelay.running) return;
+          if (!res.ok) { pkgFail(res.error || 'The console rejected a chunk'); return; }
+
+          pkgRelay.bytes += length;
+          var elapsed = Math.max(0.001, (Date.now() - pkgRelay.started) / 1000);
+          var percent = pkgRelay.file.size
+            ? Math.min(100, pkgRelay.bytes * 100 / pkgRelay.file.size)
+            : 0;
+          var label = pkgRelay.mode === 'install'
+            ? 'Streaming to the PS4'
+            : 'Saving to /data/pkg';
+          pkgUi(label, percent, pkgNote ? pkgNote.textContent : '', fmtSpeed(pkgRelay.bytes / elapsed));
+          setTimeout(pkgLoop, 0);
+        }).catch(function () {
+          if (pkgRelay && pkgRelay.running) pkgFail('Could not read or send the package');
+        });
+      })
+      .catch(function () {
+        if (pkgRelay && pkgRelay.running) setTimeout(pkgLoop, 500);
+      });
+  }
+
+  function startPkgInstall(file) {
+    if (!file) return;
+    if (!/\.pkg$/i.test(file.name)) {
+      pkgUi('Choose a .pkg file', null, 'Only PS4 packages can be installed directly.', '', true);
+      return;
+    }
+    if (pkgRelay && pkgRelay.running) {
+      pkgUi('An install is already running', null, 'Wait for the current package to finish.', '', true);
+      return;
+    }
+
+    pkgUi('Reading package header\u2026', 0,
+          'Keep this tab open \u2014 the PS4 streams the package from this page.', '');
+
+    readSlice(file, 0, Math.min(4096, file.size)).then(function (buffer) {
+      var bytes = new Uint8Array(buffer), binary = '';
+      for (var i = 0; i < bytes.length; i += 0x8000)
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      return fetch('api/stream-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: file.name, size: file.size, header_b64: btoa(binary) })
+      });
+    }).then(function (r) { return r.json(); }).then(function (data) {
+      if (!data.ok) {
+        pkgUi('Could not start', null, data.error || 'The PS4 rejected the package.', '', true);
+        return;
+      }
+
+      pkgRelay = {
+        id: data.session_id,
+        file: file,
+        running: true,
+        bytes: 0,
+        started: Date.now(),
+        mode: data.mode
+      };
+
+      pkgUi(data.mode === 'install' ? 'Installing ' + file.name : 'Saving ' + file.name, 0,
+            data.message, '');
+
+      if (!pkgUnloadGuard && window.addEventListener) {
+        pkgUnloadGuard = true;
+        window.addEventListener('beforeunload', function (event) {
+          if (pkgRelay && pkgRelay.running) {
+            event.preventDefault();
+            event.returnValue = '';
+          }
+        });
+      }
+
+      pkgLoop();
+    }).catch(function () {
+      pkgUi('Could not reach the PS4', null,
+            'Check the console\u2019s address and that port 8080 is open.', '', true);
+    });
+  }
+
+  function updatePkgStatus(data) {
+    if (!pkgRelay) return;
+    var streams = data.streams || [];
+    for (var i = 0; i < streams.length; i++) {
+      var stream = streams[i];
+      if (stream.id !== pkgRelay.id) continue;
+
+      if (stream.state === 'installed' || stream.state === 'saved') {
+        pkgFinish(stream.state, stream.error);
+        return;
+      }
+      if (stream.state === 'error') {
+        pkgFinish('error', stream.error || stream.message);
+        return;
+      }
+      if (!pkgRelay.running) return;
+
+      if (stream.mode && stream.mode !== pkgRelay.mode)
+        pkgRelay.mode = stream.mode;
+
+      var label = stream.state === 'promoting'
+        ? 'Installing on the PS4'
+        : (stream.state === 'transferring' ? 'Streaming to the PS4' : 'Waiting for the PS4 installer');
+      if (pkgState) pkgState.textContent = label;
+      if (pkgBar) pkgBar.style.width = (stream.percent || 0) + '%';
+      if (pkgPct) pkgPct.textContent = (stream.percent || 0).toFixed(1) + '%';
+      if (stream.mode === 'save' && stream.message && pkgNote)
+        pkgNote.textContent = stream.message;
+    }
+  }
+
+  if (pkgDrop) {
+    ['dragenter', 'dragover'].forEach(function (name) {
+      pkgDrop.addEventListener(name, function (event) {
+        event.preventDefault();
+        pkgDrop.classList.add('over');
+      });
+    });
+    ['dragleave', 'dragend', 'drop'].forEach(function (name) {
+      pkgDrop.addEventListener(name, function (event) {
+        event.preventDefault();
+        pkgDrop.classList.remove('over');
+      });
+    });
+
+    pkgDrop.addEventListener('drop', function (event) {
+      if (event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length)
+        startPkgInstall(event.dataTransfer.files[0]);
+    });
+    pkgDrop.addEventListener('click', function (event) {
+      if (pkgPick && (event.target === pkgPick || pkgPick.contains(event.target))) return;
+      if (event.target === pkgInput) return;
+      if (pkgInput) pkgInput.click();
+    });
+  }
+
+  if (pkgPick && pkgInput) {
+    pkgPick.addEventListener('click', function (event) {
+      event.stopPropagation();
+      pkgInput.click();
+    });
+    pkgInput.addEventListener('change', function () {
+      if (pkgInput.files && pkgInput.files.length)
+        startPkgInstall(pkgInput.files[0]);
+      pkgInput.value = '';
+    });
+  }
+
+  // Dropping a file anywhere else must not navigate away from the dashboard.
+  if (window.addEventListener) {
+    ['dragover', 'drop'].forEach(function (name) {
+      window.addEventListener(name, function (event) {
+        if (event.target !== (pkgDrop || null)) event.preventDefault();
+      });
+    });
+  }
+
   function refresh() {
     fetch('api/status', { cache: 'no-store' })
       .then(function (r) { return r.json(); })
       .then(function (data) {
         updateStorage(data);
+        updatePkgStatus(data);
         // Do not repaint while a refresh form is open: it would steal focus
         // mid-typing. The next poll after it closes catches up.
         if (!anyRefreshOpen()) render(data.jobs || []);
@@ -760,6 +1053,7 @@ struct HttpRequest
 {
     std::string method;
     std::string path;
+    std::string headers;
     std::string body;
 };
 
@@ -826,19 +1120,26 @@ bool parse_request(const std::string &raw, HttpRequest &request)
     request.path = request_line.substr(first_space + 1, second_space - first_space - 1);
     request.body.clear();
 
-    const std::string lowered = to_lower(raw);
     const size_t body_start = raw.find("\r\n\r\n");
+    const std::string head = raw.substr(0, body_start == std::string::npos ? raw.size()
+                                                                         : body_start + 4);
+    request.headers = head;
+
     if (body_start != std::string::npos)
         request.body = raw.substr(body_start + 4);
+
+    // Only the header block is lowercased: a 1 MiB binary stream-push body must
+    // not be copied and case-folded for every request.
+    const std::string lowered = to_lower(head);
 
     size_t content_length = 0;
     const size_t length_pos = lowered.find("content-length:");
     if (length_pos != std::string::npos)
     {
         const size_t value_start = length_pos + 15;
-        content_length = static_cast<size_t>(strtoull(raw.c_str() + value_start, nullptr, 10));
-        if (content_length > kMaxRequestBytes)
-            content_length = kMaxRequestBytes;
+        content_length = static_cast<size_t>(strtoull(head.c_str() + value_start, nullptr, 10));
+        if (content_length > kMaxServerRequestBytes)
+            content_length = kMaxServerRequestBytes;
         if (request.body.size() > content_length)
             request.body.resize(content_length);
     }
@@ -851,7 +1152,7 @@ bool parse_request(const std::string &raw, HttpRequest &request)
 // ---------------------------------------------------------------------------
 // Impl
 // ---------------------------------------------------------------------------
-struct WebPasteServer::Impl
+struct WebPasteServer::Impl : public std::enable_shared_from_this<WebPasteServer::Impl>
 {
     int listen_fd = -1;
     uint16_t port = 8080;
@@ -874,6 +1175,100 @@ struct WebPasteServer::Impl
         return error;
     }
 
+    // -----------------------------------------------------------------------
+    // Direct PKG install (browser drag & drop -> BGFT)
+    // -----------------------------------------------------------------------
+    // Per-session console-side state: the fallback file descriptor, the BGFT
+    // task id. The pure session state machine lives in stream_bridge.hpp.
+    struct StreamExtras
+    {
+        mutable std::mutex mutex;
+        int save_fd = -1;
+        std::string save_path;
+        std::atomic<int32_t> task_id{0};
+
+        ~StreamExtras() { close_save_file(); }
+
+        void close_save_file()
+        {
+            std::lock_guard<std::mutex> guard(mutex);
+            if (save_fd >= 0)
+            {
+                fsync(save_fd);
+                close(save_fd);
+                save_fd = -1;
+            }
+        }
+    };
+
+    PackageInstaller installer;
+    StreamSessionRegistry sessions;
+    mutable std::mutex extras_mutex;
+    std::map<std::string, std::shared_ptr<StreamExtras>> extras;
+    std::atomic<int> active_workers{0};
+
+    std::shared_ptr<StreamExtras> extras_for(const std::string &id) const
+    {
+        std::lock_guard<std::mutex> guard(extras_mutex);
+        const auto it = extras.find(id);
+        return it == extras.end() ? nullptr : it->second;
+    }
+
+    // Drop per-session state whose StreamSession was already evicted (the
+    // registry keeps at most kStreamMaxSessions entries).
+    void prune_extras()
+    {
+        const std::vector<std::shared_ptr<StreamSession>> live = sessions.snapshot();
+        std::lock_guard<std::mutex> guard(extras_mutex);
+
+        for (auto it = extras.begin(); it != extras.end();)
+        {
+            bool found = false;
+            for (const auto &session : live)
+            {
+                if (session->id() == it->first)
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if (found)
+                ++it;
+            else
+                it = extras.erase(it);
+        }
+    }
+
+    // Run a blocking stream relay on its own thread: the accept loop must stay
+    // free so the browser can pull/push while BGFT's GET is in progress.
+    bool spawn_worker(std::function<void()> work)
+    {
+        active_workers.fetch_add(1);
+
+        auto self = shared_from_this();
+        auto thread = std::make_shared<oribus::Thread>();
+        const bool started = thread->start("oribus-stream", [self, thread, work]() {
+            try
+            {
+                work();
+            }
+            catch (...)
+            {
+                boot_log_note("stream worker threw");
+            }
+            self->active_workers.fetch_sub(1);
+        });
+
+        if (!started)
+        {
+            active_workers.fetch_sub(1);
+            boot_log_note("could not start a stream worker");
+            return false;
+        }
+        thread->detach();
+        return true;
+    }
+
     // Storage + save-destination fields shared by /api/status and /api/target.
     std::string status_extra_json() const
     {
@@ -889,6 +1284,7 @@ struct WebPasteServer::Impl
         json += ",\"usb_available\":";
         json += usb_available ? "true" : "false";
         json += ",\"usb_path\":\"" + json_escape(usb_path) + "\"";
+        json += ",\"storage_diag\":\"" + json_escape(storage_diag()) + "\"";
         json += ",\"storage\":{\"internal\":{";
         json += "\"ok\":" + std::string(internal.ok ? "true" : "false");
         json += ",\"free\":" + std::to_string(internal.free_bytes);
@@ -927,6 +1323,8 @@ struct WebPasteServer::Impl
         {
             json += "],";
             json += status_extra_json();
+            json += ",";
+            json += streams_json();
             json += "}";
             return json;
         }
@@ -951,8 +1349,451 @@ struct WebPasteServer::Impl
         }
         json += "],";
         json += status_extra_json();
+        json += ",";
+        json += streams_json();
         json += "}";
         return json;
+    }
+
+    // Live install sessions for /api/status. Folds one BGFT progress poll in so
+    // the UI can move through transferring -> promoting -> installed.
+    std::string streams_json() const
+    {
+        const std::vector<std::shared_ptr<StreamSession>> list = sessions.snapshot();
+
+        std::string json = "\"streams\":[";
+        bool first = true;
+
+        for (const auto &session : list)
+        {
+            if (!first)
+                json += ',';
+            first = false;
+
+            const std::string id = session->id();
+            const std::shared_ptr<StreamExtras> extra = extras_for(id);
+
+            if (session->mode() == StreamMode::Install && extra != nullptr &&
+                extra->task_id.load() > 0 && !session->terminal())
+            {
+                const StreamProgressHint hint = installer.poll(extra->task_id.load());
+                const StreamState state =
+                    stream_state_from_hint(hint, session->transferred(), session->size());
+                session->merge_progress(state, hint.transferred);
+            }
+
+            json += "{\"id\":\"" + json_escape(id) + "\"";
+            json += ",\"name\":\"" + json_escape(session->filename()) + "\"";
+            json += ",\"title\":\"" + json_escape(session->title()) + "\"";
+            json += ",\"content_id\":\"" + json_escape(session->content_id()) + "\"";
+            json += ",\"version\":\"" + json_escape(session->version()) + "\"";
+            json += ",\"mode\":\"" + std::string(stream_mode_name(session->mode())) + "\"";
+            json += ",\"state\":\"" + std::string(stream_state_name(session->state())) + "\"";
+            json += ",\"size\":" + std::to_string(session->size());
+            json += ",\"transferred\":" + std::to_string(session->transferred());
+            json += ",\"percent\":" + std::to_string(session->percent());
+            json += ",\"message\":\"" + json_escape(session->message()) + "\"";
+            json += ",\"error\":\"" + json_escape(session->error()) + "\"";
+            json += ",\"save_path\":\"" + json_escape(session->save_path()) + "\"";
+            json += "}";
+        }
+
+        json += "]";
+        return json;
+    }
+
+    // -- Direct install: session creation -----------------------------------
+    struct InstallAttempt
+    {
+        std::atomic<int> state{0};   // 0 pending, 1 install, 2 save, 3 failed
+    };
+
+    // BGFT unavailable or refused the registration: write the same browser-fed
+    // chunks to /data/pkg instead of /user/app.
+    bool begin_save_fallback(const std::shared_ptr<StreamSession> &session,
+                             const std::shared_ptr<StreamExtras> &extra,
+                             const std::string &filename, const std::string &reason)
+    {
+        make_dirs(kDataDir);
+        const std::string save_path = stream_fallback_path(
+            kDataDir, filename, [](const std::string &path) { return file_exists(path); });
+
+        const int save_fd = open(save_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0666);
+        if (save_fd < 0)
+        {
+            const std::string error = "cannot create " + save_path;
+            session->set_error(error);
+            ORIBUS_LOG_ERROR("[install] %s", error.c_str());
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> guard(extra->mutex);
+            extra->save_fd = save_fd;
+            extra->save_path = save_path;
+        }
+
+        session->set_mode(StreamMode::Save);
+        session->set_save_path(save_path);
+        session->set_save_sink([extra](uint64_t offset, const uint8_t *data, size_t length,
+                                       std::string &sink_error) -> bool {
+            std::lock_guard<std::mutex> guard(extra->mutex);
+            if (extra->save_fd < 0)
+            {
+                sink_error = "fallback file is closed";
+                return false;
+            }
+
+            size_t written = 0;
+            while (written < length)
+            {
+                const ssize_t rc = pwrite(extra->save_fd, data + written, length - written,
+                                          static_cast<off_t>(offset + written));
+                if (rc < 0)
+                {
+                    if (errno == EINTR)
+                        continue;
+                    sink_error = "write failed (errno " + std::to_string(errno) + ")";
+                    return false;
+                }
+                if (rc == 0)
+                {
+                    sink_error = "short write";
+                    return false;
+                }
+                written += static_cast<size_t>(rc);
+            }
+            return true;
+        });
+
+        session->set_message(stream_install_unavailable_message(reason, save_path));
+        ORIBUS_LOG_WARN("[install] %s", session->message().c_str());
+        boot_log_note("[install] BGFT unavailable, falling back to %s", save_path.c_str());
+        return true;
+    }
+
+    void handle_stream_session(int fd, const HttpRequest &request)
+    {
+        const std::string raw_name = extract_json_string(request.body, "filename");
+        const long long requested_size = extract_json_number(request.body, "size", -1);
+        const std::string header_b64 = extract_json_string(request.body, "header_b64");
+
+        std::string error;
+        if (raw_name.empty())
+            error = "missing filename";
+        else if (!stream_ends_with_pkg(raw_name))
+            error = "only .pkg files can be installed directly";
+        else if (requested_size < static_cast<long long>(0x1000) ||
+                 requested_size > (256LL << 30))
+            error = "invalid package size";
+
+        std::string header;
+        if (error.empty())
+        {
+            bool base64_ok = false;
+            header = base64_decode(header_b64, &base64_ok);
+            if (!base64_ok || header.size() < 0x88)
+                error = "package header is missing or malformed";
+            else if (header.size() > kStreamHeaderBytes * 2)
+                error = "package header is too large";
+        }
+
+        PkgHeaderInfo pkg;
+        if (error.empty())
+        {
+            pkg = parse_pkg_header(reinterpret_cast<const uint8_t *>(header.data()),
+                                   header.size(), static_cast<uint64_t>(requested_size),
+                                   raw_name);
+            if (!pkg.valid)
+                error = pkg.error;
+        }
+
+        if (!error.empty())
+        {
+            send_json(fd, 400, "Bad Request",
+                      "{\"ok\":false,\"error\":\"" + json_escape(error) + "\"}");
+            return;
+        }
+
+        const std::string filename = sanitize_filename(raw_name);
+
+        auto session = sessions.create(filename, static_cast<uint64_t>(requested_size),
+                                       StreamMode::Install);
+        if (session == nullptr)
+        {
+            send_json(fd, 429, "Too Many Requests",
+                      "{\"ok\":false,\"error\":\"too many active installs; wait for one to finish\"}");
+            return;
+        }
+        prune_extras();
+
+        auto extra = std::make_shared<StreamExtras>();
+        {
+            std::lock_guard<std::mutex> guard(extras_mutex);
+            extras[session->id()] = extra;
+        }
+
+        session->set_pkg_metadata(pkg.title, pkg.content_id, pkg.title_id, pkg.version);
+
+        const std::string stream_url = "http://127.0.0.1:" + std::to_string(port) +
+                                       "/stream/" + session->id() + "/" + filename;
+
+        std::string install_error;
+        auto attempt = std::make_shared<InstallAttempt>();
+        bool registering = false;
+
+        if (installer.initialize(install_error))
+        {
+            // Registration is done off the accept thread: BGFT may probe the
+            // loopback URL while starting the task, and that probe has to be
+            // served by this same accept loop.
+            auto self = shared_from_this();
+            const PkgHeaderInfo pkg_copy = pkg;
+            const std::string filename_copy = filename;
+
+            registering = spawn_worker([self, session, extra, pkg_copy, stream_url, filename_copy,
+                                        attempt]() {
+                std::string registration_error;
+                int32_t task = 0;
+
+                if (self->installer.register_and_start(pkg_copy, stream_url, task,
+                                                       registration_error))
+                {
+                    extra->task_id.store(task);
+                    session->set_message(
+                        "Installing on the PS4 - keep this tab open until it finishes.");
+                    ORIBUS_LOG_INFO("[install] BGFT streaming %s from %s", filename_copy.c_str(),
+                                    stream_url.c_str());
+                    attempt->state.store(1);
+                }
+                else if (!self->begin_save_fallback(session, extra, filename_copy,
+                                                    registration_error))
+                {
+                    attempt->state.store(3);
+                }
+                else
+                {
+                    attempt->state.store(2);
+                }
+            });
+
+            if (registering)
+                session->set_message("Registering with the PS4 installer...");
+            else
+                install_error = "could not start the registration worker";
+        }
+
+        if (!registering)
+        {
+            if (!begin_save_fallback(session, extra, filename, install_error))
+            {
+                send_json(fd, 500, "Internal Server Error",
+                          "{\"ok\":false,\"error\":\"" + json_escape(session->error()) + "\"}");
+                return;
+            }
+        }
+        else
+        {
+            // Give the local BGFT IPC a short moment so the common case reports
+            // the real mode in the response. The wait is deliberately small:
+            // the accept loop must stay free to answer BGFT's loopback probe.
+            for (int tick = 0; tick < 20 && attempt->state.load() == 0; ++tick)
+                stream_sleep_ms(10);
+        }
+
+        const StreamMode response_mode = session->mode();
+        const std::string message = session->message();
+
+        if (attempt->state.load() == 3)
+        {
+            send_json(fd, 500, "Internal Server Error",
+                      "{\"ok\":false,\"error\":\"" + json_escape(session->error()) + "\"}");
+            return;
+        }
+
+        std::string json = "{\"ok\":true";
+        json += ",\"session_id\":\"" + json_escape(session->id()) + "\"";
+        json += ",\"stream_url\":\"" + json_escape(stream_url) + "\"";
+        json += ",\"mode\":\"" + std::string(stream_mode_name(response_mode)) + "\"";
+        json += ",\"title\":\"" + json_escape(pkg.title) + "\"";
+        json += ",\"content_id\":\"" + json_escape(pkg.content_id) + "\"";
+        json += ",\"version\":\"" + json_escape(pkg.version) + "\"";
+        json += ",\"size\":" + std::to_string(pkg.package_size);
+        json += ",\"message\":\"" + json_escape(message) + "\"";
+        json += "}";
+        send_json(fd, 200, "OK", json);
+    }
+
+    // -- Direct install: browser pull ---------------------------------------
+    void handle_stream_pull(int fd, const std::string &id)
+    {
+        auto session = sessions.find(id);
+        if (session == nullptr)
+        {
+            send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"unknown stream session\"}");
+            return;
+        }
+
+        StreamTicket ticket;
+        std::string error;
+        const bool pending = session->next_pull(ticket, error);
+
+        std::string json = "{\"ok\":";
+        json += error.empty() ? "true" : "false";
+        json += ",\"pending\":";
+        json += pending ? "true" : "false";
+        json += ",\"state\":\"" + std::string(stream_state_name(session->state())) + "\"";
+
+        if (pending)
+        {
+            json += ",\"reader\":" + std::to_string(ticket.reader);
+            json += ",\"token\":" + std::to_string(ticket.token);
+            json += ",\"start\":" + std::to_string(ticket.start);
+            json += ",\"end\":" + std::to_string(ticket.end);
+        }
+
+        if (!error.empty())
+            json += ",\"error\":\"" + json_escape(error) + "\"";
+        json += "}";
+        send_json(fd, 200, "OK", json);
+    }
+
+    // -- Direct install: browser push ---------------------------------------
+    void handle_stream_push(int fd, const std::string &id, const HttpRequest &request)
+    {
+        auto session = sessions.find(id);
+        if (session == nullptr)
+        {
+            send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"unknown stream session\"}");
+            return;
+        }
+
+        const std::string token_text = query_parameter(request.path, "token");
+        char *end = nullptr;
+        const unsigned long long token = strtoull(token_text.c_str(), &end, 10);
+        if (token_text.empty() || end == nullptr || *end != '\0')
+        {
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing pull token\"}");
+            return;
+        }
+
+        std::string error;
+        if (!session->deliver(static_cast<uint64_t>(token), request.body, error))
+        {
+            send_json(fd, 400, "Bad Request",
+                      "{\"ok\":false,\"error\":\"" + json_escape(error) + "\"}");
+            return;
+        }
+
+        if (session->state() == StreamState::Saved)
+        {
+            const std::shared_ptr<StreamExtras> extra = extras_for(id);
+            if (extra != nullptr)
+                extra->close_save_file();
+            ORIBUS_LOG_INFO("[install] saved %s to %s", session->filename().c_str(),
+                            session->save_path().c_str());
+            notify("OribusDM: saved " + session->filename() + " (BGFT unavailable)");
+        }
+
+        std::string json = "{\"ok\":true";
+        json += ",\"state\":\"" + std::string(stream_state_name(session->state())) + "\"";
+        json += ",\"transferred\":" + std::to_string(session->transferred());
+        json += ",\"percent\":" + std::to_string(session->percent());
+        json += "}";
+        send_json(fd, 200, "OK", json);
+    }
+
+    // -- Direct install: HEAD advertise -------------------------------------
+    void send_stream_head(int fd, const std::shared_ptr<StreamSession> &session)
+    {
+        const std::string header = stream_head_headers(session->size());
+        send_all(fd, header.data(), header.size());
+        shutdown(fd, SHUT_WR);
+        close(fd);
+    }
+
+    // -- Direct install: BGFT GET relay -------------------------------------
+    void serve_stream(int fd, const std::string &id, const std::string &range_header)
+    {
+        auto session = sessions.find(id);
+        if (session == nullptr)
+        {
+            send_response(fd, 404, "Not Found", "text/plain; charset=utf-8",
+                          "unknown stream session\n");
+            close(fd);
+            return;
+        }
+
+        const uint64_t size = session->size();
+        uint64_t start = 0;
+        uint64_t end = 0;
+        bool partial = false;
+
+        if (!parse_byte_range(range_header, size, start, end, partial))
+        {
+            char header[192];
+            const int length = snprintf(
+                header, sizeof(header),
+                "HTTP/1.1 416 Range Not Satisfiable\r\n"
+                "Content-Range: bytes */%llu\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n"
+                "\r\n",
+                static_cast<unsigned long long>(size));
+            if (length > 0)
+                send_all(fd, header, static_cast<size_t>(length));
+            close(fd);
+            return;
+        }
+
+        const uint64_t reader = session->open_reader(start, end);
+        if (reader == 0)
+        {
+            send_response(fd, 416, "Range Not Satisfiable", "text/plain; charset=utf-8",
+                          "range not available\n");
+            close(fd);
+            return;
+        }
+
+        // BGFT may pause between reads while it promotes the previous block.
+        timeval send_timeout;
+        send_timeout.tv_sec = 30;
+        send_timeout.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
+
+        const uint64_t total = end - start + 1;
+        const std::string header = stream_get_headers(start, end, size, partial);
+
+        uint64_t sent = 0;
+        if (send_all(fd, header.data(), header.size()))
+        {
+            while (sent < total)
+            {
+                std::string chunk;
+                uint64_t remaining = 0;
+                const int rc = session->take_chunk(reader, chunk, remaining,
+                                                   kStreamChunkTimeoutMs);
+                if (rc != 1 || chunk.empty())
+                    break;
+                if (!send_all(fd, chunk.data(), chunk.size()))
+                    break;
+                sent += chunk.size();
+            }
+        }
+
+        session->abort_reader(reader);
+
+        if (sent < total)
+        {
+            ORIBUS_LOG_WARN("[install] stream %s relayed %llu of %llu bytes",
+                            id.c_str(), static_cast<unsigned long long>(sent),
+                            static_cast<unsigned long long>(total));
+            session->set_message("The browser stopped feeding the installer; "
+                                 "keep the tab open and drop the file again.");
+        }
+
+        shutdown(fd, SHUT_WR);
+        close(fd);
     }
 
     void handle_client(int fd)
@@ -966,10 +1807,11 @@ struct WebPasteServer::Impl
         // Browsers split a request across packets: headers in the first one,
         // the JSON body in a second. RequestFramer keeps reading until the
         // headers are complete *and* every Content-Length body byte arrived.
-        RequestFramer framer;
+        RequestFramer framer(kMaxServerRequestBytes);
         char buffer[2048];
 
-        const uint64_t deadline = now_ms() + 8000;
+        uint64_t deadline = now_ms() + 8000;
+        bool body_deadline_extended = false;
 
         for (;;)
         {
@@ -978,8 +1820,23 @@ struct WebPasteServer::Impl
 
             if (framer.oversized())
             {
-                boot_log_note("paste server: request exceeded %zu bytes", RequestFramer::kMaxRequestBytes);
+                boot_log_note("paste server: request exceeded %zu bytes", kMaxServerRequestBytes);
                 break;
+            }
+
+            // A stream-push body is one binary 1 MiB chunk; give it a longer
+            // window than a JSON request (slow Wi-Fi must not abort an install).
+            if (!body_deadline_extended && framer.headers_complete())
+            {
+                body_deadline_extended = true;
+                if (starts_with(framer.data(), "POST /api/stream-push/"))
+                {
+                    deadline = now_ms() + 30000;
+                    timeval body_timeout;
+                    body_timeout.tv_sec = 15;
+                    body_timeout.tv_usec = 0;
+                    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &body_timeout, sizeof(body_timeout));
+                }
             }
 
             if (now_ms() > deadline)
@@ -1017,6 +1874,50 @@ struct WebPasteServer::Impl
         if (query != std::string::npos)
             path = path.substr(0, query);
 
+        // The stream bridge is the only route that must outlive this call: a
+        // BGFT GET stays open for minutes while the browser feeds it, so it
+        // runs on its own worker and owns the socket from here on.
+        if (request.method == "GET" && starts_with(path, "/stream/"))
+        {
+            std::string id;
+            std::string filename;
+            if (!parse_stream_target(path, id, filename) || sessions.find(id) == nullptr)
+            {
+                send_response(fd, 404, "Not Found", "text/plain; charset=utf-8",
+                              "unknown stream session\n");
+                close(fd);
+                return;
+            }
+
+            auto self = shared_from_this();
+            const std::string range = header_value(request.headers, "range");
+            if (!spawn_worker([self, fd, id, range]() { self->serve_stream(fd, id, range); }))
+            {
+                send_response(fd, 503, "Service Unavailable", "text/plain; charset=utf-8",
+                              "no relay thread available\n");
+                close(fd);
+            }
+            accepted.fetch_add(1);
+            return;
+        }
+
+        if (request.method == "HEAD" && starts_with(path, "/stream/"))
+        {
+            std::string id;
+            std::string filename;
+            auto session = parse_stream_target(path, id, filename) ? sessions.find(id)
+                                                                   : nullptr;
+            if (session != nullptr)
+            {
+                send_stream_head(fd, session);
+                return;
+            }
+            send_response(fd, 404, "Not Found", "text/plain; charset=utf-8",
+                          "unknown stream session\n");
+            close(fd);
+            return;
+        }
+
         if (request.method == "GET" && (path == "/" || path == "/index.html"))
         {
             std::string page = kPageHtml;
@@ -1039,6 +1940,18 @@ struct WebPasteServer::Impl
             // served as plain text so the browser renders it directly.
             const std::string body = log_tail_body(kLogPath);
             send_response(fd, 200, "OK", kLogContentType, body);
+        }
+        else if (request.method == "POST" && path == "/api/stream-session")
+        {
+            handle_stream_session(fd, request);
+        }
+        else if (request.method == "GET" && starts_with(path, "/api/stream-pull/"))
+        {
+            handle_stream_pull(fd, path.substr(std::string("/api/stream-pull/").size()));
+        }
+        else if (request.method == "POST" && starts_with(path, "/api/stream-push/"))
+        {
+            handle_stream_push(fd, path.substr(std::string("/api/stream-push/").size()), request);
         }
         else if (request.method == "POST" && path == "/api/add")
         {
@@ -1286,12 +2199,11 @@ struct WebPasteServer::Impl
 // ---------------------------------------------------------------------------
 // WebPasteServer
 // ---------------------------------------------------------------------------
-WebPasteServer::WebPasteServer() : impl_(new Impl()) {}
+WebPasteServer::WebPasteServer() : impl_(std::make_shared<Impl>()) {}
 
 WebPasteServer::~WebPasteServer()
 {
     stop();
-    delete impl_;
 }
 
 bool WebPasteServer::start(uint16_t port, IdmEngine &engine)
@@ -1302,6 +2214,14 @@ bool WebPasteServer::start(uint16_t port, IdmEngine &engine)
     impl_->engine = &engine;
     impl_->port = port;
     impl_->set_error("");
+
+    // A restart must not resurrect relays or fallback files from the previous
+    // run; their sockets are gone and the fds are stale.
+    impl_->sessions.abort_all();
+    {
+        std::lock_guard<std::mutex> guard(impl_->extras_mutex);
+        impl_->extras.clear();
+    }
 
     const int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
@@ -1375,7 +2295,19 @@ void WebPasteServer::stop()
 
     impl_->running.store(false);
 
+    // Unblock every relay waiter (BGFT GET workers and fallback saves) before
+    // the acceptor is joined, otherwise a chunk timeout would keep the process
+    // alive for up to 30 s.
+    impl_->sessions.abort_all();
+
     impl_->acceptor.join();
+
+    for (int attempt = 0; attempt < 240 && impl_->active_workers.load() > 0; ++attempt)
+        sceKernelUsleep(25 * 1000);
+
+    if (impl_->active_workers.load() > 0)
+        ORIBUS_LOG_WARN("[web] %d stream worker(s) still running at shutdown",
+                        impl_->active_workers.load());
 
     if (impl_->listen_fd >= 0)
     {

@@ -5,6 +5,7 @@
 
 #include "boot_log.hpp"
 #include "ps4_statfs.hpp"
+#include "storage_diag.hpp"
 #include "storage_info.hpp"
 
 #include <atomic>
@@ -612,6 +613,33 @@ bool storage_from_mount_table(const std::string &path, StorageInfo &info)
 } // namespace
 #endif // !ORIBUS_HOST_BUILD
 
+namespace {
+
+std::mutex g_storage_diag_mutex;
+std::string g_storage_diag = "storage diagnostic not collected yet";
+
+void record_storage_diag(const std::string &text)
+{
+    std::lock_guard<std::mutex> guard(g_storage_diag_mutex);
+    g_storage_diag = text;
+}
+
+bool is_data_pkg_path(const std::string &path)
+{
+    std::string trimmed = path;
+    while (trimmed.size() > 1 && trimmed.back() == '/')
+        trimmed.pop_back();
+    return trimmed == "/data/pkg";
+}
+
+} // namespace
+
+std::string storage_diag()
+{
+    std::lock_guard<std::mutex> guard(g_storage_diag_mutex);
+    return g_storage_diag;
+}
+
 StorageInfo storage_info(const std::string &path)
 {
     // The default save directory is ours to create; never fabricate a USB
@@ -622,9 +650,24 @@ StorageInfo storage_info(const std::string &path)
 #if defined(ORIBUS_HOST_BUILD)
     const StorageProbe probe = [](const std::string &candidate) -> StorageInfo {
         StorageInfo info;
+
         struct statvfs vfs;
-        if (statvfs(candidate.c_str(), &vfs) != 0 || vfs.f_blocks == 0)
+        errno = 0;
+        const int statvfs_rc = statvfs(candidate.c_str(), &vfs);
+        const int statvfs_errno = statvfs_rc != 0 ? errno : 0;
+
+        if (statvfs_rc != 0 || vfs.f_blocks == 0)
+        {
+            if (is_data_pkg_path(candidate))
+            {
+                StorageDiag diag;
+                diag.path = "/data/pkg";
+                diag.fstatfs_ok = false;
+                diag.fstatfs_errno = statvfs_errno;
+                record_storage_diag(format_storage_diag(diag));
+            }
             return info;
+        }
 
         info.total_bytes = static_cast<uint64_t>(vfs.f_blocks) *
                            static_cast<uint64_t>(vfs.f_frsize);
@@ -634,6 +677,18 @@ StorageInfo storage_info(const std::string &path)
                               : 0;
         info.ok = true;
         info.mount = candidate;
+
+        if (is_data_pkg_path(candidate))
+        {
+            StorageDiag diag;
+            diag.path = "/data/pkg";
+            diag.fstatfs_ok = true;
+            diag.mount = candidate;
+            diag.total_bytes = info.total_bytes;
+            diag.free_bytes = info.free_bytes;
+            record_storage_diag(format_storage_diag(diag));
+        }
+
         return info;
     };
 #else
@@ -643,6 +698,17 @@ StorageInfo storage_info(const std::string &path)
     // copied into ps4_statfs. The first few probes log the exact return codes.
     const StorageProbe probe = [](const std::string &candidate) -> StorageInfo {
         StorageInfo info;
+
+        StorageDiag diag;
+        diag.path = candidate;
+
+        const auto store_diag = [&diag, &candidate]() {
+            if (is_data_pkg_path(candidate))
+            {
+                diag.path = "/data/pkg";
+                record_storage_diag(format_storage_diag(diag));
+            }
+        };
 
         static std::atomic<int> probe_logs{0};
         const int log_index = probe_logs.fetch_add(1);
@@ -660,6 +726,8 @@ StorageInfo storage_info(const std::string &path)
         bool file_fallback = false;
         std::string probe_temp;
 
+        diag.open_errno = open_errno;
+
         if (fd < 0 && storage_needs_file_fallback(open_errno))
         {
             // The sandbox refused a directory descriptor: fstatfs a regular
@@ -670,6 +738,8 @@ StorageInfo storage_info(const std::string &path)
             if (fd < 0)
                 open_errno = errno;
         }
+
+        diag.file_fallback = file_fallback;
 
         int fstatfs_rc = -1;
         int fstatfs_errno = 0;
@@ -684,6 +754,9 @@ StorageInfo storage_info(const std::string &path)
         if (!probe_temp.empty())
             unlink(probe_temp.c_str());
 
+        diag.fstatfs_rc = fstatfs_rc;
+        diag.fstatfs_errno = fstatfs_errno;
+
         if (fstatfs_rc != 0)
         {
             if (log_this)
@@ -697,14 +770,25 @@ StorageInfo storage_info(const std::string &path)
             // longest f_mntonname prefix names the filesystem that would host
             // this path.
             StorageInfo from_mounts;
+            diag.getfsstat_used = true;
+
             if (storage_from_mount_table(candidate, from_mounts))
             {
+                diag.getfsstat_ok = true;
+                diag.getfsstat_detail = "matched";
+                diag.mount = from_mounts.mount;
+                diag.total_bytes = from_mounts.total_bytes;
+                diag.free_bytes = from_mounts.free_bytes;
+                store_diag();
+
                 if (log_this)
                     ORIBUS_LOG_INFO("[storage] probe %s answered by getfsstat (%s)",
                                     candidate.c_str(), from_mounts.mount.c_str());
                 return from_mounts;
             }
 
+            diag.getfsstat_detail = "no matching mount";
+            store_diag();
             return info;
         }
 
@@ -718,6 +802,10 @@ StorageInfo storage_info(const std::string &path)
                                 candidate.c_str(),
                                 static_cast<unsigned long long>(st.f_blocks),
                                 static_cast<unsigned long long>(st.f_bsize));
+
+            diag.fstatfs_ok = false;
+            diag.mount = candidate;
+            store_diag();
             return info;
         }
 
@@ -725,6 +813,12 @@ StorageInfo storage_info(const std::string &path)
         info.free_bytes = ps4_statfs_free(st);
         info.ok = info.total_bytes > 0;
         info.mount = candidate;
+
+        diag.fstatfs_ok = info.ok;
+        diag.mount = candidate;
+        diag.total_bytes = info.total_bytes;
+        diag.free_bytes = info.free_bytes;
+        store_diag();
 
         if (log_this)
             ORIBUS_LOG_INFO("[storage] probe %s: total=%llu free=%llu "

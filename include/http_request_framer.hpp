@@ -22,8 +22,16 @@ namespace oribus {
 class RequestFramer
 {
 public:
-    // Hard cap on a single request (headers + body).
+    // Default cap on a single request (headers + body). The web server raises
+    // it for the binary stream-push relay, whose chunks are up to 1 MiB.
     static constexpr size_t kMaxRequestBytes = 32 * 1024;
+
+    explicit RequestFramer(size_t max_bytes = kMaxRequestBytes)
+        : max_bytes_(max_bytes == 0 ? kMaxRequestBytes : max_bytes)
+    {
+    }
+
+    size_t max_bytes() const { return max_bytes_; }
 
     // Append received bytes. Returns false when the request exceeds the cap.
     bool append(const char *data, size_t length)
@@ -31,7 +39,7 @@ public:
         if (data == nullptr || length == 0)
             return true;
 
-        if (buffer_.size() + length > kMaxRequestBytes)
+        if (buffer_.size() + length > max_bytes_)
         {
             oversized_ = true;
             return false;
@@ -93,11 +101,12 @@ private:
 
         const size_t value_start = pos + 15;
         content_length_ = static_cast<size_t>(strtoull(buffer_.c_str() + value_start, nullptr, 10));
-        if (content_length_ > kMaxRequestBytes)
-            content_length_ = kMaxRequestBytes;
+        if (content_length_ > max_bytes_)
+            content_length_ = max_bytes_;
     }
 
     std::string buffer_;
+    size_t max_bytes_ = kMaxRequestBytes;
     size_t header_end_ = std::string::npos;
     size_t content_length_ = 0;
     bool parsed_ = false;

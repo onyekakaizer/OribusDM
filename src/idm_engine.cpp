@@ -15,6 +15,7 @@
 #include "range_scheduler.hpp"
 #include "oribus.hpp"
 #include "thread_util.hpp"
+#include "worker_startup.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1713,6 +1714,13 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     std::vector<oribus::Thread> primaries;
     primaries.reserve(static_cast<size_t>(primary_count));
 
+    // Stagger the first Range request of each primary by 35 ms (0..525 ms).
+    // Sixteen simultaneous TLS handshakes are what triggered 0x804101C9
+    // (SCE_HTTP_ERROR_BUSY) bursts and the slow first second of a download.
+    if (primary_count > 1)
+        ORIBUS_LOG_INFO("[download] %s: staggering %d worker connects by %u ms",
+                        job->filename.c_str(), primary_count, kWorkerConnectStaggerMs);
+
     for (int slot = 0; slot < primary_count; ++slot)
     {
         primaries.emplace_back();
@@ -1720,6 +1728,10 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             WorkerCode code = WorkerCode::Ok;
             try
             {
+                const uint32_t stagger = worker_connect_delay_ms(slot);
+                if (stagger > 0)
+                    sceKernelUsleep(stagger * 1000);
+
                 code = worker_loop(slot);
             }
             catch (const std::exception &error)

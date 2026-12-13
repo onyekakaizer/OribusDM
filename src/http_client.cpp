@@ -71,17 +71,36 @@ constexpr uint32_t kHttpsDisableFlags = kHttpsFlagServerVerify | kHttpsFlagCnChe
 std::atomic<int> g_session_counter{0};
 constexpr int kVerboseSessions = 6;    // full [probe] trace for the first few
 
-// One [probe] line: always to /data/pkg/oribusdm.log, and to the boot trace for
-// the first few sessions so a hardware crash can be followed step by step.
+// The console issues one HTTP request per claim, and a 45 GB download opens
+// tens of thousands of them. Logging every per-header call would push boot
+// diagnostics out of the 64 KiB /api/log tail within minutes, so the happy path
+// is traced only for the first few sessions; failures always reach the log.
 void probe_trace(bool verbose, const char *what, int32_t rc)
 {
+    if (!verbose && rc == 0)
+        return;
+
     ORIBUS_LOG_INFO("[probe] %s rc=0x%08X", what, static_cast<unsigned>(rc));
     if (verbose)
         boot_log("[probe] %s rc=0x%08X", what, static_cast<unsigned>(rc));
 }
 
+// Handle-returning calls use positive values for success (0 is a failure).
+void probe_handle(bool verbose, const char *what, int32_t handle)
+{
+    if (!verbose && handle > 0)
+        return;
+
+    ORIBUS_LOG_INFO("[probe] %s handle=0x%08X", what, static_cast<unsigned>(handle));
+    if (verbose)
+        boot_log("[probe] %s handle=0x%08X", what, static_cast<unsigned>(handle));
+}
+
 void probe_note(bool verbose, const char *fmt, ...)
 {
+    if (!verbose)
+        return;
+
     char message[512];
     va_list args;
     va_start(args, fmt);
@@ -89,8 +108,7 @@ void probe_note(bool verbose, const char *fmt, ...)
     va_end(args);
 
     ORIBUS_LOG_INFO("[probe] %s", message);
-    if (verbose)
-        boot_log("[probe] %s", message);
+    boot_log("[probe] %s", message);
 }
 
 std::mutex g_init_mutex;
@@ -177,17 +195,19 @@ struct Session
     {
         if (req > 0)
         {
-            probe_note(verbose, "calling deleteRequest(0x%08X)", req);
             const int32_t rc = sceHttpDeleteRequest(req);
-            probe_note(verbose, "deleteRequest rc=0x%08X", static_cast<unsigned>(rc));
+            if (rc != 0)
+                ORIBUS_LOG_WARN("[probe] deleteRequest(0x%08X) rc=0x%08X", req,
+                                static_cast<unsigned>(rc));
             req = -1;
         }
 
         if (conn > 0)
         {
-            probe_note(verbose, "calling deleteConnection(0x%08X)", conn);
             const int32_t rc = sceHttpDeleteConnection(conn);
-            probe_note(verbose, "deleteConnection rc=0x%08X", static_cast<unsigned>(rc));
+            if (rc != 0)
+                ORIBUS_LOG_WARN("[probe] deleteConnection(0x%08X) rc=0x%08X", conn,
+                                static_cast<unsigned>(rc));
             conn = -1;
         }
     }
@@ -244,7 +264,7 @@ bool open_request(const std::string &url,
                        current.size(), request_url.size());
 
         session.conn = sceHttpCreateConnectionWithURL(g_template_id, request_url.c_str(), 1);
-        probe_trace(verbose, "createConnection", session.conn);
+        probe_handle(verbose, "createConnection", session.conn);
         if (session.conn <= 0)
         {
             error = "cannot connect to " + current + ": " + sce_error_text(session.conn);
@@ -253,7 +273,7 @@ bool open_request(const std::string &url,
 
         const OrbisMethods method = use_head ? ORBIS_METHOD_HEAD : ORBIS_METHOD_GET;
         session.req = sceHttpCreateRequestWithURL(session.conn, method, request_url.c_str(), 0);
-        probe_trace(verbose, "createRequest", session.req);
+        probe_handle(verbose, "createRequest", session.req);
         if (session.req <= 0)
         {
             error = "sceHttpCreateRequestWithURL failed: " + sce_error_text(session.req);
@@ -323,7 +343,8 @@ bool open_request(const std::string &url,
             error = "sceHttpGetStatusCode failed: " + sce_error_text(status_rc);
             return false;
         }
-        probe_note(verbose, "status=%d method=%s", status, use_head ? "HEAD" : "GET");
+        if (verbose || status < 200 || status >= 300)
+            ORIBUS_LOG_INFO("[probe] status=%d method=%s", status, use_head ? "HEAD" : "GET");
 
         // The header block is length-delimited and owned by libSceHttp: copy it
         // out and never free the pointer. free()ing it corrupts the library
@@ -332,8 +353,9 @@ bool open_request(const std::string &url,
         char *raw_headers = nullptr;
         size_t raw_size = 0;
         const int32_t header_rc = sceHttpGetAllResponseHeaders(session.req, &raw_headers, &raw_size);
-        probe_note(verbose, "getAllResponseHeaders rc=0x%08X size=%zu",
-                   static_cast<unsigned>(header_rc), raw_size);
+        probe_trace(verbose, "getAllResponseHeaders", header_rc);
+        if (verbose)
+            ORIBUS_LOG_INFO("[probe] response headers: %zu bytes", raw_size);
 
         if (header_rc == 0 && raw_headers != nullptr && raw_size > 0)
         {
@@ -367,7 +389,7 @@ bool open_request(const std::string &url,
             if (status == 303 && use_head)
                 use_head = false;
 
-            probe_note(verbose, "redirect %d -> %s", status, next.c_str());
+            ORIBUS_LOG_INFO("[probe] redirect %d -> %s", status, next.c_str());
             current = next;
             final_url = next;
             continue;
@@ -567,7 +589,8 @@ bool HttpClient::probe(const std::string &url, UrlInfo &info, const HttpAuth &au
     if (!head_ok || head_status_requires_get_fallback(status))
     {
         if (head_ok)
-            probe_note(true, "HEAD rejected with HTTP %d, retrying with GET Range: bytes=0-0", status);
+            ORIBUS_LOG_INFO("[probe] HEAD rejected with HTTP %d, retrying with GET Range: bytes=0-0",
+                            status);
 
         session.close();
         head_ok = open_request(url, false, true, 0, 0, session, status, headers, final_url, error,
@@ -581,8 +604,8 @@ bool HttpClient::probe(const std::string &url, UrlInfo &info, const HttpAuth &au
     if (!head_ok || ranged_probe_requires_plain_get(status))
     {
         if (head_ok)
-            probe_note(true, "ranged GET rejected with HTTP %d, retrying with a plain GET (no Range)",
-                       status);
+            ORIBUS_LOG_INFO("[probe] ranged GET rejected with HTTP %d, retrying without Range",
+                            status);
 
         session.close();
         head_ok = open_request(url, false, false, 0, -1, session, status, headers, final_url, error,

@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 16-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.19`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.20`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 565](https://img.shields.io/badge/host%20tests-578%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.19-4C8DFF)
+![Host tests: 676](https://img.shields.io/badge/host%20tests-689%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.20-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -31,6 +31,8 @@ GoldHEN's package installer already watches.
   the firmware's own `libSceHttp`/`libSceSsl`/`libSceNet` stacks.
 * **16-stream HTTP `Range` engine** with dynamic work stealing, four hedged
   reserve slots and byte-exact resume.
+* **Direct PKG installation** — drag a `.pkg` onto the web UI and the console
+  installs it from the browser's own bytes, no second copy on disk.
 * **Two first-class interfaces** — a DualShock 4 dashboard on the TV and a
   responsive web UI at `http://<PS4-IP>:8080`.
 * **A single `eboot.bin` inside a standard homebrew `.pkg`** — no daemon, no
@@ -49,7 +51,9 @@ GoldHEN's package installer already watches.
 | Expired links | detected (401/403/410, HTML page, size change) and preserved for a refresh |
 | Storage | real `fstatfs()` free/total, `getfsstat()` mount-table fallback, parent-mount + USB recovery, web storage strip |
 | Redirects | `301`/`302`/`303`/`307`/`308` followed on probe and every range request (5 hops, cross-host), HTML-for-binary rejected |
-| Diagnostics | one-click **View** for `oribusdm.log` (64 KiB tail) in the web SAVED FILES card |
+| Diagnostics | one-click **View** for `oribusdm.log` (64 KiB tail), live `storage_diag` in `/api/status` |
+| Direct install | drag & drop a `.pkg`: BGFT/ShellCore streams it from the browser through a loopback Range relay into `/user/app` |
+| Startup | worker connects staggered by **35 ms** per slot to avoid `0x804101C9` handshake bursts |
 | Session-gated hosts | custom `Referer` / `Cookie` injection on probe and chunks |
 | Archives | streaming ZIP extraction on console (zip-slip safe) |
 
@@ -210,6 +214,53 @@ resuming an already-allocated file, and keeps a 64 MiB margin for the sidecar an
 any later extraction. An unknown size or an unreadable free count never blocks —
 a false rejection is worse than a late `ENOSPC`.
 
+### Direct PKG installation — drag, drop, install
+
+The web UI's **Direct Install PKG** dropzone never uploads the file: the browser
+keeps the `File` and the console pulls only the ranges it needs.
+
+1. JavaScript reads the first 4 KiB locally, base64-encodes it, and posts
+   `{filename, size, header_b64}` to `POST /api/stream-session`.
+2. The server parses the PS4 PKG header (magic `0x7F434E54`, content id at
+   `0x48`, body offsets, version date) plus an embedded `param.sfo` when the
+   window contains one, then resolves `libSceBgft.sprx` / `libSceAppInstUtil.sprx`
+   with `sceKernelLoadStartModule` + `sceKernelDlsym` (nothing is hard-linked, so
+   firmware without BGFT still boots).
+3. BGFT is registered with the exact content id, title and package size, pointed
+   at `http://127.0.0.1:8080/stream/<id>/<file>.pkg`, and started.
+4. ShellCore opens `GET /stream/...` (with `Range`). The server hands the requested
+   window back to the browser through `GET /api/stream-pull/<id>` →
+   `file.slice(start, end + 1)` → `POST /api/stream-push/<id>` and writes those
+   bytes straight into the BGFT socket. No package is ever written to `/data/pkg`.
+5. `/api/status` reports `transferring` → `promoting` → `installed` with bytes and
+   percentage; the page shows throughput and asks the user to keep the tab open.
+
+If BGFT cannot be loaded or refuses the registration, the same relay falls back to
+writing `/data/pkg/<file>.pkg` through a positional writer and says so in the UI.
+A HEAD to the stream URL answers `200 OK` with `Accept-Ranges: bytes`,
+`Content-Type: application/octet-stream` and the true `Content-Length`.
+
+### Staggered worker connects — no more `0x804101C9`
+
+Sixteen TLS handshakes in the same millisecond are what triggered
+`0x804101C9` (`SCE_HTTP_ERROR_BUSY` / CDN handshake rate limits) and made the
+first second of a download unreliable. Primary slot *n* now waits *n* × **35 ms**
+(0–525 ms across slots 0–15) before its first `Range` request; the four reserve
+hedge slots stay demand-driven and unstaggered. The full ladder is compiled and
+host-tested, so the spacing cannot drift.
+
+### Quiet probe logs and live `storage_diag`
+
+A large download opens thousands of requests; logging every header add or
+connection delete filled `oribusdm.log` within minutes and pushed the boot trace
+out of the 64 KiB `/api/log` tail. Per-header (`addAcceptHeader`,
+`addAcceptEncodingHeader`, `addUserAgentHeader`, `addRangeHeader`) and teardown
+(`deleteRequest`, `deleteConnection`) calls are now silent on success; failures,
+redirects, non-2xx statuses and the first few probe sessions are still logged.
+`/api/status` carries a one-line `storage_diag` such as
+`/data/pkg: fstatfs failed errno=13; getfsstat matched -> mount=/data total=… free=…`,
+so a refused mount is visible without opening the log at all.
+
 ### Browser-session header injection
 
 Many file CDNs reject unknown clients with `401`/`403` while serving the same URL
@@ -329,10 +380,18 @@ same network, paste direct links, and tap **Download on PS4**.
 | `GET /api/files` | saved files + real free space + downloaded bytes for active jobs |
 | `POST /api/files/delete` | delete a file, or cancel & delete a live job |
 | `GET /api/log` | last 64 KiB of `oribusdm.log` (`text/plain; charset=utf-8`) |
+| `POST /api/stream-session` | register a dropped `.pkg` and trigger direct installation |
+| `GET /api/stream-pull/<id>` | hand the browser the next 1 MiB range to slice |
+| `POST /api/stream-push/<id>` | accept the browser's bytes for a pulled range |
+| `GET /stream/<id>/<file>.pkg` | Range relay consumed by BGFT/ShellCore |
+| `HEAD /stream/<id>/<file>.pkg` | advertises `Accept-Ranges`, type and length |
 | `POST /api/target` | switch the save destination (`/data/pkg` ↔ `/mnt/usb0`) |
 
 A **Storage** strip reports real free/total space for internal and USB storage
-and switches the save destination from the browser. The saved-files card lists
+and switches the save destination from the browser. The **Direct Install PKG**
+card accepts a drag-and-drop (or file picker) package: it shows throughput,
+percentage and the console installation state, and warns that the tab must stay
+open until the install completes. The saved-files card lists
 every regular file in the folder, surfaces orphaned `.state` sidecars, and shows
 **Cancel & delete** for live jobs and **Delete** for everything else. Completed
 files report their true `st_size`; an active download — whose destination is
@@ -342,8 +401,9 @@ tail in a new tab.
 
 Requests are framed with an explicit state machine (`RequestFramer`) because
 Chrome/Safari routinely split the request line, headers and body across TCP
-segments; an 8 s deadline and a 32 KiB cap keep a stalled client from pinning the
-accept loop.
+segments; an 8 s deadline (30 s for a 1 MiB stream push) keeps a stalled client
+from pinning the accept loop. BGFT's long-lived `GET /stream` runs on its own
+worker so the accept loop can keep serving the browser's pulls and pushes.
 
 ### Console UI — DualShock 4
 
@@ -370,7 +430,7 @@ download cannot be deleted.
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.19.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.20.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -409,7 +469,7 @@ make distclean && make release
 ```
 
 `make release` produces `OribusDM.pkg` and a versioned snapshot at
-`releases/OribusDM-v1.0.19.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.20.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -424,11 +484,13 @@ Other useful targets: `make assets` (regenerate `icon0`/`pic0`/`pic1`),
 
 ### Host test suite
 
-The console-independent logic — range partitioning, hedge policy, the 512 KiB
-coalescer, redirect resolution, the HTML-for-binary guard, log tailing, saved-file
-sizes, `getfsstat` mount matching, the state codec, URL sanitising, request
-framing, archive extraction and free-space policy — builds and runs on a
-workstation under `-DORIBUS_HOST_BUILD`:
+The console-independent logic — PKG header/SFO parsing, the pull/push stream
+relay, BGFT install-state mapping, the 35 ms worker stagger, `storage_diag`
+formatting, range partitioning, hedge policy, the 512 KiB coalescer, redirect
+resolution, the HTML-for-binary guard, log tailing, saved-file sizes, `getfsstat`
+mount matching, the state codec, URL sanitising, request framing, archive
+extraction and free-space policy — builds and runs on a workstation under
+`-DORIBUS_HOST_BUILD`:
 
 ```bash
 /usr/bin/clang++ -std=c++17 -O1 -Iinclude -DORIBUS_HOST_BUILD \
@@ -437,8 +499,8 @@ workstation under `-DORIBUS_HOST_BUILD`:
 /tmp/oribus_host_test
 ```
 
-**578 assertions across 28 host test groups.** Without an archive fixture the
-extraction group is skipped (565 assertions); to run all of them, generate the
+**689 assertions across 32 host test groups.** Without an archive fixture the
+extraction group is skipped (676 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash
@@ -481,6 +543,11 @@ A clean run ends with `ALL CHECKS PASSED (0 failures)`.
   shipping a RAR decompressor in a homebrew PKG is a licensing minefield.
 * **One download at a time.** The queue is sequential; 16 streams already saturate
   most links.
+* **Direct PKG install depends on the firmware's BGFT path.** OribusDM loads
+  `libSceBgft`/`libSceAppInstUtil` at runtime and registers the loopback stream;
+  if a firmware refuses the registration (permission/unsupported), the same drop
+  falls back to saving into `/data/pkg`. The browser tab must stay open while the
+  console streams the package.
 * **TLS certificate verification is intentionally relaxed.** Homebrew CDNs
   routinely use chains the console trust store does not ship, and the firmware can
   fault mid-handshake. OribusDM accepts the chain and relies on the user's source;

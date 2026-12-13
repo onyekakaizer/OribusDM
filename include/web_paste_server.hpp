@@ -9,6 +9,7 @@
 #define ORIBUS_WEB_PASTE_SERVER_HPP
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace oribus {
@@ -38,7 +39,7 @@ public:
 
 private:
     struct Impl;
-    Impl *impl_;
+    std::shared_ptr<Impl> impl_;
 };
 
 } // namespace oribus

@@ -1,0 +1,42 @@
+/* OribusDM - PS4 download manager
+ * ps4_modules.hpp - runtime loading/resolution of optional system libraries.
+ *
+ * libSceBgft / libSceAppInstUtil are not part of the base libkernel import set
+ * and are not present on every firmware (or on the host). Linking them would
+ * add a hard NEEDED entry and turn a missing module into a load-time crash, so
+ * they are loaded on demand and every entry point is resolved with dlsym.
+ *
+ * Host builds compile to stubs that report "unavailable" so the web server and
+ * installer code still build and unit test on macOS/Linux.
+ */
+#ifndef ORIBUS_PS4_MODULES_HPP
+#define ORIBUS_PS4_MODULES_HPP
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace oribus {
+
+constexpr uint32_t kSysmoduleInternalBgft = 0x8000002A;
+constexpr uint32_t kSysmoduleInternalAppInstUtil = 0x80000014;
+
+// Find an already-loaded module whose name contains `name_filter` (for example
+// "Bgft" matches "libSceBgft.sprx"). Returns false when the module is absent.
+bool find_loaded_module(const std::string &name_filter, int32_t &handle,
+                        std::string *name = nullptr, std::string *error = nullptr);
+
+// Resolve one exported symbol from a loaded module.
+void *module_symbol(int32_t handle, const char *symbol);
+
+// Load an optional system library. Tries each candidate path with
+// sceKernelLoadStartModule, then (when `internal_id` is non-zero) asks
+// sceSysmoduleLoadModuleInternal and looks the module up in the loaded-module
+// table. Returns a positive handle, or <= 0 with `error` filled in.
+int32_t load_system_module(const char *const *paths, size_t path_count,
+                           const std::string &name_filter, uint32_t internal_id,
+                           std::string &resolved_name, std::string &error);
+
+} // namespace oribus
+
+#endif // ORIBUS_PS4_MODULES_HPP

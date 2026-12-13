@@ -15,7 +15,7 @@ namespace oribus {
 // Application metadata
 // ---------------------------------------------------------------------------
 constexpr const char *kAppName    = "OribusDM";
-constexpr const char *kAppVersion = "1.0.19";
+constexpr const char *kAppVersion = "1.0.20";
 constexpr const char *kTitleId    = "ORBD00001";
 
 // Default destinations.
@@ -113,6 +113,10 @@ struct StorageInfo
 };
 
 StorageInfo storage_info(const std::string &path);
+
+// Latest one-line fstatfs/getfsstat probe result for /data/pkg. Shown by the
+// web UI's /api/status so a refused mount is diagnosable without the log.
+std::string storage_diag();
 
 // First mounted USB stick ("/mnt/usb0/" or "/mnt/usb1/"), or "" when none is
 // connected. Only the mountpoint directories are checked, so this is cheap
