@@ -1,5 +1,5 @@
 /* OribusDM - PS4 download manager
- * web_paste_server.cpp - POSIX socket HTTP server + mobile "paste link" UI.
+ * web_paste_server.cpp - POSIX socket HTTP server + responsive "paste link" UI.
  */
 #include "web_paste_server.hpp"
 

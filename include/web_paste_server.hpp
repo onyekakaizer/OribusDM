@@ -2,7 +2,7 @@
  * web_paste_server.hpp - companion "paste a link" web server.
  *
  * Runs a small, dependency-free POSIX socket HTTP server on the console. Open
- * http://<ps4-ip>:8080 from a phone or PC on the same network, paste one or
+ * http://<ps4-ip>:8080 from a PC or phone on the same network, paste one or
  * more direct URLs and they are queued on the console instantly.
  */
 #ifndef ORIBUS_WEB_PASTE_SERVER_HPP

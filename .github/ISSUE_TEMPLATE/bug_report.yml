@@ -1,0 +1,104 @@
+name: Bug report
+description: Report a download, HTTP, or UI problem in OribusDM
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem.
+
+        **Before you post:** do not include copyrighted, paywalled, or private
+        download links, session cookies, tokens, or personal data. A host name
+        and an HTTP status code are enough to describe a request. Log excerpts
+        are welcome once redacted.
+  - type: input
+    id: version
+    attributes:
+      label: OribusDM version
+      description: Shown in the dashboard header and in the web UI footer.
+      placeholder: v1.0.13
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How was it installed?
+      options:
+        - GoldHEN package installer
+        - Built from source (make release)
+        - Other / not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Console connection type
+      description: The network connection in use when the problem happened.
+      options:
+        - Wi-Fi
+        - Ethernet
+        - Other / not sure
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Console model and firmware (optional)
+      placeholder: e.g. PS4 Slim, firmware 11.00
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where did it happen?
+      options:
+        - Download engine (speed, stalls, ranges, retries)
+        - HTTP / HTTPS (401, 403, 429, 503, redirects)
+        - Console UI (dashboard, controls, saved files)
+        - Web UI (browser on a PC or phone)
+        - Build or packaging
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact actions, in order. Remove sensitive URLs first.
+      placeholder: |
+        1. Opened the web UI on a PC or phone
+        2. Queued a direct HTTPS link
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: Include HTTP status codes or error text, and whether it is consistent.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log excerpt (optional)
+      description: Tail of /data/pkg/oribusdm.log with links, tokens and cookies redacted.
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Checklist
+      options:
+        - label: I have not included copyrighted links, cookies, tokens, or personal data.
+          required: true
+        - label: I searched existing issues and this is not a duplicate.
+          required: true

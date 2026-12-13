@@ -382,7 +382,7 @@ bool Application::initialise()
     boot_log_note("system keyboard deferred until first use");
 
     started_at_ = now_ms();
-    status_message_ = "Ready. Paste links from your phone or press OPTIONS to type a URL.";
+    status_message_ = "Ready. Paste links from your PC or phone, or press OPTIONS to type a URL.";
     status_until_ = started_at_ + 6000;
 
     activity_cache_ = boot_log_tail(4);
@@ -971,10 +971,10 @@ void Application::render_header()
     const std::string url = net_ready_ ? web_.display_url() : std::string();
     if (!url.empty())
     {
-        ui_.text_right(1920 - kMargin, 30, 1, theme::TextDim, "PASTE LINKS FROM YOUR PHONE");
+        ui_.text_right(1920 - kMargin, 30, 1, theme::TextDim, "PASTE LINKS FROM YOUR PC OR PHONE");
         ui_.text_right(1920 - kMargin, 52, 2, theme::Accent, url);
         ui_.text_right(1920 - kMargin, 88, 1, theme::TextFaint,
-                       "open it on any phone or PC on this network");
+                       "open it on any PC or phone on this network");
     }
     else if (web_running_)
     {
@@ -1087,7 +1087,7 @@ void Application::render_jobs()
         ui_.text_centered(kLeftX + kLeftW / 2, kPanelY + 220, 2, theme::TextDim,
                           "Nothing queued yet");
         ui_.text_centered(kLeftX + kLeftW / 2, kPanelY + 262, 1, theme::TextFaint,
-                          "Open the address in the top right corner on your phone,");
+                          "Open the address in the top right corner on your PC or phone,");
         ui_.text_centered(kLeftX + kLeftW / 2, kPanelY + 286, 1, theme::TextFaint,
                           "or press OPTIONS to type a URL with the controller.");
         return;

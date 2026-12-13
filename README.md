@@ -22,16 +22,16 @@ POSIX-socket web UI, all in C++17.
 ## Overview
 
 OribusDM turns a PlayStation 4 into a self-contained download appliance. Paste one
-or more direct links from a phone on the same network, and the console downloads
-them in parallel, resumes across reboots, checks free space before it starts, and
-drops the finished file straight into `/data/pkg/` — the folder GoldHEN's package
-installer already watches.
+or more direct links from your PC or phone on the same network, and the console
+downloads them in parallel, resumes across reboots, checks free space before it
+starts, and drops the finished file straight into `/data/pkg/` — the folder
+GoldHEN's package installer already watches.
 
 * **Native FreeBSD/Orbis application** — x86-64, C++17, LLVM + LLD, linked against
   the firmware's own `libSceHttp`/`libSceSsl`/`libSceNet` stacks.
 * **16-stream HTTP `Range` engine** with adaptive concurrency and byte-exact resume.
 * **Two first-class interfaces** — a DualShock 4 dashboard on the TV and a
-  mobile-first web UI at `http://<PS4-IP>:8080`.
+  responsive web UI at `http://<PS4-IP>:8080`.
 * **A single `eboot.bin` inside a standard homebrew `.pkg`** — no daemon, no
   background service, no telemetry.
 
@@ -197,12 +197,12 @@ download.
 
 ### Web UI — `http://<PS4-IP>:8080`
 
-A dependency-free POSIX-socket HTTP/1.1 server. Open it on any phone or PC on the
+A dependency-free POSIX-socket HTTP/1.1 server. Open it on any PC or phone on the
 same network, paste direct links, and tap **Download on PS4**.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /` | mobile-first dashboard |
+| `GET /` | responsive dashboard |
 | `GET /api/status` | queue, progress, speed, ETA as JSON |
 | `GET /api/health` | liveness probe |
 | `POST /api/add` | queue URLs (JSON, form, or raw paste) |
@@ -246,7 +246,7 @@ download cannot be deleted.
    Settings → Game → Install Package*) and select the package.
 3. Launch **OribusDM** from the home screen. The dashboard header shows
    `http://<PS4-IP>:8080`.
-4. On a phone or PC on the same network, open that address, paste direct links and
+4. On a PC or phone on the same network, open that address, paste direct links and
    tap **Download on PS4** — or press `OPTIONS` on the controller and type a URL.
 
 OribusDM is a homebrew package (`APP_TYPE` 1, category `gd`), so it installs
@@ -356,6 +356,27 @@ A clean run ends with `ALL CHECKS PASSED (0 failures)`.
 * **The web UI is LAN-only and unauthenticated.** It binds `0.0.0.0:8080`; anyone
   who can reach the console's LAN address can queue or delete downloads. Put it on
   a trusted network.
+
+---
+
+## Feedback & bug reports
+
+Bug reports, HTTP oddities and feature ideas all go through GitHub Issues:
+
+[**github.com/onyekakaizer/OribusDM/issues**](https://github.com/onyekakaizer/OribusDM/issues)
+
+Two templates keep reports actionable: **bug report** (OribusDM version,
+Wi-Fi/Ethernet, area, reproduction steps, HTTP status) and **feature request**
+(problem, proposed solution, area). When filing:
+
+* **Never paste copyrighted, paywalled or private links, session cookies or
+  tokens.** A host name and an HTTP status code are enough; redact query strings.
+* Attach the relevant tail of `/data/pkg/oribusdm.log` with personal data removed.
+* Say whether the console was on **Wi-Fi or Ethernet**, and which OribusDM version
+  you run (shown in the dashboard header and the web UI footer).
+
+For security-sensitive reports, avoid opening a public issue — use the repository's
+private vulnerability reporting instead.
 
 ---
 

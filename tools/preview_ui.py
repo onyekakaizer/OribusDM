@@ -169,9 +169,9 @@ def draw_header(c, web_url):
     c.text(MARGIN + 90, 82, 1, TEXT_DIM,
            f"PS4 download manager  v{APP_VERSION}  -  title ORBD00001")
 
-    c.text_right(WIDTH - MARGIN, 30, 1, TEXT_DIM, "PASTE LINKS FROM YOUR PHONE")
+    c.text_right(WIDTH - MARGIN, 30, 1, TEXT_DIM, "PASTE LINKS FROM YOUR PC OR PHONE")
     c.text_right(WIDTH - MARGIN, 52, 2, ACCENT, web_url)
-    c.text_right(WIDTH - MARGIN, 88, 1, TEXT_FAINT, "open it on any phone or PC on this network")
+    c.text_right(WIDTH - MARGIN, 88, 1, TEXT_FAINT, "open it on any PC or phone on this network")
 
 
 def draw_left(c, jobs, selected):

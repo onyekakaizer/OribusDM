@@ -1,0 +1,63 @@
+name: Feature request
+description: Suggest an improvement or new capability for OribusDM
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. Please describe the problem as well as the
+        solution — it makes the trade-offs easier to evaluate.
+
+        OribusDM is a general-purpose download client and will not add support
+        for bypassing paywalls, DRM, or access controls.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Download engine
+        - HTTP / HTTPS behaviour
+        - Console UI
+        - Web UI
+        - Build, packaging or tooling
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      placeholder: I'm always frustrated when ...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How would you like it to work?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+    validations:
+      required: false
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context (optional)
+      description: Mockups, related issues, or hardware details.
+    validations:
+      required: false
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Checklist
+      options:
+        - label: This request does not involve bypassing DRM, paywalls, or access controls.
+          required: true
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
