@@ -22,7 +22,6 @@
 #ifndef ORIBUS_PLUGIN_INSTALLER_HPP
 #define ORIBUS_PLUGIN_INSTALLER_HPP
 
-#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -159,33 +158,16 @@ constexpr const char *kGoldhenPluginSectionLegacy = "ShellUI";
 constexpr const char *kGoldhenGlobalSection = "global";
 constexpr const char *kGoldhenDefaultSection = "default";
 
-// Sections that must never carry the plugin entry (games / ORBD00001).
+// Sections that must never carry the plugin entry. v1.0.37 removes the
+// v1.0.34 marker-gated [default] experiment: on retail OrbisOS
+// sceKernelGetProcessTitleId returns an empty title, so GoldHEN's [default]
+// dispatch injects the PRX into ORBD00001 itself and crashes it with
+// CE-34878-0. [global] and [default] are always purged now; only the
+// NPXS20001/SceShellUI/ShellUI sections remain.
 constexpr const char *kGoldhenForbiddenSections[] = {
     kGoldhenGlobalSection,
+    kGoldhenDefaultSection,
 };
-
-// v1.0.34: [default] is allowed again, but only for a PRX that carries the
-// strict prx_guard and no .init_array constructor (v1.0.31+). Those builds
-// return 0 immediately in ORBD00001 and games, so a [default]-only GoldHEN can
-// load the plugin into NPXS20001 without CE-34878-0 risk. src/prx_main.cpp
-// embeds this exact marker.
-constexpr const char *kSafePrxMarker = "ORIBUSDM_SAFE_PRX_v1.0.31+";
-
-inline bool prx_bytes_have_safe_marker(const std::vector<uint8_t> &bytes)
-{
-    const size_t marker_size = std::char_traits<char>::length(kSafePrxMarker);
-    if (marker_size == 0 || bytes.size() < marker_size)
-        return false;
-
-    return std::search(bytes.begin(), bytes.end(), kSafePrxMarker,
-                       kSafePrxMarker + marker_size) != bytes.end();
-}
-
-inline bool prx_file_is_safe(const std::string &path)
-{
-    std::vector<uint8_t> bytes;
-    return read_binary_file(path, bytes) && prx_bytes_have_safe_marker(bytes);
-}
 
 // Ensure `entry` appears exactly once under `target_section`. An optional
 // `purge_section` removes it from another section when a caller explicitly
@@ -365,15 +347,12 @@ inline std::string remove_plugins_ini_entry_from_section(const std::string &cont
     return result;
 }
 
-// Register once under [NPXS20001] (first), [SceShellUI] and [ShellUI]. Then:
-//   - allow_default == true  -> also ensure [default], for a marker-verified
-//     safe PRX on GoldHEN builds that only dispatch [default];
-//   - allow_default == false -> remove it from [default].
-// The entry is always removed from [global]. Every other section, plugin and
-// comment is preserved, and running the helper twice is byte-identical.
+// Register once under [NPXS20001] (first), [SceShellUI] and [ShellUI], then
+// always remove the entry from [global] and [default] so GoldHEN can never
+// inject the PRX into ORBD00001 or a retail game. Every other section, plugin
+// and comment is preserved, and running the helper twice is byte-identical.
 inline std::string ensure_plugins_ini_entry_all(const std::string &content,
-                                                 const std::string &entry,
-                                                 bool allow_default = false)
+                                                 const std::string &entry)
 {
     static constexpr const char *const kSections[] = {
         kGoldhenShellTitleSection,     // NPXS20001 (SceShellUI by Title ID)
@@ -384,13 +363,6 @@ inline std::string ensure_plugins_ini_entry_all(const std::string &content,
     std::string updated = content;
     for (const char *section : kSections)
         updated = ensure_plugins_ini_entry(updated, entry, section, std::string());
-
-    if (allow_default)
-        updated = ensure_plugins_ini_entry(updated, entry, kGoldhenDefaultSection,
-                                           std::string());
-    else
-        updated = remove_plugins_ini_entry_from_section(updated, entry,
-                                                        kGoldhenDefaultSection);
 
     for (const char *section : kGoldhenForbiddenSections)
         updated = remove_plugins_ini_entry_from_section(updated, entry, section);
@@ -486,18 +458,11 @@ inline PluginInstallResult install_background_plugin_at(const std::string &sourc
         result.up_to_date = true;
     }
 
-    // plugins.ini: [NPXS20001] first, then [SceShellUI]/[ShellUI]. [default] is
-    // added only for a marker-verified safe PRX; [global] is always purged.
-    // Every other line/section/comment is preserved.
-    std::vector<uint8_t> installed_bytes;
-    const bool installed_readable = read_binary_file(destination, installed_bytes);
-    const bool safe_prx = prx_bytes_have_safe_marker(
-        installed_readable ? installed_bytes : source_bytes);
-
+    // plugins.ini: [NPXS20001] first, then [SceShellUI]/[ShellUI]; [global] and
+    // [default] are always purged. Every other line/section/comment is kept.
     std::string ini_content;
     const bool ini_exists = read_text_file(ini, ini_content);
-    const std::string updated =
-        ensure_plugins_ini_entry_all(ini_content, destination, safe_prx);
+    const std::string updated = ensure_plugins_ini_entry_all(ini_content, destination);
 
     if (updated != ini_content)
     {

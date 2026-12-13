@@ -41,6 +41,7 @@
 #include <string>
 
 #include <pthread.h>
+#include <unistd.h>
 
 #include <orbis/libkernel.h>
 
@@ -49,18 +50,6 @@
 extern "C" const char *getprogname(void);
 
 using namespace oribus;
-
-// ---------------------------------------------------------------------------
-// v1.0.34 safety marker.
-//
-// The installer registers [default] only when the bundled PRX carries this
-// marker, i.e. it has the strict prx_guard and no .init_array constructor
-// (v1.0.31+). GoldHEN builds that dispatch only [default] then still load the
-// plugin into NPXS20001, while the guard returns 0 immediately in ORBD00001 and
-// retail games. `used` keeps the string in .rodata; the installer scans for it.
-// ---------------------------------------------------------------------------
-extern "C" __attribute__((used, visibility("hidden")))
-const char oribusdm_safe_prx_marker[] = "ORIBUSDM_SAFE_PRX_v1.0.31+";
 
 // ---------------------------------------------------------------------------
 // Minimal PRX startup: module_start / module_stop are the exported entry
@@ -122,6 +111,10 @@ void plugin_notify(const char *message)
 PrxHostIdentity read_host_identity()
 {
     PrxHostIdentity identity;
+
+    // v1.0.37: the parent is the decisive signal on retail OrbisOS, where the
+    // title id is empty. SceShellUI is spawned by init (getppid() == 1).
+    identity.parent_pid = static_cast<int>(getppid());
 
     const char *process_name = getprogname();
     if (process_name != nullptr)
@@ -457,8 +450,9 @@ __attribute__((visibility("default"))) int32_t module_start(size_t argc, const v
 
     boot_log_open();
     boot_log_note("OribusDM.prx module_start (v%s)", kAppVersion);
-    boot_log_note("host guard: process='%s' title='%s' -> %s",
+    boot_log_note("host guard: process='%s' title='%s' parent=%d -> %s",
                   host_identity.process_name.c_str(), host_identity.title_id.c_str(),
+                  host_identity.parent_pid,
                   prx_host_verdict_text(PrxHostVerdict::AllowShellUI));
 
     // Belt and braces: an unevaluated state never authorises the runtime.

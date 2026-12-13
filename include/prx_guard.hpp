@@ -36,6 +36,10 @@ struct PrxHostIdentity
 {
     std::string process_name;   // getprogname(), e.g. "SceShellUI" / "eboot.bin"
     std::string title_id;       // /app0/sce_sys/param.sfo TITLE_ID, when readable
+    // v1.0.37: on retail OrbisOS the title id is empty, so the decisive signal
+    // is the parent. SceShellUI (pid 38) is spawned by init (getppid() == 1);
+    // ORBD00001 and every game are children of SceShellUI (getppid() > 1).
+    int parent_pid = 0;
 };
 
 enum class PrxHostVerdict
@@ -43,6 +47,7 @@ enum class PrxHostVerdict
     AllowShellUI = 0,
     RejectOribusApp,
     RejectGame,
+    RejectNotInitParent,
     RejectUnknown
 };
 
@@ -61,6 +66,7 @@ struct PrxEarlyGuardState
 {
     int phase;                  // PrxGuardPhase
     int verdict;                // PrxHostVerdict, kept for diagnostics
+    int parent_pid;             // getppid(): 1 only for an init-spawned shell
     char process_name[64];
     char title_id[16];          // TITLE_ID is at most 9 chars + NUL
 };
@@ -102,9 +108,17 @@ inline bool prx_host_is_shellui(const PrxHostIdentity &identity)
            prx_host_equals_ci(identity.title_id, kShelluiTitleId);
 }
 
-// Strict allow-list. Order matters: the OribusDM app and games are rejected on
-// every piece of evidence, and anything that is not provably SceShellUI is
-// refused instead of being treated as a harmless system context.
+// v1.0.37: SceShellUI is the only process OrbisOS spawns directly from init.
+// Its children are ORBD00001, every game and the rest of the user session.
+inline bool prx_parent_is_init(int parent_pid)
+{
+    return parent_pid == 1;
+}
+
+// Strict allow-list with the parent rule first. Order matters: the OribusDM app
+// and games are rejected on every piece of evidence, then any process whose
+// parent is not init is refused. That makes it impossible for the PRX to run
+// inside ORBD00001 or a game even when the firmware reports an empty title id.
 inline PrxHostVerdict classify_prx_host(const PrxHostIdentity &identity)
 {
     const std::string name = trim(identity.process_name);
@@ -116,10 +130,10 @@ inline PrxHostVerdict classify_prx_host(const PrxHostIdentity &identity)
     if (prx_title_is_game(title) || prx_process_name_is_game(name))
         return PrxHostVerdict::RejectGame;
 
-    if (prx_host_is_shellui(identity))
-        return PrxHostVerdict::AllowShellUI;
+    if (!prx_parent_is_init(identity.parent_pid))
+        return PrxHostVerdict::RejectNotInitParent;
 
-    return PrxHostVerdict::RejectUnknown;
+    return PrxHostVerdict::AllowShellUI;
 }
 
 inline const char *prx_host_verdict_token(PrxHostVerdict verdict)
@@ -129,6 +143,7 @@ inline const char *prx_host_verdict_token(PrxHostVerdict verdict)
     case PrxHostVerdict::AllowShellUI:    return "allow-shellui";
     case PrxHostVerdict::RejectOribusApp: return "reject-oribus";
     case PrxHostVerdict::RejectGame:      return "reject-game";
+    case PrxHostVerdict::RejectNotInitParent: return "reject-parent";
     case PrxHostVerdict::RejectUnknown:   return "reject-unknown";
     }
     return "reject-unknown";
@@ -141,6 +156,8 @@ inline const char *prx_host_verdict_text(PrxHostVerdict verdict)
     case PrxHostVerdict::AllowShellUI:   return "host allowed (SceShellUI)";
     case PrxHostVerdict::RejectOribusApp: return "refusing to load inside the OribusDM app";
     case PrxHostVerdict::RejectGame:     return "refusing to load inside a game process";
+    case PrxHostVerdict::RejectNotInitParent:
+        return "refusing to load: the home screen is the only init-spawned process";
     case PrxHostVerdict::RejectUnknown:  return "refusing to load: host process is not identifiable";
     }
     return "refusing to load: unknown host";
@@ -156,6 +173,7 @@ inline void prx_guard_state_reset(PrxEarlyGuardState &state)
 {
     state.phase = static_cast<int>(PrxGuardPhase::NotEvaluated);
     state.verdict = static_cast<int>(PrxHostVerdict::RejectUnknown);
+    state.parent_pid = 0;
     for (size_t i = 0; i < kPrxGuardProcessNameMax; ++i)
         state.process_name[i] = '\0';
     for (size_t i = 0; i < kPrxGuardTitleIdMax; ++i)
@@ -184,6 +202,7 @@ inline void prx_guard_state_record(PrxEarlyGuardState &state,
 {
     prx_guard_copy_text(state.process_name, kPrxGuardProcessNameMax, identity.process_name);
     prx_guard_copy_text(state.title_id, kPrxGuardTitleIdMax, identity.title_id);
+    state.parent_pid = identity.parent_pid;
     state.verdict = static_cast<int>(verdict);
     state.phase = static_cast<int>(verdict == PrxHostVerdict::AllowShellUI
                                        ? PrxGuardPhase::Allowed
@@ -212,6 +231,7 @@ inline PrxHostIdentity prx_guard_state_identity(const PrxEarlyGuardState &state)
     PrxHostIdentity identity;
     identity.process_name = state.process_name;
     identity.title_id = state.title_id;
+    identity.parent_pid = state.parent_pid;
     return identity;
 }
 

@@ -34,13 +34,10 @@ constexpr const char *kInjectLogPath = "/data/pkg/.oribusdm_inject.log";
 constexpr size_t kInjectLogTailBytes = 16 * 1024;
 
 // Injector stages, in execution order. The exact token is what the HUD shows
-// when a stage fails, so keep them stable.
+// when a stage fails, so keep them stable. v1.0.37 replaces the ptrace/
+// shellcode stages with GoldHEN's kernel sys_proc_prx_load syscall.
 constexpr const char *kInjectStageFindPid = "find_pid";
-constexpr const char *kInjectStagePtAttach = "pt_attach";
-constexpr const char *kInjectStageResolve = "resolve_load_start_module";
-constexpr const char *kInjectStageMmap = "mmap_shellcode";
-constexpr const char *kInjectStageRunStub = "run_stub";
-constexpr const char *kInjectStagePtDetach = "pt_detach";
+constexpr const char *kInjectStageKernelLoad = "sys_proc_prx_load";
 constexpr const char *kInjectStageVerify = "verify_8080";
 
 // module_start() checkpoints. They are written only after the host guard has

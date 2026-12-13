@@ -3778,13 +3778,6 @@ void test_plugin_installer()
         printf("    (cleanup warning)\n");
     check(make_dirs(root), "plugin test directory created");
 
-    auto safe_plugin_bytes = []() {
-        std::vector<uint8_t> bytes = {'P', 'R', 'X', 1, 0, 0xFF, 0x42};
-        const std::string marker(kSafePrxMarker);
-        bytes.insert(bytes.end(), marker.begin(), marker.end());
-        return bytes;
-    };
-
     const std::string source = root + "/bundled.prx";
     const std::string destination = root + "/GoldHEN/plugins/OribusDM.prx";
     const std::string ini = root + "/GoldHEN/plugins.ini";
@@ -4066,56 +4059,44 @@ void test_plugin_installer()
               purged_global,
           "the purge is idempotent");
 
-    // ---- v1.0.34: [NPXS20001]-first + marker-gated [default] ----------
-    check(prx_bytes_have_safe_marker(safe_plugin_bytes()),
-          "the v1.0.31+ safety marker is detected in a PRX payload");
-    check(!prx_bytes_have_safe_marker(plugin),
-          "a v1.0.30-era PRX without the marker is not considered safe");
-    check(!prx_bytes_have_safe_marker({}), "an empty PRX payload is not safe");
-    check(prx_file_is_safe(source) == prx_bytes_have_safe_marker(plugin),
-          "prx_file_is_safe mirrors the byte check");
-
+    // ---- v1.0.37: [NPXS20001] first, [global]/[default] always purged ----
     const std::string default_entry = destination;
-    const std::string fresh_safe_ini = ensure_plugins_ini_entry_all("", default_entry, true);
-    check(fresh_safe_ini == expected_sections(
-                               {"NPXS20001", "SceShellUI", "ShellUI", "default"},
-                               default_entry),
-          "a safe PRX registers NPXS20001 first and [default] last");
-    check(fresh_safe_ini.rfind("[NPXS20001]\n" + default_entry, 0) == 0,
+    const std::string fresh_ini = ensure_plugins_ini_entry_all("", default_entry);
+    check(fresh_ini == expected_sections(shellui_only, default_entry),
+          "a fresh plugins.ini has exactly the three ShellUI sections");
+    check(fresh_ini.rfind("[NPXS20001]\n" + default_entry, 0) == 0,
           "[NPXS20001] is the first section in a fresh plugins.ini");
-    const std::string fresh_unsafe_ini =
-        ensure_plugins_ini_entry_all("", default_entry, false);
-    check(fresh_unsafe_ini == expected_sections(shellui_only, default_entry),
-          "an unsafe PRX keeps only the three ShellUI sections");
-    check(!section_has_entry(fresh_unsafe_ini, "default", default_entry),
-          "an unsafe PRX is never registered under [default]");
+    check(!section_has_entry(fresh_ini, "default", default_entry),
+          "[default] is never registered");
+    check(!section_has_entry(fresh_ini, "global", default_entry),
+          "[global] is never registered");
 
-    // Integration: a marker-carrying PRX gains [default]; reverting to an
-    // unmarked PRX purges it again.
-    std::vector<uint8_t> marker_plugin = plugin;
-    const std::string marker_text(kSafePrxMarker);
-    marker_plugin.insert(marker_plugin.end(), marker_text.begin(), marker_text.end());
-    check(write_binary_file(source, marker_plugin), "write a marker-carrying PRX");
-    const PluginInstallResult safe_install =
+    // Integration: a legacy five-section plugins.ini is repaired to three, and
+    // [default] stays purged on every subsequent install.
+    std::string legacy_default_ini =
+        "[default]\n" + destination + "\n[SceShellUI]\n" + destination + "\n";
+    check(write_text_file(ini, legacy_default_ini), "write a legacy [default] plugins.ini");
+    const PluginInstallResult repair =
         install_background_plugin_at(source, destination, ini);
-    check(safe_install.ok && safe_install.copied, "the safe PRX is installed");
-    std::string safe_ini;
-    check(read_text_file(ini, safe_ini), "safe plugins.ini readable");
-    check(section_has_entry(safe_ini, "default", destination),
-          "a safe PRX is also registered under [default]");
-    check(section_has_entry(safe_ini, "NPXS20001", destination),
-          "[NPXS20001] stays present for a safe PRX");
+    check(repair.ok, "the legacy plugins.ini is repaired");
+    std::string repaired_ini;
+    check(read_text_file(ini, repaired_ini), "repaired plugins.ini readable");
+    check(!section_has_entry(repaired_ini, "default", destination),
+          "installation purges a legacy [default] entry");
+    check(!section_has_entry(repaired_ini, "global", destination),
+          "installation never adds [global]");
+    check(section_has_entry(repaired_ini, "NPXS20001", destination),
+          "[NPXS20001] is present after the repair");
 
-    check(write_binary_file(source, plugin), "revert to an unmarked PRX");
-    const PluginInstallResult unsafe_install =
+    const PluginInstallResult reinstall =
         install_background_plugin_at(source, destination, ini);
-    check(unsafe_install.ok && unsafe_install.copied, "the unmarked PRX is installed");
-    std::string unsafe_ini;
-    check(read_text_file(ini, unsafe_ini), "unsafe plugins.ini readable");
-    check(!section_has_entry(unsafe_ini, "default", destination),
-          "installing an unmarked PRX purges [default] again");
-    check(section_has_entry(unsafe_ini, "NPXS20001", destination),
-          "[NPXS20001] remains for the unmarked PRX");
+    check(reinstall.ok, "reinstall succeeds");
+    std::string reinstalled_ini;
+    check(read_text_file(ini, reinstalled_ini), "reinstalled plugins.ini readable");
+    check(!section_has_entry(reinstalled_ini, "default", destination),
+          "[default] stays purged on a reinstall");
+    check(ensure_plugins_ini_entry_all(reinstalled_ini, destination) == reinstalled_ini,
+          "the purged plugins.ini is idempotent");
 
     check(background_plugin_status_text(true, true, false) == "Background Plugin: Active",
           "active plugin status line");
@@ -4134,35 +4115,31 @@ void test_inject_log()
     check(std::string(kInjectLogPath) == "/data/pkg/.oribusdm_inject.log",
           "breadcrumbs go to /data/pkg/.oribusdm_inject.log");
     check(std::string(kInjectStageFindPid) == "find_pid", "find_pid stage name");
-    check(std::string(kInjectStagePtAttach) == "pt_attach", "pt_attach stage name");
-    check(std::string(kInjectStageResolve) == "resolve_load_start_module",
-          "resolve stage name");
-    check(std::string(kInjectStageMmap) == "mmap_shellcode", "mmap stage name");
-    check(std::string(kInjectStageRunStub) == "run_stub", "run_stub stage name");
-    check(std::string(kInjectStagePtDetach) == "pt_detach", "pt_detach stage name");
+    check(std::string(kInjectStageKernelLoad) == "sys_proc_prx_load",
+          "the GoldHEN kernel-load stage name");
     check(std::string(kInjectStageVerify) == "verify_8080", "verify stage name");
 
     InjectBreadcrumb crumb;
-    crumb.stage = kInjectStageRunStub;
+    crumb.stage = kInjectStageKernelLoad;
     crumb.ok = true;
     crumb.error_code = 0;
     crumb.detail = "module=0x7f00";
     const std::string line = format_inject_breadcrumb(crumb);
-    check(line == "stage=run_stub ok=1 errno=0 detail=module=0x7f00",
+    check(line == "stage=sys_proc_prx_load ok=1 errno=0 detail=module=0x7f00",
           "a breadcrumb formats as one field line");
 
     InjectBreadcrumb parsed;
     check(parse_inject_breadcrumb(line, parsed), "a breadcrumb parses");
-    check(parsed.stage == kInjectStageRunStub && parsed.ok && parsed.error_code == 0 &&
+    check(parsed.stage == kInjectStageKernelLoad && parsed.ok && parsed.error_code == 0 &&
               parsed.detail == "module=0x7f00",
           "the parsed breadcrumb round-trips");
 
     crumb.ok = false;
-    crumb.error_code = 5;
-    crumb.detail = "target did not hit the injection trap";
+    crumb.error_code = 78;
+    crumb.detail = "PT_ATTACH denied";
     check(parse_inject_breadcrumb(format_inject_breadcrumb(crumb), parsed) &&
-              !parsed.ok && parsed.error_code == 5 &&
-              parsed.detail == "target did not hit the injection trap",
+              !parsed.ok && parsed.error_code == 78 &&
+              parsed.detail == "PT_ATTACH denied",
           "a failure breadcrumb keeps errno and detail");
 
     InjectBreadcrumb dirty;
@@ -4185,8 +4162,9 @@ void test_inject_log()
 
     const std::string failure_log =
         "stage=find_pid ok=1 errno=0\n"
-        "stage=pt_attach ok=0 errno=1 detail=PT_ATTACH denied\n";
-    check(inject_failure_summary(failure_log) == "pt_attach (errno 1): PT_ATTACH denied",
+        "stage=sys_proc_prx_load ok=0 errno=78 detail=rc=-1 errno=78\n";
+    check(inject_failure_summary(failure_log) ==
+              "sys_proc_prx_load (errno 78): rc=-1 errno=78",
           "the failure summary names the stage, errno and detail");
     check(inject_failure_summary("") == "injection did not start",
           "a missing log reports that injection never started");
@@ -4205,20 +4183,21 @@ void test_inject_log()
     check(inject_log_append(path, first), "the first breadcrumb is written and fsynced");
 
     InjectBreadcrumb second;
-    second.stage = kInjectStageRunStub;
+    second.stage = kInjectStageKernelLoad;
     second.ok = false;
     second.error_code = 5;
     second.detail = "trap failed";
     check(inject_log_append(path, second), "the second breadcrumb appends");
 
-    check(inject_log_last_line(path) == "stage=run_stub ok=0 errno=5 detail=trap failed",
+    check(inject_log_last_line(path) ==
+              "stage=sys_proc_prx_load ok=0 errno=5 detail=trap failed",
           "the tail read returns the newest breadcrumb");
 
     std::string on_disk;
     check(read_text_file(path, on_disk), "the inject log is readable");
     check(on_disk.find("stage=find_pid ok=1 errno=0 detail=pid=42") != std::string::npos,
           "the log keeps earlier breadcrumbs");
-    check(on_disk.find("stage=run_stub") != std::string::npos,
+    check(on_disk.find("stage=sys_proc_prx_load") != std::string::npos,
           "the log keeps the newest breadcrumb");
 }
 
@@ -4373,33 +4352,18 @@ void test_shellui_injector()
               !shellui_process_is_shellui(""),
           "other process names do not match");
 
-    // ---- shellcode ----------------------------------------------------
-    const uint64_t function_address = 0x1234567890ABCDEFULL;
-    const uint64_t path_address = 0x0000DEADBEEF1234ULL;
-    const std::vector<uint8_t> code =
-        assemble_load_module_shellcode(function_address, path_address);
-
-    check(code.size() == kLoadModuleShellcodeBytes && code.size() == 35,
-          "the load-module stub is exactly 35 bytes");
-    check(code[0] == 0x48 && code[1] == 0xBF, "the stub starts with mov rdi, imm64");
-
-    auto decode = [&code](size_t offset) {
-        uint64_t value = 0;
-        for (int index = 0; index < 8; ++index)
-            value |= static_cast<uint64_t>(code[offset + static_cast<size_t>(index)])
-                     << (8 * index);
-        return value;
-    };
-    check(decode(2) == path_address, "the stub loads the PRX path address into rdi");
-    check(code[10] == 0x31 && code[11] == 0xF6, "the stub clears esi");
-    check(code[12] == 0x31 && code[13] == 0xD2, "the stub clears edx");
-    check(code[14] == 0x31 && code[15] == 0xC9, "the stub clears ecx");
-    check(code[16] == 0x45 && code[17] == 0x31 && code[18] == 0xC0, "the stub clears r8d");
-    check(code[19] == 0x45 && code[20] == 0x31 && code[21] == 0xC9, "the stub clears r9d");
-    check(code[22] == 0x48 && code[23] == 0xB8, "the stub loads sceKernelLoadStartModule");
-    check(decode(24) == function_address, "the stub calls the resolved function address");
-    check(code[32] == 0xFF && code[33] == 0xD0, "the stub calls rax");
-    check(code[34] == 0xCC, "the stub traps after the call returns");
+    // ---- GoldHEN kernel PRX load --------------------------------------
+    check(kSysProcPrxLoad == 594, "GoldHEN's sys_proc_prx_load is syscall 594");
+    check(shellui_prx_load_succeeded(0) && shellui_prx_load_succeeded(1),
+          "a non-negative syscall return is a successful load");
+    check(!shellui_prx_load_succeeded(-1),
+          "a -1 syscall return (ENOSYS/unavailable) is a failure");
+    check(format_shellui_prx_load_result(0, 0) == "rc=0 errno=0",
+          "a successful kernel load formats its exact return value");
+    check(format_shellui_prx_load_result(-1, 78).rfind("rc=-1 errno=78", 0) == 0,
+          "ENOSYS is logged as rc=-1 errno=78");
+    check(format_shellui_prx_load_result(-1, 78).find("unavailable") != std::string::npos,
+          "the failure text explains an unavailable syscall");
 
     // ---- OrbisOS PID discovery (procfs + getppid_direct) ---------------
     check(kShelluiUnusableParentPid == 1, "PID 1 is never a usable parent");
@@ -4542,67 +4506,73 @@ void test_prx_host_guard()
 {
     printf("[prx-host-guard]\n");
 
-    auto verdict = [](const std::string &name, const std::string &title) {
+    // v1.0.37: getppid() is the decisive signal. SceShellUI is init-spawned
+    // (parent 1); ORBD00001 and games are its children (parent > 1).
+    auto verdict = [](const std::string &name, const std::string &title, int parent_pid) {
         PrxHostIdentity identity;
         identity.process_name = name;
         identity.title_id = title;
+        identity.parent_pid = parent_pid;
         return classify_prx_host(identity);
     };
 
-    // v1.0.31: strict allow-list. Only SceShellUI / ShellUI / NPXS20001.
-    check(verdict("SceShellUI", "") == PrxHostVerdict::AllowShellUI,
-          "SceShellUI process name is allowed");
-    check(verdict("SceShellUI", "NPXS20001") == PrxHostVerdict::AllowShellUI,
+    check(prx_parent_is_init(1), "parent pid 1 is init");
+    check(!prx_parent_is_init(0) && !prx_parent_is_init(38),
+          "other parent pids are not init");
+
+    // Init-spawned processes are the only hosts allowed to run the plugin.
+    check(verdict("SceShellUI", "", 1) == PrxHostVerdict::AllowShellUI,
+          "an init-spawned SceShellUI is allowed");
+    check(verdict("SceShellUI", "NPXS20001", 1) == PrxHostVerdict::AllowShellUI,
           "SceShellUI with the ShellUI title id is allowed");
-    check(verdict("ShellUI", "") == PrxHostVerdict::AllowShellUI,
-          "legacy ShellUI process name is allowed");
-    check(verdict("", "NPXS20001") == PrxHostVerdict::AllowShellUI,
+    check(verdict("ShellUI", "", 1) == PrxHostVerdict::AllowShellUI,
+          "the legacy ShellUI spelling is allowed");
+    check(verdict("", "NPXS20001", 1) == PrxHostVerdict::AllowShellUI,
           "the ShellUI title id alone is allowed");
-    check(verdict("eboot.bin", "NPXS20001") == PrxHostVerdict::AllowShellUI,
+    check(verdict("eboot.bin", "", 1) == PrxHostVerdict::AllowShellUI,
+          "an init-spawned eboot.bin (retail SceShellUI) is allowed");
+    check(verdict("eboot.bin", "NPXS20001", 1) == PrxHostVerdict::AllowShellUI,
           "ambiguous eboot.bin plus the ShellUI title id is allowed");
-    check(verdict("sceshellui", "npxs20001") == PrxHostVerdict::AllowShellUI,
+    check(verdict("sceshellui", "npxs20001", 1) == PrxHostVerdict::AllowShellUI,
           "the guard is case-insensitive");
-    check(verdict("SceShellUI", "ABCD00000") == PrxHostVerdict::AllowShellUI,
-          "a ShellUI process name is authoritative over an odd title");
 
-    // Anything that is not provably ShellUI is refused now.
-    check(verdict("eboot.bin", "") == PrxHostVerdict::RejectUnknown,
-          "an unidentifiable eboot.bin is refused");
-    check(verdict("", "") == PrxHostVerdict::RejectUnknown,
-          "an unidentifiable process is refused");
-    check(verdict("SceShellCore", "") == PrxHostVerdict::RejectUnknown,
-          "a system process without a title is refused");
-    check(verdict("NPXS20001", "") == PrxHostVerdict::RejectUnknown,
-          "an NPXS process name without the title id is refused");
-    check(verdict("", "ABCD00000") == PrxHostVerdict::RejectUnknown,
-          "an unknown non-OribusDM title is refused");
+    // The parent rule: anything spawned by SceShellUI (parent > 1) is refused,
+    // even when it looks like ShellUI, because that is ORBD00001 or a game.
+    check(verdict("SceShellUI", "", 38) == PrxHostVerdict::RejectNotInitParent,
+          "a ShellUI-looking child of SceShellUI is refused");
+    check(verdict("eboot.bin", "", 38) == PrxHostVerdict::RejectNotInitParent,
+          "ORBD00001/games are refused because their parent is not init");
+    check(verdict("eboot.bin", "", 0) == PrxHostVerdict::RejectNotInitParent,
+          "an unknown parent is refused");
+    check(verdict("", "ABCD00000", 0) == PrxHostVerdict::RejectNotInitParent,
+          "an unknown parent is refused even with an unknown title");
 
-    // ORBD00001: never load the plugin into the app itself.
-    check(verdict("OribusDM", "ORBD00001") == PrxHostVerdict::RejectOribusApp,
+    // ORBD00001 is refused on every piece of evidence, whatever the parent.
+    check(verdict("OribusDM", "ORBD00001", 1) == PrxHostVerdict::RejectOribusApp,
           "the OribusDM app is refused by name and title");
-    check(verdict("eboot.bin", "ORBD00001") == PrxHostVerdict::RejectOribusApp,
+    check(verdict("eboot.bin", "ORBD00001", 38) == PrxHostVerdict::RejectOribusApp,
           "the OribusDM .pkg title is refused");
-    check(verdict("", "ORBD00001") == PrxHostVerdict::RejectOribusApp,
+    check(verdict("", "ORBD00001", 1) == PrxHostVerdict::RejectOribusApp,
           "ORBD00001 alone is refused");
-    check(verdict("SceShellUI", "ORBD00001") == PrxHostVerdict::RejectOribusApp,
+    check(verdict("SceShellUI", "ORBD00001", 1) == PrxHostVerdict::RejectOribusApp,
           "conflicting ShellUI/ORBD evidence is refused");
-    check(verdict("ORBD00001", "") == PrxHostVerdict::RejectOribusApp,
+    check(verdict("ORBD00001", "", 1) == PrxHostVerdict::RejectOribusApp,
           "ORBD00001 in the process name is refused");
-    check(verdict("oribusdm", "") == PrxHostVerdict::RejectOribusApp,
+    check(verdict("oribusdm", "", 1) == PrxHostVerdict::RejectOribusApp,
           "the OribusDM process name is refused");
 
     // Retail games (CUSA/PPSA) are refused on title or process name.
-    check(verdict("CUSA12345", "CUSA12345") == PrxHostVerdict::RejectGame,
+    check(verdict("CUSA12345", "CUSA12345", 38) == PrxHostVerdict::RejectGame,
           "a CUSA game title id is refused");
-    check(verdict("eboot.bin", "CUSA12345") == PrxHostVerdict::RejectGame,
+    check(verdict("eboot.bin", "CUSA12345", 38) == PrxHostVerdict::RejectGame,
           "a CUSA game is refused even with an ambiguous name");
-    check(verdict("PPSA00001", "") == PrxHostVerdict::RejectGame,
+    check(verdict("PPSA00001", "", 38) == PrxHostVerdict::RejectGame,
           "a PPSA game process name is refused");
-    check(verdict("", "PPSA00001") == PrxHostVerdict::RejectGame,
+    check(verdict("", "PPSA00001", 1) == PrxHostVerdict::RejectGame,
           "a PPSA game title id is refused");
-    check(verdict("SceShellUI", "CUSA12345") == PrxHostVerdict::RejectGame,
+    check(verdict("SceShellUI", "CUSA12345", 1) == PrxHostVerdict::RejectGame,
           "a game title under a ShellUI-looking name is refused");
-    check(verdict("cusa99999", "") == PrxHostVerdict::RejectGame,
+    check(verdict("cusa99999", "", 1) == PrxHostVerdict::RejectGame,
           "game-name detection is case-insensitive");
 
     check(std::string(prx_host_verdict_text(PrxHostVerdict::AllowShellUI)) ==
@@ -4614,6 +4584,9 @@ void test_prx_host_guard()
     check(std::string(prx_host_verdict_text(PrxHostVerdict::RejectGame)).find("game") !=
               std::string::npos,
           "game rejection explains itself");
+    check(std::string(prx_host_verdict_text(PrxHostVerdict::RejectNotInitParent)).find("init") !=
+              std::string::npos,
+          "the parent rejection explains the init rule");
     check(std::string(prx_host_verdict_text(PrxHostVerdict::RejectUnknown)).find("not identifiable") !=
               std::string::npos,
           "unknown rejection explains itself");
@@ -4624,8 +4597,11 @@ void test_prx_host_guard()
           "Oribus rejection token");
     check(std::string(prx_host_verdict_token(PrxHostVerdict::RejectGame)) == "reject-game",
           "game rejection token");
+    check(std::string(prx_host_verdict_token(PrxHostVerdict::RejectNotInitParent)) ==
+              "reject-parent",
+          "parent rejection token");
 
-    // ---- v1.0.31 POD guard state (evaluated at the top of module_start) ----
+    // ---- POD guard state (evaluated at the top of module_start) ---------
     PrxEarlyGuardState state;
     prx_guard_state_reset(state);
     check(!prx_guard_state_evaluated(state), "a fresh guard state is not evaluated");
@@ -4640,17 +4616,19 @@ void test_prx_host_guard()
     PrxHostIdentity shell;
     shell.process_name = "SceShellUI";
     shell.title_id = "NPXS20001";
+    shell.parent_pid = 1;
     prx_guard_state_record(state, shell, classify_prx_host(shell));
     check(prx_guard_state_evaluated(state), "a recorded verdict is evaluated");
-    check(prx_guard_state_allows(state), "SceShellUI/NPXS20001 is approved");
+    check(prx_guard_state_allows(state), "an init-spawned SceShellUI is approved");
     check(!prx_guard_state_must_abort(state), "an approved host never aborts");
     check(prx_guard_permits_runtime(state),
           "an approved host authorises the lazily allocated PRX runtime");
     check(prx_guard_state_verdict(state) == PrxHostVerdict::AllowShellUI,
           "the recorded allow verdict round-trips");
     const PrxHostIdentity shell_round = prx_guard_state_identity(state);
-    check(shell_round.process_name == "SceShellUI" && shell_round.title_id == "NPXS20001",
-          "the POD guard state round-trips the host identity");
+    check(shell_round.process_name == "SceShellUI" && shell_round.title_id == "NPXS20001" &&
+              shell_round.parent_pid == 1,
+          "the POD guard state round-trips the host identity and parent");
 
     // A game process is rejected and must return 0 before allocating anything.
     PrxEarlyGuardState game_state;
@@ -4658,6 +4636,7 @@ void test_prx_host_guard()
     PrxHostIdentity game_identity;
     game_identity.process_name = "eboot.bin";
     game_identity.title_id = "CUSA12345";
+    game_identity.parent_pid = 38;
     prx_guard_state_record(game_state, game_identity,
                            classify_prx_host(game_identity));
     check(!prx_guard_state_allows(game_state), "a game process is never approved");
@@ -4674,6 +4653,7 @@ void test_prx_host_guard()
     PrxHostIdentity orbis_identity;
     orbis_identity.process_name = "eboot.bin";
     orbis_identity.title_id = "ORBD00001";
+    orbis_identity.parent_pid = 38;
     prx_guard_state_record(orbis_state, orbis_identity,
                            classify_prx_host(orbis_identity));
     check(prx_guard_state_evaluated(orbis_state), "the ORBD00001 verdict is recorded");
@@ -4691,6 +4671,7 @@ void test_prx_host_guard()
     PrxHostIdentity long_identity;
     long_identity.process_name = std::string(200, 'p');
     long_identity.title_id = std::string(64, 't');
+    long_identity.parent_pid = 1;
     prx_guard_state_record(long_state, long_identity, PrxHostVerdict::RejectOribusApp);
     check(std::strlen(long_state.process_name) == kPrxGuardProcessNameMax - 1,
           "a long process name is truncated and terminated");

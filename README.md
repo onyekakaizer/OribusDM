@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 24-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.36`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.37`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 1414](https://img.shields.io/badge/host%20tests-1427%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.36-4C8DFF)
+![Host tests: 1403](https://img.shields.io/badge/host%20tests-1416%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.37-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -51,10 +51,10 @@ GoldHEN's package installer already watches.
   game. That `[global]`/`[default]` injection is exactly what caused
   `CE-34878-0`.
 * **Live SceShellUI injection, no reboot** — when `:8080` is not already up, the
-  app finds `SceShellUI` by Title ID `NPXS20001`, `PT_ATTACH`es it, maps a tiny RWX stub
-  that calls `sceKernelLoadStartModule("/data/GoldHEN/plugins/OribusDM.prx", …)`,
-  restores the registers and detaches. The plugin then owns `:8080` on the home
-  screen **and** in every game, and closing the app does not stop it.
+  app finds `SceShellUI` via `getppid()` (`pid=38`) and calls GoldHEN's kernel
+  loader, `syscall(594, pid, "/data/GoldHEN/plugins/OribusDM.prx")`. The plugin
+  then owns `:8080` on the home screen **and** in every game, and closing the app
+  does not stop it.
 * **v1.0.31 full-speed engine (restored)** — the transport, scheduler and
   standby pool are byte-for-byte the v1.0.31 implementation: a **1 MiB** receive
   window, four pre-TLS standby sockets, a **2 s / 35%** cohort-median rotation,
@@ -67,12 +67,13 @@ GoldHEN's package installer already watches.
   **35% of the session peak for 10 s**), `/api/status`, the web card and the TV
   HUD show **“Fresh link will boost speed”** with a one-click **Refresh Link**
   action, before the transfer hard-stops.
-* **No-syscall PID discovery** — the v1.0.33–35 per-PID
-  `sceKernelGetProcessTitleId`/`sceKernelGetProcessName` enumeration is gone:
-  those calls fault on protected kernel PIDs and caused a startup CE-34878-0.
-  v1.0.36 checks procfs when mounted, then uses **`getppid()` directly** — an
-  app launched from the Home Screen is a direct child of `SceShellUI`, so the
-  parent PID *is* the target.
+* **No-syscall PID discovery + kernel injection** — the per-PID
+  `sceKernelGetProcessTitleId`/`GetProcessName` enumeration is gone (it faulted
+  on protected kernel PIDs and caused a startup CE-34878-0). Discovery is procfs
+  or **`getppid()` directly** (an app launched from the Home Screen is a child of
+  `SceShellUI`, so the parent PID *is* the target), and loading uses GoldHEN's
+  kernel **`sys_proc_prx_load`** (`syscall 594`) instead of `ptrace`/`PT_ATTACH`
+  (which returns `ENOSYS` on retail firmware).
 * **No symbol collisions, no relocation-time syscalls** — `OribusDM.prx` is
   built with `-fvisibility=hidden` plus a version script (only
   `module_start`/`module_stop` are exported), links `-Bsymbolic`, and has **no**
@@ -110,7 +111,7 @@ GoldHEN's package installer already watches.
 | Direct install | drag & drop a `.pkg`: BGFT/ShellCore streams it from the browser through a loopback Range relay into `/user/app` |
 | Background downloads | optional GoldHEN plugin (`OribusDM.prx`) runs the engine + `:8080` in `SceShellUI`/games; the same **128 MiB** async writer ceiling, allocated on demand |
 | Auto-install | the `.pkg` copies its bundled plugin to `/data/GoldHEN/plugins/OribusDM.prx` only when missing/byte-different, then idempotently ensures it is listed once under `[NPXS20001]`, `[SceShellUI]` and `[ShellUI]` and **removes** it from `[global]`/`[default]`, preserving every other line and writing a `.bak` |
-| Live injection | `sceKernelGetProcessName` scan (procfs fallback) → `PT_ATTACH` → remote `sceKernelMmap` → `sceKernelLoadStartModule` shellcode → `PT_DETACH`, with a flush-on-write breadcrumb per stage mirrored into `oribusdm.log` |
+| Live injection | procfs/`getppid()` discovery → GoldHEN kernel `sys_proc_prx_load` (`syscall 594, pid, path`) → loopback `:8080` verify, with the exact return value/errno and a flush-on-write breadcrumb per stage mirrored into `oribusdm.log` |
 | TV client mode | if the plugin already serves `127.0.0.1:8080`, the app polls `/api/status` and forwards controls instead of starting a second engine |
 | Remote controls | browser **Pause / Resume / Cancel** on every job card via `POST /api/{pause,resume,cancel}` |
 | Saved-file install | **Install** on any saved `.pkg` via `POST /api/install`; BGFT's `RegisterTaskByStorageEx` installs the existing file without a second copy |
@@ -702,13 +703,11 @@ every launch the app:
 
 `[NPXS20001]` is written **first** — it is the PS4 home screen (`SceShellUI`)
 matched by **Title ID** — followed by the `[SceShellUI]`/`[ShellUI]` keywords used
-by current and legacy GoldHEN builds. `[global]` is never used, because it loads
-the PRX into every retail game (`CUSA`/`PPSA`). `[default]` is added **only when
-the installed PRX carries the v1.0.31+ safety marker**
-(`ORIBUSDM_SAFE_PRX_v1.0.31+`, embedded by `src/prx_main.cpp`), so a GoldHEN
-build that dispatches only `[default]` still loads the plugin into `NPXS20001`
-while the strict guard returns `0` immediately in `ORBD00001` and games. An
-unmarked/older PRX is never registered under `[default]`.
+by current and legacy GoldHEN builds. **`[global]` and `[default]` are always
+purged**, including on a legacy plugins.ini: on retail OrbisOS
+`sceKernelGetProcessTitleId` returns an empty title, so GoldHEN's `[default]`
+dispatch injects the PRX into `ORBD00001` itself and crashes it with
+`CE-34878-0`. Only the three ShellUI sections remain.
 
 The PRX itself is hardened. It is built with `-fvisibility=hidden` **and** a
 version script (`tools/prx_exports.map`) that localises everything except
@@ -718,10 +717,13 @@ on `eboot.bin` or another host binary. There is **no**
 `__attribute__((constructor))`: calling libkernel or the filesystem from
 `.init_array` during dynamic-linker relocation is what crashed OrbisOS. The
 strict host guard is instead the **first statement of `module_start`**, before
-`.init_array`, `sceNet`, `sceSsl`, threads or any `/data/pkg` access. It allows
-**only** `SceShellUI`/`ShellUI`/`NPXS20001`; `ORBD00001`, any `CUSA`/`PPSA` game
-and every unknown process return `0` immediately, before the engine runtime is
-heap-allocated or the instance lock is touched.
+`.init_array`, `sceNet`, `sceSsl`, threads or any `/data/pkg` access. It uses
+**`getppid()`** as the decisive signal: `SceShellUI` (pid 38) is spawned directly
+by init (`getppid() == 1`), while `ORBD00001` and every game are its children
+(`getppid() > 1`). A load with `getppid() != 1`, or one whose name/title
+explicitly identifies `ORBD00001` or a `CUSA`/`PPSA` game, returns `0`
+immediately, before the engine runtime is heap-allocated or the instance lock is
+touched.
 
 ### Live SceShellUI injection (no reboot)
 
@@ -744,17 +746,13 @@ the running `SceShellUI` itself (`include/shellui_injector.hpp`):
    `(pid, name, titleId)` diagnostics are written to `.oribusdm_inject.log` and
    mirrored into `oribusdm.log`. `sysctl` returns `errno 78` (`ENOSYS`) on
    retail firmware, so it is not used.
-2. `PT_ATTACH` the process and wait for the stop.
-3. Resolve `sceKernelLoadStartModule` / `sceKernelMmap` and verify the bytes at
-   that address inside the target (re-deriving from the target's libkernel
-   mapping if the addresses differ).
-4. Call `sceKernelMmap(…, PROT_READ|WRITE|EXEC)` inside the target through a
-   breakpoint-guarded register frame, then write the 35-byte shellcode stub into
-   the new page.
-5. Run the stub: `sceKernelLoadStartModule("/data/GoldHEN/plugins/OribusDM.prx",
-   0, nullptr, 0, nullptr, nullptr)`, trap on its `int3`, restore every saved
-   register and `PT_DETACH`.
-6. Verify the result with a loopback `GET /api/status` on `127.0.0.1:8080`.
+2. Load the PRX with GoldHEN's kernel loader:
+   `syscall(594, pid, "/data/GoldHEN/plugins/OribusDM.prx")`
+   (`sys_proc_prx_load`). `ptrace`/`PT_ATTACH` is not used at all — it returns
+   `errno 78` (`ENOSYS`) on retail OrbisOS. The exact return value and `errno`
+   are written to the breadcrumb and the main log; a missing kernel patch fails
+   safely with `rc=-1` instead of crashing.
+3. Verify the result with a loopback `GET /api/status` on `127.0.0.1:8080`.
 
 Each stage writes one **flush-on-write** breadcrumb (`open` + `write` + `fsync` +
 `close`) to `/data/pkg/.oribusdm_inject.log`, and `module_start` adds its own
@@ -838,7 +836,7 @@ enough.
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.36.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.37.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -878,7 +876,7 @@ make distclean && make release
 
 `make release` produces `OribusDM.pkg`, the background plugin at
 `releases/OribusDM.prx`, and a versioned snapshot at
-`releases/OribusDM-v1.0.36.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.37.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -931,12 +929,13 @@ procfs `SceShellUI` PID scans, the fresh-link telemetry policy with its 35% /
 `.log` visibility versus non-log dotfile filtering), and the v1.0.34
 **full-speed / title-id** release (the restored v1.0.31 transport and scheduler
 parameters — 1 MiB window, four standbys, 2 s / 35%, 4 MiB bisection, 16 MiB
-tail racing — plus `NPXS20001`-first registration and the marker-gated
-`[default]` section), and the v1.0.35 **PID_MAX discovery** work and the v1.0.36 **crash-free
-`getppid_direct`** release (the removal of the `1..99999` title-id/name
-syscall loop, the `self=68`/`parent=38` direct-parent rule, the procfs
-directory fallback and the self/parent failure diagnostics) — builds and runs
-on a workstation under `-DORIBUS_HOST_BUILD`:
+tail racing — plus `NPXS20001`-first registration), the v1.0.36 **crash-free
+`getppid_direct`** release (the removal of the `1..99999` title-id/name syscall
+loop, the `self=68`/`parent=38` direct-parent rule, the procfs directory
+fallback and the self/parent failure diagnostics), and the v1.0.37
+**init-parent / kernel-load** release (`[default]`/`[global]` always purged, the
+`getppid() == 1` PRX guard, and the GoldHEN `sys_proc_prx_load` syscall 594) —
+builds and runs on a workstation under `-DORIBUS_HOST_BUILD`:
 
 ```bash
 /usr/bin/clang++ -std=c++17 -O1 -Iinclude -DORIBUS_HOST_BUILD \
@@ -945,8 +944,8 @@ on a workstation under `-DORIBUS_HOST_BUILD`:
 /tmp/oribus_host_test
 ```
 
-**1427 assertions across 54 host test groups.** Without an archive fixture the
-extraction group is skipped (1414 assertions); to run all of them, generate the
+**1416 assertions across 54 host test groups.** Without an archive fixture the
+extraction group is skipped (1403 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash
@@ -988,12 +987,12 @@ A clean run ends with `ALL CHECKS PASSED (0 failures)`.
 * **Requires a JB-enabled PS4** (GoldHEN or equivalent) to install and run.
 * **Background downloads require GoldHEN plugin loading.** The bundled PRX is
   auto-installed and registered under `[NPXS20001]`/`[SceShellUI]`/`[ShellUI]`.
-  With plugin loading enabled, **no reboot is needed**: the app injects the PRX
-  into the running `SceShellUI` on first launch (and again after an update). If
-  GoldHEN's `ptrace`/debug permissions are unavailable, the injection breadcrumb
-  says which stage was denied, the HUD shows it, and the next boot loads the
-  plugin through `plugins.ini` instead. The app and the plugin never run two
-  engines at once (single-instance lock).
+  With plugin loading enabled, **no reboot is needed**: the app loads the PRX
+  into the running `SceShellUI` on first launch (and again after an update) with
+  GoldHEN's kernel `sys_proc_prx_load` syscall. If the running GoldHEN build does
+  not export syscall 594, the breadcrumb records the exact `rc`/`errno`, the HUD
+  shows it, and the next boot loads the plugin through `plugins.ini` instead.
+  The app and the plugin never run two engines at once (single-instance lock).
 * **The plugin lives inside SceShellUI.** A game with an unusually tight memory
   budget can still evict it; downloads resume from their `.state` sidecars when
   the plugin or app starts again. The app never loads the plugin into a game or

@@ -15,7 +15,7 @@ namespace oribus {
 // Application metadata
 // ---------------------------------------------------------------------------
 constexpr const char *kAppName    = "OribusDM";
-constexpr const char *kAppVersion = "1.0.36";
+constexpr const char *kAppVersion = "1.0.37";
 constexpr const char *kTitleId    = "ORBD00001";
 
 // v1.0.25: the companion GoldHEN PRX is built from the same engine/web sources
