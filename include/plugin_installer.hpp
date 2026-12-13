@@ -5,9 +5,10 @@
  * The .pkg carries the plugin at /app0/assets/OribusDM.prx. On every launch the
  * application compares that bundled copy against
  * /data/GoldHEN/plugins/OribusDM.prx and copies it only when it is missing or
- * byte-different, then ensures the plugin is listed exactly once under
- * [SceShellUI] in /data/GoldHEN/plugins.ini and removes any stale [default]
- * entry so GoldHEN never injects the PRX into games or the .pkg app.
+ * byte-different, then ensures the plugin is listed exactly once under BOTH
+ * [SceShellUI] and [ShellUI] in /data/GoldHEN/plugins.ini (GoldHEN releases
+ * differ in which name they use) and removes any stale [default] entry so the
+ * PRX is never injected into games or the .pkg app.
  *
  * All helpers are header-only and parameterised by path so the host test suite
  * can exercise the byte-diff and INI idempotency rules without touching /data.
@@ -141,6 +142,7 @@ inline bool plugins_ini_is_section(const std::string &line, const std::string &n
 // OribusDM .pkg app itself. The background PRX must only ever load into
 // SceShellUI, so the target section is explicit and [default] is purged.
 constexpr const char *kGoldhenPluginSection = "SceShellUI";
+constexpr const char *kGoldhenPluginSectionLegacy = "ShellUI";
 constexpr const char *kGoldhenDefaultSection = "default";
 
 // Ensure `entry` appears exactly once under `target_section` while removing
@@ -253,6 +255,17 @@ inline std::string ensure_plugins_ini_entry(
     return result;
 }
 
+// GoldHEN releases disagree on the section spelling, so write both. Each
+// pass also strips [default], which keeps the migration idempotent.
+inline std::string ensure_plugins_ini_entry_both(const std::string &content,
+                                                  const std::string &entry)
+{
+    std::string updated = ensure_plugins_ini_entry(content, entry);
+    updated = ensure_plugins_ini_entry(updated, entry, kGoldhenPluginSectionLegacy,
+                                       kGoldhenDefaultSection);
+    return updated;
+}
+
 struct PluginInstallResult
 {
     bool ok = false;
@@ -341,11 +354,11 @@ inline PluginInstallResult install_background_plugin_at(const std::string &sourc
         result.up_to_date = true;
     }
 
-    // plugins.ini: inject once under [SceShellUI], purge [default], and
-    // preserve every other line.
+    // plugins.ini: inject once under both ShellUI section spellings, purge
+    // [default], and preserve every other line.
     std::string ini_content;
     const bool ini_exists = read_text_file(ini, ini_content);
-    const std::string updated = ensure_plugins_ini_entry(ini_content, destination);
+    const std::string updated = ensure_plugins_ini_entry_both(ini_content, destination);
 
     if (updated != ini_content)
     {

@@ -10,6 +10,7 @@
 #include "job_locks.hpp"
 #include "oribus.hpp"
 #include "plugin_installer.hpp"
+#include "prx_status.hpp"
 #include "single_instance.hpp"
 #include "storage_display.hpp"
 #include "system_service.hpp"
@@ -214,6 +215,7 @@ private:
     void submit_hot_refresh(const std::string &url, uint64_t job_id);
     void submit_typed_url();
     void install_background_plugin_action();
+    void refresh_plugin_status_from_log(bool force = false);
 
     // Background-plugin client mode / fallback.
     bool probe_background_plugin();
@@ -285,6 +287,10 @@ private:
     bool plugin_installed_ = false;
     bool plugin_reboot_required_ = false;
     std::string plugin_status_;
+    std::string plugin_hud_text_;
+    PrxStatusInfo prx_status_;
+    bool prx_status_known_ = false;
+    uint64_t prx_status_at_ = 0;
     SingleInstanceLock instance_lock_;
     TvHttpClient tv_client_;
     TvStatus tv_status_;
@@ -455,6 +461,8 @@ bool Application::initialise()
         engine_ok = start_standalone_engine();
     }
     (void)engine_ok;
+
+    refresh_plugin_status_from_log(true);
 
     boot_log_note("WebPasteServer::start -> %d (%s)", web_running_ ? 1 : 0,
                   web_running_ ? "listening" : (web_error_.empty() ? "skipped" : web_error_.c_str()));
@@ -685,6 +693,7 @@ void Application::install_background_plugin_action()
     plugin_status_ = background_plugin_status_text(client_mode_, plugin_installed_,
                                                    plugin_reboot_required_);
 
+    refresh_plugin_status_from_log(true);
     status_message_ = plugin_status_;
     if (!result.detail.empty())
         status_message_ += " - " + result.detail;
@@ -693,6 +702,29 @@ void Application::install_background_plugin_action()
     boot_log_note("manual plugin install -> ok=%d copied=%d (%s)", result.ok ? 1 : 0,
                   result.copied ? 1 : 0, result.detail.c_str());
     notify(plugin_status_);
+}
+
+void Application::refresh_plugin_status_from_log(bool force)
+{
+    const uint64_t now = now_ms();
+    if (!force && now - prx_status_at_ < 2000)
+        return;
+    prx_status_at_ = now;
+
+    std::string text;
+    if (!read_text_file(kPrxStatusPath, text) || !parse_prx_status_line(text, prx_status_))
+    {
+        prx_status_ = PrxStatusInfo();
+        prx_status_known_ = false;
+    }
+    else
+    {
+        prx_status_known_ = true;
+    }
+
+    plugin_hud_text_ = prx_status_hud_text(client_mode_, plugin_installed_,
+                                           plugin_reboot_required_, prx_status_known_,
+                                           prx_status_);
 }
 
 std::string Application::current_target() const
@@ -1875,10 +1907,12 @@ void Application::render_side_panel()
                                                       : theme::TextFaint;
     y += 16;
     ui_.text_clipped(x, y, 1, stat_width, plugin_color,
-                     plugin_status_.empty()
-                         ? background_plugin_status_text(client_mode_, plugin_installed_,
-                                                         plugin_reboot_required_)
-                         : plugin_status_);
+                     !plugin_hud_text_.empty()
+                         ? plugin_hud_text_
+                         : (plugin_status_.empty()
+                                ? background_plugin_status_text(client_mode_, plugin_installed_,
+                                                                plugin_reboot_required_)
+                                : plugin_status_));
     y += 24;
 
     ui_.rect(x, y, stat_width, 1, theme::Line);
@@ -2557,6 +2591,7 @@ int Application::run()
             // Cheap no-op once the splash is gone; retries after a transient
             // HideSplashScreen failure otherwise.
             reveal_dashboard();
+            refresh_plugin_status_from_log();
 
             if (client_mode_)
             {

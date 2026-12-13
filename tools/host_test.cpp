@@ -30,6 +30,7 @@
 #include "pkg_header.hpp"
 #include "plugin_installer.hpp"
 #include "prx_guard.hpp"
+#include "prx_status.hpp"
 #include "ps4_statfs.hpp"
 #include "range_scheduler.hpp"
 #include "single_instance.hpp"
@@ -3537,8 +3538,9 @@ void test_plugin_installer()
 
     std::string ini_content;
     check(read_text_file(ini, ini_content), "plugins.ini was created");
-    check(ini_content == std::string("[SceShellUI]\n") + destination + "\n",
-          "plugins.ini lists the plugin once under [SceShellUI]");
+    check(ini_content == std::string("[SceShellUI]\n") + destination + "\n[ShellUI]\n" +
+                              destination + "\n",
+          "plugins.ini lists the plugin once under [SceShellUI] and [ShellUI]");
     check(ini_content.find("[default]") == std::string::npos,
           "fresh plugins.ini has no [default] section");
 
@@ -3600,46 +3602,53 @@ void test_plugin_installer()
     // has the correct entry. The game-section copy is unrelated and stays.
     const std::string stale_default =
         "[default]\n" + entry + "\n[game]\n" + entry + "\n[SceShellUI]\n" + entry + "\n";
-    const std::string migrated = ensure_plugins_ini_entry(stale_default, entry);
+    const std::string migrated = ensure_plugins_ini_entry_both(stale_default, entry);
     check(section_has_entry(migrated, "SceShellUI", entry),
           "stale [default] plugin migrates under [SceShellUI]");
+    check(section_has_entry(migrated, "ShellUI", entry),
+          "stale [default] plugin also registers under [ShellUI]");
     check(!section_has_entry(migrated, "default", entry),
           "stale [default] plugin line is removed");
     check(section_has_entry(migrated, "game", entry),
           "a game-specific entry is left untouched");
-    check(count_occurrences(migrated) == 2,
-          "only default removal happened; other sections preserved");
-    check(ensure_plugins_ini_entry(migrated, entry) == migrated,
+    check(count_occurrences(migrated) == 3,
+          "both ShellUI sections plus the game entry remain");
+    check(ensure_plugins_ini_entry_both(migrated, entry) == migrated,
           "[SceShellUI] migration is idempotent");
 
     // A file with only [default] is moved to a new [SceShellUI] section.
     const std::string default_only = "[default]\n" + entry + "\n";
-    const std::string default_migrated = ensure_plugins_ini_entry(default_only, entry);
-    check(default_migrated == std::string("[default]\n[SceShellUI]\n") + entry + "\n",
-          "default-only file gets a [SceShellUI] section and loses the old line");
+    const std::string default_migrated = ensure_plugins_ini_entry_both(default_only, entry);
+    check(default_migrated == std::string("[default]\n[SceShellUI]\n") + entry +
+                                  "\n[ShellUI]\n" + entry + "\n",
+          "default-only file gets both ShellUI sections and loses the old line");
 
     // Duplicate entries in the target section collapse to one.
     const std::string target_dupes = "[SceShellUI]\n" + entry + "\n" + entry + "\n";
-    const std::string target_deduped = ensure_plugins_ini_entry(target_dupes, entry);
-    check(count_occurrences(target_deduped) == 1,
-          "duplicate [SceShellUI] entries collapse to one");
-    check(target_deduped == std::string("[SceShellUI]\n") + entry + "\n",
-          "duplicate cleanup preserves the target section");
+    const std::string target_deduped = ensure_plugins_ini_entry_both(target_dupes, entry);
+    check(count_occurrences(target_deduped) == 2,
+          "duplicate [SceShellUI] entries collapse to one per section");
+    check(target_deduped == std::string("[SceShellUI]\n") + entry +
+                                  "\n[ShellUI]\n" + entry + "\n",
+          "duplicate cleanup preserves both target sections");
 
     const std::string with_other = "[game]\nfoo.prx\n";
-    const std::string injected = ensure_plugins_ini_entry(with_other, entry);
+    const std::string injected = ensure_plugins_ini_entry_both(with_other, entry);
     check(injected.find("[game]\nfoo.prx\n") == 0,
           "existing sections survive injection");
-    check(injected.find(std::string("[SceShellUI]\n") + entry + "\n") != std::string::npos,
+    check(section_has_entry(injected, "SceShellUI", entry),
           "missing [SceShellUI] section is appended with the plugin");
+    check(section_has_entry(injected, "ShellUI", entry),
+          "missing [ShellUI] section is appended with the plugin");
 
     const std::string crlf = "[default]\r\n" + entry + "\r\n";
-    const std::string normalised = ensure_plugins_ini_entry(crlf, entry);
-    check(normalised == std::string("[default]\n[SceShellUI]\n") + entry + "\n",
-          "CRLF plugins.ini is normalised and migrated");
+    const std::string normalised = ensure_plugins_ini_entry_both(crlf, entry);
+    check(normalised == std::string("[default]\n[SceShellUI]\n") + entry +
+                              "\n[ShellUI]\n" + entry + "\n",
+          "CRLF plugins.ini is normalised and migrated to both sections");
 
     const std::string comments = "; keep me\n[default]\n" + entry + "\n# note\nother.prx  --flag\n[game]\n";
-    const std::string commented = ensure_plugins_ini_entry(comments, entry);
+    const std::string commented = ensure_plugins_ini_entry_both(comments, entry);
     check(commented.find("; keep me\n") == 0, "leading comments are preserved");
     check(commented.find("# note\n") != std::string::npos, "inline comments are preserved");
     check(commented.find("other.prx  --flag\n") != std::string::npos,
@@ -3648,7 +3657,10 @@ void test_plugin_installer()
           "commented default entry is removed");
     check(section_has_entry(commented, "SceShellUI", entry),
           "commented file still targets [SceShellUI]");
-    check(count_occurrences(commented) == 1, "commented migration leaves one plugin line");
+    check(section_has_entry(commented, "ShellUI", entry),
+          "commented file also targets [ShellUI]");
+    check(count_occurrences(commented) == 2,
+          "commented migration leaves one plugin line per ShellUI section");
 
     check(background_plugin_status_text(true, true, false) == "Background Plugin: Active",
           "active plugin status line");
@@ -3675,12 +3687,22 @@ void test_prx_host_guard()
           "SceShellUI process name is allowed");
     check(verdict("SceShellUI", "NPXS20001") == PrxHostVerdict::AllowShellUI,
           "SceShellUI with the ShellUI title id is allowed");
+    check(verdict("ShellUI", "") == PrxHostVerdict::AllowShellUI,
+          "legacy ShellUI process name is allowed");
     check(verdict("", "NPXS20001") == PrxHostVerdict::AllowShellUI,
           "the ShellUI title id alone is allowed");
     check(verdict("eboot.bin", "NPXS20001") == PrxHostVerdict::AllowShellUI,
           "ambiguous eboot.bin plus the ShellUI title id is allowed");
     check(verdict("sceshellui", "npxs20001") == PrxHostVerdict::AllowShellUI,
           "the guard is case-insensitive");
+    check(verdict("eboot.bin", "") == PrxHostVerdict::AllowShellUI,
+          "an unreadable title in a system context is allowed");
+    check(verdict("", "") == PrxHostVerdict::AllowShellUI,
+          "an unidentifiable system context is allowed");
+    check(verdict("SceShellCore", "") == PrxHostVerdict::AllowShellUI,
+          "a system process without a title is allowed");
+    check(verdict("NPXS20001", "") == PrxHostVerdict::AllowShellUI,
+          "the NPXS prefix in the process name is allowed");
 
     check(verdict("OribusDM", "ORBD00001") == PrxHostVerdict::RejectOribusApp,
           "the OribusDM app is refused by name and title");
@@ -3690,20 +3712,21 @@ void test_prx_host_guard()
           "ORBD00001 alone is refused");
     check(verdict("SceShellUI", "ORBD00001") == PrxHostVerdict::RejectOribusApp,
           "conflicting ShellUI/ORBD evidence is refused");
+    check(verdict("ORBD00001", "") == PrxHostVerdict::RejectOribusApp,
+          "ORBD00001 in the process name is refused");
 
     check(verdict("CUSA12345", "CUSA12345") == PrxHostVerdict::RejectGame,
-          "a game title id is refused");
+          "a CUSA game title id is refused");
     check(verdict("eboot.bin", "CUSA12345") == PrxHostVerdict::RejectGame,
-          "a game process is refused even without a recognizable name");
-    check(verdict("SceShellCore", "") == PrxHostVerdict::RejectGame,
-          "non-SceShellUI system processes are refused");
+          "a CUSA game is refused even with an ambiguous name");
+    check(verdict("PPSA00001", "") == PrxHostVerdict::RejectGame,
+          "a PPSA game process name is refused");
+    check(verdict("", "PPSA00001") == PrxHostVerdict::RejectGame,
+          "a PPSA game title id is refused");
     check(verdict("SceShellUI", "CUSA12345") == PrxHostVerdict::RejectGame,
           "a game title under a ShellUI-looking name is refused");
-
-    check(verdict("", "") == PrxHostVerdict::RejectUnknown,
-          "an unidentifiable host is refused");
-    check(verdict("eboot.bin", "") == PrxHostVerdict::RejectUnknown,
-          "eboot.bin alone is not enough to assume ShellUI");
+    check(verdict("", "ABCD00000") == PrxHostVerdict::RejectGame,
+          "an unknown non-NPXS title is refused");
 
     check(std::string(prx_host_verdict_text(PrxHostVerdict::AllowShellUI)) ==
               "host is SceShellUI",
@@ -3714,6 +3737,86 @@ void test_prx_host_guard()
     check(std::string(prx_host_verdict_text(PrxHostVerdict::RejectGame)).find("game") !=
               std::string::npos,
           "game rejection explains itself");
+    check(std::string(prx_host_verdict_token(PrxHostVerdict::AllowShellUI)) == "allow-shellui",
+          "allow verdict token");
+    check(std::string(prx_host_verdict_token(PrxHostVerdict::RejectOribusApp)) ==
+              "reject-oribus",
+          "Oribus rejection token");
+    check(std::string(prx_host_verdict_token(PrxHostVerdict::RejectGame)) == "reject-game",
+          "game rejection token");
+}
+
+void test_prx_status_report()
+{
+    printf("[prx-status]\n");
+
+    PrxStatusInfo info;
+    info.version = "1.0.28";
+    info.process_name = "SceShellUI";
+    info.title_id = "NPXS20001";
+    info.verdict = prx_host_verdict_token(PrxHostVerdict::AllowShellUI);
+    info.pid = 1234;
+    info.server_running = true;
+
+    const std::string line = format_prx_status_line(info);
+    check(line.find("process=SceShellUI") != std::string::npos,
+          "status line records the process");
+    check(line.find("title=NPXS20001") != std::string::npos,
+          "status line records the title id");
+    check(line.find("verdict=allow-shellui") != std::string::npos,
+          "status line records the verdict");
+    check(line.find("pid=1234") != std::string::npos,
+          "status line records the process id");
+    check(line.find("server=running") != std::string::npos,
+          "status line records the server state");
+
+    PrxStatusInfo parsed;
+    check(parse_prx_status_line(line, parsed), "status line parses");
+    check(parsed.process_name == "SceShellUI" && parsed.title_id == "NPXS20001",
+          "status parse keeps process/title");
+    check(parsed.verdict == "allow-shellui" && parsed.pid == 1234 && parsed.server_running,
+          "status parse keeps verdict/pid/server");
+
+    const std::string root = "/tmp/oribus_prx_status_test";
+    if (system(("rm -rf " + root).c_str()) != 0)
+        printf("    (cleanup warning)\n");
+    check(make_dirs(root), "prx status test directory created");
+    const std::string path = root + "/.oribusdm_prx.log";
+    check(write_prx_status_line(path, info), "status line writes");
+    std::string on_disk;
+    check(read_text_file(path, on_disk) && parse_prx_status_line(on_disk, parsed),
+          "status line reads back from disk");
+    check(parsed.server_running, "written status reports the running server");
+
+    check(prx_status_hud_detail(info) == "SceShellUI, :8080",
+          "HUD detail prefers the process name");
+    info.process_name = "eboot.bin";
+    check(prx_status_hud_detail(info) == "NPXS20001, :8080",
+          "HUD detail falls back to the title for eboot.bin");
+    info.title_id.clear();
+    info.server_running = false;
+    check(prx_status_hud_detail(info) == "unknown, no :8080",
+          "HUD detail handles an unknown host");
+
+    PrxStatusInfo running;
+    running.process_name = "SceShellUI";
+    running.server_running = true;
+    check(prx_status_hud_text(true, true, false, true, running) ==
+              "Background Plugin: Active - SceShellUI, :8080",
+          "active HUD line includes process and :8080");
+    check(prx_status_hud_text(false, true, false, true, running) ==
+              "Background Plugin: :8080 in log (probe failed)",
+          "inactive HUD line reports a running log with a failed probe");
+    check(prx_status_hud_text(false, true, true, false, PrxStatusInfo{}) ==
+              "Installed (reboot once to enable)",
+          "HUD line keeps the reboot status without a log");
+    check(prx_status_hud_text(false, false, false, false, PrxStatusInfo{}) ==
+              "Background Plugin: Not installed",
+          "HUD line reports a missing plugin");
+    running.server_running = false;
+    check(prx_status_hud_text(false, true, false, true, running) ==
+              "Installed (last PRX: SceShellUI, no :8080)",
+          "inactive HUD line includes the last PRX state");
 }
 
 void test_single_instance()
@@ -4100,6 +4203,7 @@ int main(int argc, char **argv)
     test_control_api();
     test_plugin_installer();
     test_prx_host_guard();
+    test_prx_status_report();
     test_single_instance();
     test_tv_client();
     test_install_api();

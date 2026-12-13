@@ -40,7 +40,10 @@ inline bool prx_host_equals_ci(const std::string &left, const std::string &right
 
 inline bool prx_host_name_is_shellui(const std::string &name)
 {
-    return contains_ci(name, "sceshellui") || contains_ci(name, "npxs20001");
+    // Different GoldHEN builds/processes report "SceShellUI", "ShellUI", or the
+    // ShellUI app title NPXS20001. All three are the system UI process.
+    return contains_ci(name, "sceshellui") || contains_ci(name, "shellui") ||
+           contains_ci(name, "npxs");
 }
 
 inline bool prx_host_name_is_oribus(const std::string &name)
@@ -48,45 +51,63 @@ inline bool prx_host_name_is_oribus(const std::string &name)
     return contains_ci(name, "oribusdm") || contains_ci(name, "orbd00001");
 }
 
-// Decide whether this process is allowed to run the download engine. The
-// OribusDM app and any game win over a mistaken ShellUI-looking name: refusing
-// is always safer than starting a second engine in a title process.
+inline bool prx_host_title_is_game(const std::string &title)
+{
+    // PS4 game/application title IDs. ShellUI itself is NPXS20001; the OribusDM
+    // app is ORBD00001 and is handled separately.
+    return starts_with_ci(title, "CUSA") || starts_with_ci(title, "PPSA");
+}
+
+inline bool prx_host_name_is_game(const std::string &name)
+{
+    return contains_ci(name, "CUSA") || contains_ci(name, "PPSA");
+}
+
+// Decide whether this process may run the download engine.
+//
+// GoldHEN's plugin sections are not perfectly uniform across releases, and
+// /app0/sce_sys/param.sfo is not always readable inside SceShellUI. The guard
+// therefore blocks only what is unambiguously wrong:
+//   * ORBD00001 / OribusDM          -> the .pkg app itself
+//   * CUSA* / PPSA*                 -> retail game/application processes
+// Everything that identifies as ShellUI (SceShellUI, ShellUI, NPXS*) is
+// allowed, and an absent or unidentifiable system context is allowed as
+// well so a legitimate ShellUI load is never rejected by a missing SFO.
+// (A stale [default] injection is already prevented by plugins.ini.)
 inline PrxHostVerdict classify_prx_host(const PrxHostIdentity &identity)
 {
     const std::string name = trim(identity.process_name);
     const std::string title = trim(identity.title_id);
 
-    const bool name_shell = prx_host_name_is_shellui(name);
-    const bool name_oribus = prx_host_name_is_oribus(name);
-    const bool title_oribus = !title.empty() && prx_host_equals_ci(title, kTitleId);
-    const bool title_shell = prx_host_equals_ci(title, "NPXS20001");
-
-    if (name_oribus || title_oribus)
+    if (prx_host_name_is_oribus(name) || prx_host_equals_ci(title, kTitleId))
         return PrxHostVerdict::RejectOribusApp;
 
-    if (name_shell)
-    {
-        // Conflicting evidence (e.g. a game named over SceShellUI) is refused.
-        if (!title.empty() && !title_shell)
-            return PrxHostVerdict::RejectGame;
-        return PrxHostVerdict::AllowShellUI;
-    }
-
-    if (title_shell)
-        return PrxHostVerdict::AllowShellUI;
-
-    if (!title.empty())
+    if (prx_host_name_is_game(name) || prx_host_title_is_game(title))
         return PrxHostVerdict::RejectGame;
 
-    if (!name.empty())
-    {
-        // "eboot.bin" alone cannot identify the host; do not guess.
-        if (prx_host_equals_ci(name, "eboot.bin"))
-            return PrxHostVerdict::RejectUnknown;
-        return PrxHostVerdict::RejectGame;
-    }
+    if (prx_host_name_is_shellui(name) || starts_with_ci(title, "NPXS"))
+        return PrxHostVerdict::AllowShellUI;
 
-    return PrxHostVerdict::RejectUnknown;
+    // No readable title (or a generic eboot.bin/unknown name) is a system UI
+    // context, not something we can classify as a game. Allow it; the ini
+    // section already limits where GoldHEN injects this PRX.
+    if (title.empty())
+        return PrxHostVerdict::AllowShellUI;
+
+    // A non-empty title that is neither NPXS nor a blocked game: refuse.
+    return PrxHostVerdict::RejectGame;
+}
+
+inline const char *prx_host_verdict_token(PrxHostVerdict verdict)
+{
+    switch (verdict)
+    {
+    case PrxHostVerdict::AllowShellUI:    return "allow-shellui";
+    case PrxHostVerdict::RejectOribusApp: return "reject-oribus";
+    case PrxHostVerdict::RejectGame:      return "reject-game";
+    case PrxHostVerdict::RejectUnknown:   return "reject-unknown";
+    }
+    return "reject-unknown";
 }
 
 inline const char *prx_host_verdict_text(PrxHostVerdict verdict)

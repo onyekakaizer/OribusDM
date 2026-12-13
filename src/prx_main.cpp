@@ -19,6 +19,7 @@
 #include "oribus.hpp"
 #include "pkg_header.hpp"
 #include "prx_guard.hpp"
+#include "prx_status.hpp"
 #include "ps4_modules.hpp"
 #include "single_instance.hpp"
 #include "web_paste_server.hpp"
@@ -87,8 +88,9 @@ void plugin_notify(const char *message)
 // Read the host identity without trusting any single source:
 //   - getprogname() identifies the loaded program when libc knows it;
 //   - /app0/sce_sys/param.sfo TITLE_ID identifies the app mounted as app0.
-// SceShellUI runs as NPXS20001; ORBD00001 means the .pkg app; anything else
-// with a title id is a game. Unknown hosts are refused rather than guessed.
+// SceShellUI runs as NPXS20001; ORBD00001 means the .pkg app; CUSA/PPSA means a
+// game. A missing title is a system context and is allowed so an unreadable
+// param.sfo can never reject a legitimate ShellUI load.
 PrxHostIdentity read_host_identity()
 {
     PrxHostIdentity identity;
@@ -112,15 +114,48 @@ PrxHostIdentity read_host_identity()
     return identity;
 }
 
-PrxHostVerdict evaluate_host_guard()
+PrxHostVerdict evaluate_host_guard(PrxHostIdentity &identity)
 {
-    const PrxHostIdentity identity = read_host_identity();
+    identity = read_host_identity();
     const PrxHostVerdict verdict = classify_prx_host(identity);
 
     boot_log_note("host guard: process='%s' title='%s' -> %s",
                   identity.process_name.c_str(), identity.title_id.c_str(),
                   prx_host_verdict_text(verdict));
     return verdict;
+}
+
+// Single overwrite-only diagnostic line consumed by the .pkg app's TV HUD.
+void write_prx_status(const PrxHostIdentity &identity, PrxHostVerdict verdict,
+                      bool server_running)
+{
+    PrxStatusInfo info;
+    info.version = kAppVersion;
+    info.process_name = identity.process_name;
+    info.title_id = identity.title_id;
+    info.verdict = prx_host_verdict_token(verdict);
+    info.pid = static_cast<int>(getpid());
+    info.server_running = server_running;
+
+    // A second load (e.g. both ShellUI section spellings) or a stray game/app
+    // injection must not overwrite a live ShellUI status with "not-started".
+    if (!server_running)
+    {
+        std::string existing_text;
+        PrxStatusInfo existing;
+        if (read_text_file(kPrxStatusPath, existing_text) &&
+            parse_prx_status_line(existing_text, existing) &&
+            existing.server_running && existing.pid == static_cast<int>(getpid()))
+        {
+            boot_log_note("keeping the live PRX status line; not overwriting");
+            return;
+        }
+    }
+
+    const std::string line = format_prx_status_line(info);
+    if (!write_prx_status_line(kPrxStatusPath, info))
+        boot_log_note("could not write %s", kPrxStatusPath);
+    boot_log_note("prx status: %s", line.c_str());
 }
 
 bool resolve_sysutil_notification()
@@ -363,9 +398,11 @@ __attribute__((visibility("default"))) int32_t module_start(size_t argc, const v
 
     // Never let a [default] misconfiguration start a second engine inside the
     // OribusDM .pkg app or a game process.
-    const PrxHostVerdict host_verdict = evaluate_host_guard();
+    PrxHostIdentity host_identity;
+    const PrxHostVerdict host_verdict = evaluate_host_guard(host_identity);
     if (host_verdict != PrxHostVerdict::AllowShellUI)
     {
+        write_prx_status(host_identity, host_verdict, false);
         boot_log_note("module_start aborted: %s",
                       prx_host_verdict_text(host_verdict));
         return 0;
@@ -373,7 +410,10 @@ __attribute__((visibility("default"))) int32_t module_start(size_t argc, const v
 
     resolve_sysutil_notification();
 
-    if (!start_runtime())
+    const bool server_started = start_runtime();
+    write_prx_status(host_identity, host_verdict, server_started);
+
+    if (!server_started)
     {
         boot_log_note("plugin runtime did not start; module idle");
         return 0;
