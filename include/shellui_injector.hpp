@@ -30,7 +30,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
 #include <string>
 #include <vector>
 
@@ -51,10 +50,6 @@
 #include <sys/wait.h>
 
 #include <orbis/libkernel.h>
-
-// `sceKernelGetProcessName` is exported by OrbisOS libkernel but some SDK
-// headers omit it, so the injector declares the ABI it resolves at runtime.
-extern "C" int32_t sceKernelGetProcessName(int32_t pid, char *name);
 #endif // !ORIBUS_HOST_BUILD
 
 namespace oribus {
@@ -63,19 +58,21 @@ constexpr const char *kShelluiProcessName = "SceShellUI";
 constexpr const char *kShelluiLegacyProcessName = "ShellUI";
 constexpr const char *kInjectedPrxPath = "/data/GoldHEN/plugins/OribusDM.prx";
 
-// OrbisOS PID discovery. sysctl(KERN_PROC_PROC) is not implemented on retail
-// firmware (errno 78 / ENOSYS), so the native path is
-// sceKernelGetProcessTitleId/sceKernelGetProcessName, resolved from libkernel
-// at runtime. v1.0.35 scans the full FreeBSD/OrbisOS PID_MAX range: SceShellUI
-// routinely runs at a PID well above 4096 (e.g. 18420).
-constexpr int kShelluiScanMaxPid = 99999;
+// OrbisOS PID discovery, v1.0.36.
+//
+// The v1.0.35 approach (calling sceKernelGetProcessTitleId /
+// sceKernelGetProcessName for every PID in 1..99999) crashes at startup with
+// CE-34878-0: the export faults on protected kernel/system PIDs, and even for
+// our own process it can return empty strings. It is removed completely.
+//
+// On retail OrbisOS every application launched from the Home Screen is a
+// direct child of SceShellUI (self=68, parent=38), so getppid() IS the exact
+// SceShellUI PID. Procfs is consulted first when it is mounted; otherwise the
+// parent PID is used directly, with no per-PID syscall loop at all.
+constexpr int kShelluiUnusableParentPid = 1;
 
-// The failure diagnostic keeps at most this many (pid, title, name) entries.
+// A failure diagnostic keeps at most this many entries.
 constexpr size_t kShelluiDiagnosticCandidates = 25;
-
-// The process name buffer used by sceKernelGetProcessName (the firmware writes
-// at most 32 bytes); a larger buffer keeps the ABI safe across firmwares.
-constexpr size_t kShelluiProcessNameBytes = 64;
 
 // A tight x86-64 stub: set the six integer arguments, load
 // sceKernelLoadStartModule and trap after it returns.
@@ -130,9 +127,9 @@ inline bool shellui_process_is_shellui(const std::string &name)
            shellui_equals_ci(name, "NPXS20001");
 }
 
-// v1.0.34: on OrbisOS SceShellUI reports the process name "eboot.bin" and the
-// Title ID NPXS20001, so the Title ID is the authoritative identity. Both are
-// resolved per PID (sceKernelGetProcessName + sceKernelGetProcessTitleId).
+// On OrbisOS SceShellUI reports the process name "eboot.bin" and the Title ID
+// NPXS20001. The identity type is still used for procfs matching and for the
+// self/parent failure diagnostics; v1.0.36 no longer queries it per PID.
 struct ShelluiProcessInfo
 {
     int pid = 0;
@@ -146,46 +143,6 @@ inline bool shellui_identity_is_shellui(const ShelluiProcessInfo &info)
 {
     return shellui_process_is_shellui(info.name) ||
            shellui_equals_ci(trim(info.title_id), kShelluiTitleId);
-}
-
-// A resolver seam so the scanner is testable without a console.
-using ShelluiProcessLookup = std::function<ShelluiProcessInfo(int)>;
-
-struct ShelluiPidScan
-{
-    int pid = -1;
-    // Every non-empty identity seen during the scan (bounded), for diagnostics
-    // when nothing matched.
-    std::vector<ShelluiProcessInfo> candidates;
-};
-
-// Scan `1..max_pid` for Title ID NPXS20001 or a ShellUI process name. When
-// `scan` is provided it also collects the discovered identities for logging.
-inline int scan_pids_for_shellui(const ShelluiProcessLookup &lookup, int max_pid,
-                                 ShelluiPidScan *scan = nullptr,
-                                 size_t max_candidates = 32)
-{
-    if (scan != nullptr)
-        scan->pid = -1;
-
-    if (!lookup || max_pid <= 0)
-        return -1;
-
-    for (int pid = 1; pid <= max_pid; ++pid)
-    {
-        ShelluiProcessInfo info = lookup(pid);
-        info.pid = pid;
-        if (!info.empty() && scan != nullptr && scan->candidates.size() < max_candidates)
-            scan->candidates.push_back(info);
-
-        if (shellui_identity_is_shellui(info))
-        {
-            if (scan != nullptr)
-                scan->pid = pid;
-            return pid;
-        }
-    }
-    return -1;
 }
 
 // "34:eboot.bin:NPXS20001, 1:SceSysCore:-" for the failure breadcrumb.
@@ -205,22 +162,19 @@ inline std::string format_shellui_candidates(const std::vector<ShelluiProcessInf
     return text;
 }
 
-// v1.0.35 fast path: apps launched from the Home Screen are spawned directly by
-// SceShellUI, so the parent process is usually the target. Returns the parent
-// pid when its identity is NPXS20001/SceShellUI, otherwise -1.
-inline int shellui_fast_path_parent(int parent_pid, const ShelluiProcessInfo &parent)
+// v1.0.36 direct-parent rule: an app launched from the Home Screen is a direct
+// child of SceShellUI, so a sane parent PID is accepted without any per-PID
+// identity syscall (those fault on protected PIDs). PID 1 (init) and our own
+// PID are never SceShellUI.
+inline bool shellui_getppid_is_usable(int self_pid, int parent_pid)
 {
-    if (parent_pid <= 0)
-        return -1;
-    return shellui_identity_is_shellui(parent) ? parent_pid : -1;
+    return parent_pid > kShelluiUnusableParentPid && parent_pid != self_pid;
 }
 
-// Ordered, de-duplicated diagnostic list for a failed lookup: self and parent
-// first (the requirement explicitly wants getpid()/getppid() visible), then the
-// identities discovered by the scan, capped at `max_entries`.
+// Ordered, de-duplicated diagnostic list for a failed lookup: self and parent,
+// capped at `max_entries`.
 inline std::vector<ShelluiProcessInfo> build_shellui_diagnostics(
     const ShelluiProcessInfo &self, const ShelluiProcessInfo &parent,
-    const std::vector<ShelluiProcessInfo> &scanned,
     size_t max_entries = kShelluiDiagnosticCandidates)
 {
     std::vector<ShelluiProcessInfo> result;
@@ -238,9 +192,6 @@ inline std::vector<ShelluiProcessInfo> build_shellui_diagnostics(
 
     push_unique(self);
     push_unique(parent);
-    for (const ShelluiProcessInfo &candidate : scanned)
-        push_unique(candidate);
-
     return result;
 }
 
@@ -478,8 +429,7 @@ public:
 
     const ShelluiInjectionResult &result() const { return result_; }
     const std::string &log_path() const { return log_path_; }
-    // How find_pid located SceShellUI ("getppid", "sceKernelGetProcessTitleId",
-    // "sceKernelGetProcessName" or "procfs:...").
+    // How find_pid located SceShellUI ("getppid_direct" or "procfs:...").
     const std::string &discovery_method() const { return discovery_method_; }
 
     ShelluiInjectionResult inject(const std::string &prx_path)
@@ -623,208 +573,15 @@ private:
     }
 
     // --- stages -------------------------------------------------------
-    // v1.0.34: resolve the OrbisOS process identity exports from the resident
-    // libkernel (or libkernel_sys) through sceKernelDlsym. sysctl(KERN_PROC_*)
-    // is not implemented on retail OrbisOS (errno 78 / ENOSYS), and a process
-    // name alone is not enough: SceShellUI reports "eboot.bin" with Title ID
-    // NPXS20001 on real hardware.
-    using GetProcessFieldFn = int32_t (*)(int32_t, char *);
-
-    static int32_t find_module_handle(const char *needle)
-    {
-        OrbisKernelModule modules[256];
-        size_t count = 0;
-        if (sceKernelGetModuleList(modules, 256, &count) < 0)
-            return -1;
-
-        for (size_t index = 0; index < count && index < 256; ++index)
-        {
-            OrbisKernelModuleInfo info;
-            std::memset(&info, 0, sizeof(info));
-            info.size = sizeof(info);
-            if (sceKernelGetModuleInfo(modules[index], &info) < 0)
-                continue;
-            if (contains_ci(info.name, needle))
-                return static_cast<int32_t>(modules[index]);
-        }
-        return -1;
-    }
-
-    static void *resolve_kernel_symbol(const char *symbol)
-    {
-        void *address = nullptr;
-        const int32_t kernel_handle = find_module_handle("libkernel");
-        if (kernel_handle >= 0 &&
-            sceKernelDlsym(kernel_handle, symbol, &address) == 0 && address != nullptr)
-        {
-            return address;
-        }
-
-        const int32_t sys_handle = sceKernelLoadStartModule(
-            "libkernel_sys.sprx", 0, nullptr, 0, nullptr, nullptr);
-        address = nullptr;
-        if (sys_handle >= 0 && sceKernelDlsym(sys_handle, symbol, &address) == 0 &&
-            address != nullptr)
-        {
-            return address;
-        }
-
-        // The injector's own main module may re-export it on some builds.
-        address = nullptr;
-        if (sceKernelDlsym(0, symbol, &address) == 0 && address != nullptr)
-            return address;
-
-        return nullptr;
-    }
-
-    static GetProcessFieldFn resolve_process_name_fn()
-    {
-        static GetProcessFieldFn cached = nullptr;
-        static bool resolved = false;
-        if (!resolved)
-        {
-            resolved = true;
-            cached = reinterpret_cast<GetProcessFieldFn>(
-                resolve_kernel_symbol("sceKernelGetProcessName"));
-        }
-        return cached;
-    }
-
-    static GetProcessFieldFn resolve_process_title_fn()
-    {
-        static GetProcessFieldFn cached = nullptr;
-        static bool resolved = false;
-        if (!resolved)
-        {
-            resolved = true;
-            cached = reinterpret_cast<GetProcessFieldFn>(
-                resolve_kernel_symbol("sceKernelGetProcessTitleId"));
-        }
-        return cached;
-    }
-
-    static std::string read_process_field(GetProcessFieldFn fn, int pid)
-    {
-        if (fn == nullptr)
-            return std::string();
-
-        char buffer[kShelluiProcessNameBytes];
-        std::memset(buffer, 0, sizeof(buffer));
-        if (fn(static_cast<int32_t>(pid), buffer) != 0)
-            return std::string();
-        buffer[sizeof(buffer) - 1] = '\0';
-        return std::string(buffer);
-    }
-
     bool find_pid(int &pid, std::string &error, int &err)
     {
         err = 0;
 
-        // 1. OrbisOS-native: process name and Title ID over the full PID space.
-        const GetProcessFieldFn name_fn = resolve_process_name_fn();
-        const GetProcessFieldFn title_fn = resolve_process_title_fn();
-        if (name_fn != nullptr || title_fn != nullptr)
-        {
-            const ShelluiProcessLookup lookup = [name_fn, title_fn](int candidate) {
-                ShelluiProcessInfo info;
-                info.name = read_process_field(name_fn, candidate);
-                info.title_id = read_process_field(title_fn, candidate);
-                return info;
-            };
+        const int self_pid = static_cast<int>(::getpid());
+        const int parent_pid = static_cast<int>(::getppid());
 
-            auto identity_of = [&lookup](int candidate) {
-                ShelluiProcessInfo info = lookup(candidate);
-                info.pid = candidate;
-                return info;
-            };
-
-            // 1a. Parent fast path. An app launched from the Home Screen is a
-            // direct child of SceShellUI, so getppid() is usually NPXS20001 and
-            // the 100k-PID scan can be skipped entirely.
-            const int parent_pid = static_cast<int>(::getppid());
-            ShelluiProcessInfo parent_info;
-            if (parent_pid > 0)
-            {
-                parent_info = identity_of(parent_pid);
-                const int fast = shellui_fast_path_parent(parent_pid, parent_info);
-                if (fast > 0)
-                {
-                    pid = fast;
-                    matched_identity_ = parent_info;
-                    discovery_method_ = "getppid";
-                    step(kInjectStageFindPid, true, 0,
-                         "candidate pid=" + std::to_string(fast) +
-                             " title=" + (trim(parent_info.title_id).empty()
-                                              ? std::string("-")
-                                              : trim(parent_info.title_id)) +
-                             " name=" + (trim(parent_info.name).empty()
-                                             ? std::string("-")
-                                             : trim(parent_info.name)) +
-                             " via getppid");
-                    return true;
-                }
-            }
-
-            // 1b. Full scan up to OrbisOS PID_MAX (99999).
-            ShelluiPidScan scan;
-            const int found = scan_pids_for_shellui(lookup, kShelluiScanMaxPid, &scan,
-                                                    kShelluiDiagnosticCandidates);
-
-            if (found > 0)
-            {
-                ShelluiProcessInfo matched;
-                for (const ShelluiProcessInfo &candidate : scan.candidates)
-                {
-                    if (candidate.pid == found)
-                    {
-                        matched = candidate;
-                        break;
-                    }
-                }
-                if (matched.pid <= 0)
-                    matched = identity_of(found);
-
-                pid = found;
-                matched_identity_ = matched;
-                discovery_method_ = shellui_equals_ci(trim(matched.title_id),
-                                                      kShelluiTitleId)
-                                        ? "sceKernelGetProcessTitleId"
-                                        : "sceKernelGetProcessName";
-
-                step(kInjectStageFindPid, true, 0,
-                     "candidate pid=" + std::to_string(found) +
-                         " title=" + (trim(matched.title_id).empty()
-                                          ? std::string("-")
-                                          : trim(matched.title_id)) +
-                         " name=" + (trim(matched.name).empty()
-                                         ? std::string("-")
-                                         : trim(matched.name)) +
-                         " via " + discovery_method_);
-                return true;
-            }
-
-            // 1c. Nothing matched: log the first 25 discovered identities,
-            // including this process and its parent, so the breadcrumb shows
-            // exactly what the firmware reported.
-            const int self_pid = static_cast<int>(::getpid());
-            const ShelluiProcessInfo self_info =
-                self_pid > 0 ? identity_of(self_pid) : ShelluiProcessInfo();
-            const std::vector<ShelluiProcessInfo> diagnostics =
-                build_shellui_diagnostics(self_info, parent_info, scan.candidates);
-
-            error = "no NPXS20001/SceShellUI in PIDs 1.." +
-                    std::to_string(kShelluiScanMaxPid) + " (self=" +
-                    std::to_string(self_pid) + " parent=" +
-                    std::to_string(parent_pid) + ")";
-            error += "; diagnostics: " + format_shellui_candidates(diagnostics);
-        }
-        else
-        {
-            error = "sceKernelGetProcessName/GetProcessTitleId are unavailable";
-        }
-
-        // 2. procfs fallback: /mnt/proc (OrbisOS) then /proc, iterating the
-        // directory so the fallback stays fast for the full PID space.
+        // 1. procfs, when the firmware mounts it: iterate the directory and
+        // match the status name. This is the only enumeration path left.
         static const char *const kProcRoots[] = {"/mnt/proc", "/proc"};
         for (const char *root : kProcRoots)
         {
@@ -833,14 +590,42 @@ private:
             {
                 pid = found;
                 discovery_method_ = std::string("procfs:") + root;
+                matched_identity_.pid = found;
                 step(kInjectStageFindPid, true, 0,
-                     "candidate pid=" + std::to_string(found) + " title=- name=- via " +
-                         discovery_method_);
+                     "candidate pid=" + std::to_string(found) + " via " +
+                         discovery_method_ + " self=" + std::to_string(self_pid) +
+                         " parent=" + std::to_string(parent_pid));
                 return true;
             }
         }
 
-        error += "; no SceShellUI entry in /mnt/proc or /proc";
+        // 2. Direct parent. No sceKernelGetProcessTitleId/GetProcessName loop:
+        // those calls fault on protected kernel PIDs and return empty strings
+        // even for self, which is the CE-34878-0 startup crash v1.0.36 fixes.
+        if (shellui_getppid_is_usable(self_pid, parent_pid))
+        {
+            pid = parent_pid;
+            discovery_method_ = "getppid_direct";
+            matched_identity_.pid = parent_pid;
+            step(kInjectStageFindPid, true, 0,
+                 "candidate pid=" + std::to_string(parent_pid) +
+                     " via getppid_direct self=" + std::to_string(self_pid) +
+                     " parent=" + std::to_string(parent_pid));
+            return true;
+        }
+
+        // 3. Nothing usable: log self/parent and fail cleanly.
+        ShelluiProcessInfo self_info;
+        self_info.pid = self_pid;
+        ShelluiProcessInfo parent_info;
+        parent_info.pid = parent_pid;
+        const std::vector<ShelluiProcessInfo> diagnostics =
+            build_shellui_diagnostics(self_info, parent_info);
+
+        error = "no SceShellUI via /mnt/proc or /proc; getppid unusable (self=" +
+                std::to_string(self_pid) + " parent=" + std::to_string(parent_pid) + ")";
+        if (!diagnostics.empty())
+            error += "; diagnostics: " + format_shellui_candidates(diagnostics);
         return false;
     }
 
