@@ -13,8 +13,8 @@
 
 TITLE       := OribusDM
 # VERSION is what goes into param.sfo (max 8 chars); SEMVER names the artefact.
-VERSION     := 1.32
-SEMVER      := 1.0.32
+VERSION     := 1.33
+SEMVER      := 1.0.33
 TITLE_ID    := ORBD00001
 CONTENT_ID  := IV0000-ORBD00001_00-ORIBUSDM00000000
 

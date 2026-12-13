@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 24-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.32`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.33`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 1357](https://img.shields.io/badge/host%20tests-1370%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.32-4C8DFF)
+![Host tests: 1406](https://img.shields.io/badge/host%20tests-1419%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.33-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -67,6 +67,15 @@ GoldHEN's package installer already watches.
   three workers race the remaining ranges through warm connections; the first
   writer wins and every duplicate is cancelled. No more 0 B/s ↔ 4–5 MB/s
   alternation in the final percent of a large `.pkg`.
+* **Fresh-link advisory** — when the signed URL starts degrading (new
+  `Range`/standby attempts rejected, streams collapsing, or speed stuck below
+  **35% of the session peak for 10 s**), `/api/status`, the web card and the TV
+  HUD show **“Fresh link will boost speed”** with a one-click **Refresh Link**
+  action, before the transfer hard-stops.
+* **OrbisOS-native injection** — `SceShellUI` is found with
+  `sceKernelGetProcessName` (resolved through `sceKernelDlsym`) instead of the
+  `sysctl(KERN_PROC_PROC)` that returns `ENOSYS` on retail firmware, with a
+  `/mnt/proc` → `/proc` status-file fallback.
 * **No symbol collisions, no relocation-time syscalls** — `OribusDM.prx` is
   built with `-fvisibility=hidden` plus a version script (only
   `module_start`/`module_stop` are exported), links `-Bsymbolic`, and has **no**
@@ -88,7 +97,9 @@ GoldHEN's package installer already watches.
 | Receive window | **512 KiB** libSceHttp receive block (`sceHttpSetRecvBlockSize`), plus `SO_RCVBUF`/`TCP_NODELAY` on raw libSceNet sockets |
 | Redirects | `301`/`302`/`307`/`308` followed on the probe **and on every `Range` request** (5 hops), so refreshed CDN edge redirects work on all workers |
 | Expired links | **3 consecutive** 401/403/410/HTML responses move the job to `Link expired - refresh URL to resume`, keeping the `.part` bitmap; a refresh flushes and re-warms the standby pool for the new URL |
-| Saved files | internal dotfiles (`.oribusdm.lock`, `.oribusdm_prx.log`, `.oribusdm_inject.log`) and incomplete `.part` temporaries are hidden from `GET /api/files` |
+| Saved files | non-log dotfiles (`.oribusdm.lock`, …) and incomplete `.part` temporaries are hidden; **every `*.log`** — including `.oribusdm_prx.log` and `.oribusdm_inject.log` — is listed with a **View** button (`GET /api/log?file=…`) |
+| Fresh-link advice | `fresh_link_recommended` + `fresh_link_reason` in `/api/status`; a **“Fresh link will boost speed”** pill with a one-click **Refresh Link** on the active web card, and the same text on the TV HUD status line |
+| Inspection | all injection breadcrumbs are mirrored into `oribusdm.log`, and repetitive storage-provider misses are logged once per path/reason instead of on every poll |
 | Speed telemetry | lock-free `std::atomic<uint64_t>` byte counter on the receive path; **exactly 1.0 s** raw delta, no EMA, no scheduler dependency |
 | Straggler handling | after 2 s warmup, any stream under **45% of the 750 ms active-cohort median** is bisected (down to **512 KiB**) and rotated onto a pre-warmed standby; **max 2 evictions per 250 ms** |
 | Endgame | at **≤ 32 MiB** remaining with no slice ≥ 512 KiB to bisect, **3 workers** race the tail through warm sockets; first writer wins, duplicates cancelled |
@@ -105,7 +116,7 @@ GoldHEN's package installer already watches.
 | Direct install | drag & drop a `.pkg`: BGFT/ShellCore streams it from the browser through a loopback Range relay into `/user/app` |
 | Background downloads | optional GoldHEN plugin (`OribusDM.prx`) runs the engine + `:8080` in `SceShellUI`/games; the same **128 MiB** async writer ceiling, allocated on demand |
 | Auto-install | the `.pkg` copies its bundled plugin to `/data/GoldHEN/plugins/OribusDM.prx` only when missing/byte-different, then idempotently ensures it is listed once under `[NPXS20001]`, `[SceShellUI]` and `[ShellUI]` and **removes** it from `[global]`/`[default]`, preserving every other line and writing a `.bak` |
-| Live injection | `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PROC)` → `PT_ATTACH` → remote `sceKernelMmap` → `sceKernelLoadStartModule` shellcode → `PT_DETACH`, with a flush-on-write breadcrumb per stage in `/data/pkg/.oribusdm_inject.log` |
+| Live injection | `sceKernelGetProcessName` scan (procfs fallback) → `PT_ATTACH` → remote `sceKernelMmap` → `sceKernelLoadStartModule` shellcode → `PT_DETACH`, with a flush-on-write breadcrumb per stage mirrored into `oribusdm.log` |
 | TV client mode | if the plugin already serves `127.0.0.1:8080`, the app polls `/api/status` and forwards controls instead of starting a second engine |
 | Remote controls | browser **Pause / Resume / Cancel** on every job card via `POST /api/{pause,resume,cancel}` |
 | Saved-file install | **Install** on any saved `.pkg` via `POST /api/install`; BGFT's `RegisterTaskByStorageEx` installs the existing file without a second copy |
@@ -724,9 +735,12 @@ heap-allocated or the instance lock is touched.
 When the app starts and `:8080` is not already answering, it loads the plugin into
 the running `SceShellUI` itself (`include/shellui_injector.hpp`):
 
-1. Locate `SceShellUI` with `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PROC)`; the
-   `kinfo_proc` array is parsed by `ki_structsize` stride and the process name,
-   with `ki_pid` read at its stable offset.
+1. Locate `SceShellUI` with **`sceKernelGetProcessName`**, resolved from the
+   resident `libkernel`/`libkernel_sys` through `sceKernelDlsym`, scanning PIDs
+   `1..4096` for `SceShellUI`, `ShellUI` or `NPXS20001`. `sysctl(KERN_PROC_PROC)`
+   returns `errno 78` (`ENOSYS`) on retail OrbisOS, so it is no longer used. If
+   the export is unavailable, `/mnt/proc/<pid>/status` and `/proc/<pid>/status`
+   are scanned for a `Name:`/`comm:` field instead.
 2. `PT_ATTACH` the process and wait for the stop.
 3. Resolve `sceKernelLoadStartModule` / `sceKernelMmap` and verify the bytes at
    that address inside the target (re-deriving from the target's libkernel
@@ -821,7 +835,7 @@ enough.
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.32.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.33.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -861,7 +875,7 @@ make distclean && make release
 
 `make release` produces `OribusDM.pkg`, the background plugin at
 `releases/OribusDM.prx`, and a versioned snapshot at
-`releases/OribusDM-v1.0.32.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.33.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -914,8 +928,12 @@ mid-window rotation pauses, 750 ms / 45% median eviction with a 2-per-250 ms
 stagger, 512 KiB bisection, ≤ 32 MiB endgame racing with three workers, the
 8-socket HEAD-warmed standby pool, the 512 KiB window and 800 ms stall timeout,
 the five-hop Range redirect policy, the three-strike expiry state and the
-dotfile/`.part` filter in `GET /api/files`) — builds and runs on a workstation
-under `-DORIBUS_HOST_BUILD`:
+dotfile/`.part` filter in `GET /api/files`), and the v1.0.33 **discovery /
+advisory** release (`sceKernelGetProcessName` and procfs `SceShellUI` PID scans,
+the fresh-link telemetry policy with its 35% / 10 s / half-stream triggers and
+reset, the single-log storage-miss gate, and `.log` visibility versus non-log
+dotfile filtering) — builds and runs on a workstation under
+`-DORIBUS_HOST_BUILD`:
 
 ```bash
 /usr/bin/clang++ -std=c++17 -O1 -Iinclude -DORIBUS_HOST_BUILD \
@@ -924,8 +942,8 @@ under `-DORIBUS_HOST_BUILD`:
 /tmp/oribus_host_test
 ```
 
-**1370 assertions across 52 host test groups.** Without an archive fixture the
-extraction group is skipped (1357 assertions); to run all of them, generate the
+**1419 assertions across 54 host test groups.** Without an archive fixture the
+extraction group is skipped (1406 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash

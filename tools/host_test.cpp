@@ -19,6 +19,7 @@
 #include "file_manager.hpp"
 #include "hot_refresh.hpp"
 #include "http_client.hpp"
+#include "fresh_link.hpp"
 #include "http_keepalive.hpp"
 #include "http_request_framer.hpp"
 #include "job_locks.hpp"
@@ -43,6 +44,7 @@
 #include "storage_diag.hpp"
 #include "storage_display.hpp"
 #include "storage_info.hpp"
+#include "storage_log_gate.hpp"
 #include "stream_bridge.hpp"
 #include "tv_client.hpp"
 #include "worker_startup.hpp"
@@ -54,6 +56,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -418,6 +421,7 @@ void test_saved_files()
     bool has_orphan = false;
     bool has_log = false;
     bool has_hidden = false;
+    bool has_inject_log = false;
     bool has_part = false;
     bool saw_paired = false;
     bool saw_subdir = false;
@@ -448,8 +452,10 @@ void test_saved_files()
             saw_paired = true;
         if (file.name == "oribusdm.log")
             has_log = true;
-        if (file.name == ".hidden" || file.name == ".oribusdm_inject.log")
+        if (file.name == ".hidden")
             has_hidden = true;
+        if (file.name == ".oribusdm_inject.log")
+            has_inject_log = true;
         if (file.name == "partial.pkg.part")
             has_part = true;
         if (file.name == "subdir")
@@ -460,13 +466,21 @@ void test_saved_files()
     check(!saw_paired, "paired .state hidden while its payload exists");
     check(has_orphan, "orphaned .state surfaced so it can be deleted");
     check(has_log, "every regular file is listed (application log included)");
-    check(!has_hidden, "internal dotfiles are hidden from saved files");
+    check(!has_hidden, "non-log dotfiles are hidden from saved files");
+    check(has_inject_log, "the hidden inject log stays visible for View");
     check(!has_part, "incomplete .part temporaries are hidden");
     check(saved_file_is_hidden(".oribusdm.lock") &&
-              saved_file_is_hidden(".oribusdm_prx.log") &&
-              saved_file_is_hidden("Game.pkg.part") &&
+              saved_file_is_hidden(".oribusdm_boot.log.bak") &&
+              saved_file_is_hidden("Game.pkg.part"),
+          "non-log dotfiles and .part temporaries stay hidden");
+    check(!saved_file_is_hidden(".oribusdm_prx.log") &&
+              !saved_file_is_hidden(".oribusdm_inject.log") &&
+              !saved_file_is_hidden("oribusdm.log") &&
               !saved_file_is_hidden("Game.pkg") && !saved_file_is_hidden("pack.zip"),
-          "the hidden-file rule matches dotfiles and .part only");
+          "every .log file (hidden or not) stays visible");
+    check(saved_file_is_log(".oribusdm_inject.log") &&
+              saved_file_is_log("ORIBUSDM.LOG") && !saved_file_is_log("game.pkg"),
+          "the log predicate is case-insensitive and extension-based");
     check(!saw_subdir, "directories are not listed");
 
     // Path traversal and malformed names are refused.
@@ -3285,6 +3299,20 @@ void test_hot_refresh_policy()
               idle.find("\"active_streams\":0") != std::string::npos,
           "/api/status always serializes both fields");
 
+    // v1.0.33: the fresh-link advisory is part of the status payload.
+    info.fresh_link_recommended = true;
+    info.fresh_link_reason = fresh_link_reason_text(FreshLinkReason::RejectedRequests);
+    const std::string advised = job_status_json(info);
+    check(advised.find("\"fresh_link_recommended\":true") != std::string::npos,
+          "/api/status exposes fresh_link_recommended=true");
+    check(advised.find("\"fresh_link_reason\":\"new Range requests are being rejected\"") !=
+              std::string::npos,
+          "/api/status carries the human-readable fresh_link_reason");
+    info.fresh_link_recommended = false;
+    info.fresh_link_reason.clear();
+    check(job_status_json(info).find("\"fresh_link_recommended\":false") != std::string::npos,
+          "/api/status clears fresh_link_recommended after a reset");
+
     // Endpoint response: success and failure both carry the live counters.
     const std::string applied = hot_refresh_response_json(true, false, 6, "");
     check(applied.find("\"ok\":true") != std::string::npos &&
@@ -4223,6 +4251,141 @@ void test_inject_log()
           "the log keeps the newest breadcrumb");
 }
 
+void test_fresh_link_policy()
+{
+    printf("[fresh-link]\n");
+    const double mib = 1024.0 * 1024.0;
+
+    check(kFreshLinkSpeedRatio == 0.35, "the advisory triggers below 35% of peak");
+    check(kFreshLinkSlowSustainMs == 10000, "the speed drop must last 10 s");
+    check(kFreshLinkMinTargetStreams == 8, "small jobs are never called collapsed");
+    check(kFreshLinkSignalWindowMs == 5000, "rejection/failure signals stay hot for 5 s");
+
+    FreshLinkInputs base;
+    base.active_streams = 24;
+    base.target_streams = 24;
+    base.speed_bps = 10.0 * mib;
+    base.peak_speed_bps = 10.0 * mib;
+    check(evaluate_fresh_link(base) == FreshLinkReason::None,
+          "a healthy job needs no fresh link");
+
+    auto evaluate = [&base](void (*mutate)(FreshLinkInputs &)) {
+        FreshLinkInputs inputs = base;
+        mutate(inputs);
+        return evaluate_fresh_link(inputs);
+    };
+
+    // 1. New requests rejected while authenticated streams still drain.
+    check(evaluate([](FreshLinkInputs &in) { in.rejections_recent = true; }) ==
+              FreshLinkReason::RejectedRequests,
+          "a rejected fresh Range request raises the advisory");
+    check(evaluate([](FreshLinkInputs &in) {
+              in.rejections_recent = true;
+              in.active_streams = 0;
+          }) == FreshLinkReason::None,
+          "a rejection with no draining stream is a hard expiry, not advice");
+    check(evaluate([](FreshLinkInputs &in) {
+              in.link_expired = true;
+              in.rejections_recent = true;
+          }) == FreshLinkReason::None,
+          "LinkExpired suppresses the advisory");
+
+    // 2. The stream pool collapsed because connections cannot open.
+    check(evaluate([](FreshLinkInputs &in) {
+              in.active_streams = 11;
+              in.connection_failures_recent = true;
+          }) == FreshLinkReason::LowStreams,
+          "11 of 24 streams with connection failures raises the advisory");
+    check(evaluate([](FreshLinkInputs &in) {
+              in.active_streams = 12;
+              in.connection_failures_recent = true;
+          }) == FreshLinkReason::None,
+          "exactly half the streams is not collapsed");
+    check(evaluate([](FreshLinkInputs &in) { in.active_streams = 4; }) ==
+              FreshLinkReason::None,
+          "a low count without connection failures is not advice");
+    check(evaluate([](FreshLinkInputs &in) {
+              in.active_streams = 2;
+              in.target_streams = 4;
+              in.connection_failures_recent = true;
+          }) == FreshLinkReason::None,
+          "a 4-stream job is never judged collapsed");
+
+    // 3. Sustained speed drop against the session peak.
+    check(evaluate([](FreshLinkInputs &in) {
+              in.speed_bps = 2.0 * 1024.0 * 1024.0;
+              in.low_speed_ms = 9999;
+              in.standby_refills_failing = true;
+          }) == FreshLinkReason::None,
+          "9.999 s below the ratio is not yet sustained");
+    check(evaluate([](FreshLinkInputs &in) {
+              in.speed_bps = 2.0 * 1024.0 * 1024.0;
+              in.low_speed_ms = 10000;
+              in.standby_refills_failing = true;
+          }) == FreshLinkReason::SpeedDrop,
+          "10 s below 35% of peak with refills failing raises the advisory");
+    check(evaluate([](FreshLinkInputs &in) {
+              in.speed_bps = 4.0 * 1024.0 * 1024.0;
+              in.low_speed_ms = 20000;
+              in.standby_refills_failing = true;
+          }) == FreshLinkReason::None,
+          "a speed above 35% of peak is not a drop");
+    check(evaluate([](FreshLinkInputs &in) {
+              in.speed_bps = 2.0 * 1024.0 * 1024.0;
+              in.low_speed_ms = 20000;
+          }) == FreshLinkReason::None,
+          "a drop without failed standby refills is not advice");
+
+    // Priority: rejections > low streams > speed drop.
+    check(evaluate([](FreshLinkInputs &in) {
+              in.rejections_recent = true;
+              in.active_streams = 4;
+              in.connection_failures_recent = true;
+              in.speed_bps = 1.0 * 1024.0 * 1024.0;
+              in.low_speed_ms = 20000;
+              in.standby_refills_failing = true;
+          }) == FreshLinkReason::RejectedRequests,
+          "rejections take priority over the other triggers");
+
+    check(std::string(fresh_link_hud_text()) == "Fresh link will boost speed",
+          "the HUD/banner wording is the required one");
+    check(std::string(fresh_link_reason_token(FreshLinkReason::RejectedRequests)) ==
+              "rejected_requests",
+          "the rejection reason has a stable token");
+    check(std::string(fresh_link_reason_text(FreshLinkReason::SpeedDrop)).find("35%") !=
+              std::string::npos,
+          "the speed-drop reason explains the threshold");
+    check(fresh_link_reason_from_token("low_streams") == FreshLinkReason::LowStreams,
+          "the reason token round-trips");
+    check(fresh_link_badge(FreshLinkReason::None).empty(),
+          "no reason means no badge text");
+    check(fresh_link_badge(FreshLinkReason::RejectedRequests).find(
+              "Fresh link will boost speed") == 0,
+          "the badge starts with the required wording");
+}
+
+void test_storage_log_gate()
+{
+    printf("[storage-log]\n");
+
+    StorageMissLogGate gate;
+    check(gate.should_log("/data/pkg/", "no internal free-space export found"),
+          "the first storage miss is logged");
+    check(!gate.should_log("/data/pkg/", "no internal free-space export found"),
+          "an identical /api/status poll is silenced");
+    check(!gate.should_log("/data/pkg/", "no internal free-space export found"),
+          "repeated polls stay silent");
+    check(gate.should_log("/mnt/usb0/", "no internal free-space export found"),
+          "a storage path change logs once more");
+    check(gate.should_log("/mnt/usb0/", "provider unavailable"),
+          "a firmware reason change logs once more");
+    check(!gate.should_log("/mnt/usb0/", "provider unavailable"),
+          "the new pair is then silenced");
+    gate.reset();
+    check(gate.should_log("/mnt/usb0/", "provider unavailable"),
+          "reset re-enables the first log");
+}
+
 void test_shellui_injector()
 {
     printf("[shellui-injector]\n");
@@ -4267,55 +4430,88 @@ void test_shellui_injector()
     check(code[32] == 0xFF && code[33] == 0xD0, "the stub calls rax");
     check(code[34] == 0xCC, "the stub traps after the call returns");
 
-    // ---- sysctl KERN_PROC_PROC parsing --------------------------------
-    const size_t stride = 768;
-    std::vector<uint8_t> buffer(stride * 3, 0);
+    // ---- OrbisOS PID discovery (sceKernelGetProcessName / procfs) ------
+    check(kShelluiScanMaxPid == 4096, "the PID scan covers 1..4096");
+    check(shellui_process_is_shellui("SceShellUI") &&
+              shellui_process_is_shellui("ShellUI") &&
+              shellui_process_is_shellui("NPXS20001") &&
+              shellui_process_is_shellui("sceshellui"),
+          "all three ShellUI identities match, case-insensitively");
+    check(!shellui_process_is_shellui("SceShellCore") &&
+              !shellui_process_is_shellui("ORBD00001") &&
+              !shellui_process_is_shellui(""),
+          "other process names do not match");
 
-    auto put_u32 = [&buffer](size_t offset, uint32_t value) {
-        for (int index = 0; index < 4; ++index)
-            buffer[offset + static_cast<size_t>(index)] =
-                static_cast<uint8_t>((value >> (8 * index)) & 0xFF);
-    };
-    auto put_name = [&buffer](size_t entry, const std::string &name) {
-        std::memcpy(buffer.data() + entry + 200, name.c_str(), name.size() + 1);
-    };
+    // The native scan: the resolver is a plain pid -> name callback.
+    const std::map<int, std::string> native_table = {
+        {1, "SceSysCore"}, {2, "SceShellCore"}, {37, "SceShellUI"}, {90, "eboot.bin"}};
+    const int native_pid = scan_pids_for_shellui(
+        [&native_table](int pid) {
+            const auto found = native_table.find(pid);
+            return found == native_table.end() ? std::string() : found->second;
+        },
+        4096);
+    check(native_pid == 37, "sceKernelGetProcessName scan finds SceShellUI at pid 37");
 
-    put_u32(0, static_cast<uint32_t>(stride));
-    put_u32(kKinfoPidOffset, 11);
-    put_name(0, "SceShellCore");
+    const std::map<int, std::string> legacy_table = {{5, "ShellUI"}, {9, "SceShellUI"}};
+    check(scan_pids_for_shellui(
+              [&legacy_table](int pid) {
+                  const auto found = legacy_table.find(pid);
+                  return found == legacy_table.end() ? std::string() : found->second;
+              },
+              4096) == 5,
+          "the first matching PID wins (lowest pid)");
 
-    put_u32(stride, static_cast<uint32_t>(stride));
-    put_u32(stride + kKinfoPidOffset, 22);
-    put_name(stride, "SceShellUI");
+    const std::map<int, std::string> title_table = {{11, "NPXS20001"}};
+    check(scan_pids_for_shellui(
+              [&title_table](int pid) {
+                  const auto found = title_table.find(pid);
+                  return found == title_table.end() ? std::string() : found->second;
+              },
+              4096) == 11,
+          "a process named NPXS20001 is accepted");
 
-    put_u32(stride * 2, static_cast<uint32_t>(stride));
-    put_u32(stride * 2 + kKinfoPidOffset, 33);
-    put_name(stride * 2, "ORBD00001");
+    check(scan_pids_for_shellui([](int) { return std::string("eboot.bin"); }, 64) == -1,
+          "a scan with no ShellUI process returns -1");
+    check(scan_pids_for_shellui(ShelluiProcessNameLookup(), 64) == -1,
+          "a null resolver is rejected");
+    check(scan_pids_for_shellui([](int) { return std::string("SceShellUI"); }, 0) == -1,
+          "a zero PID ceiling is rejected");
 
-    check(find_process_pid_in_kinfo(buffer.data(), buffer.size(), "SceShellUI") == 22,
-          "SceShellUI is found by name and its ki_pid is returned");
-    check(find_process_pid_in_kinfo(buffer.data(), buffer.size(), "SceShellCore") == 11,
-          "the first matching entry wins");
-    check(find_process_pid_in_kinfo(buffer.data(), buffer.size(), "ORBD00001") == 33,
-          "a different process name resolves to its own pid");
-    check(find_process_pid_in_kinfo(buffer.data(), buffer.size(), "CUSA12345") == -1,
-          "an absent process name returns -1");
-    check(find_process_pid_in_kinfo(nullptr, 0, "SceShellUI") == -1,
-          "an empty buffer is rejected");
-    check(find_process_pid_in_kinfo(buffer.data(), stride + 40, "SceShellUI") == -1,
-          "a truncated entry array is rejected");
-    check(find_process_pid_in_kinfo(buffer.data(), 100, "SceShellUI") == -1,
-          "a buffer shorter than one entry is rejected");
+    // procfs fallback: Name:/comm: status files under either root.
+    const std::string proc_root = "/tmp/oribus_procfs_test";
+    if (system(("rm -rf " + proc_root).c_str()) != 0)
+        printf("    (cleanup warning)\n");
+    check(make_dirs(proc_root + "/12") && make_dirs(proc_root + "/34") &&
+              make_dirs(proc_root + "/56"),
+          "procfs fixture directories created");
+    check(write_text_file(proc_root + "/12/status", "Name:\tSceSysCore\nPid:\t12\n"),
+          "procfs status written");
+    check(write_text_file(proc_root + "/34/status", "Name:\tSceShellUI\nPid:\t34\n"),
+          "ShellUI procfs status written");
+    check(write_text_file(proc_root + "/56/status", "comm: ORBD00001\n"),
+          "ORBD procfs status written");
 
-    std::vector<uint8_t> bad_stride(stride, 0);
-    auto put_bad_u32 = [&bad_stride](size_t offset, uint32_t value) {
-        for (int index = 0; index < 4; ++index)
-            bad_stride[offset + static_cast<size_t>(index)] =
-                static_cast<uint8_t>((value >> (8 * index)) & 0xFF);
-    };
-    put_bad_u32(0, 4);
-    check(find_process_pid_in_kinfo(bad_stride.data(), bad_stride.size(), "SceShellUI") == -1,
-          "an implausible ki_structsize is rejected instead of misparsed");
+    std::string procfs_name;
+    check(parse_procfs_status_name("Name:\tSceShellUI\nPid:\t34\n", procfs_name) &&
+              procfs_name == "SceShellUI",
+          "a Name: status line parses");
+    check(parse_procfs_status_name("comm: ShellUI\n", procfs_name) &&
+              procfs_name == "ShellUI",
+          "a comm: status line parses");
+    check(!parse_procfs_status_name("Pid: 34\n", procfs_name),
+          "a status file without a name field is rejected");
+    check(shellui_procfs_status_path("/mnt/proc", 34) == "/mnt/proc/34/status",
+          "the procfs status path is built correctly");
+    check(shellui_procfs_status_path("/proc/", 7) == "/proc/7/status",
+          "a trailing slash is normalised");
+
+    check(scan_procfs_for_shellui(proc_root, 64) == 34,
+          "the procfs fallback finds SceShellUI at pid 34");
+    check(scan_procfs_for_shellui("/tmp/oribus_no_such_proc", 8) == -1,
+          "a missing procfs mount returns -1");
+    check(scan_procfs_for_shellui(proc_root, 20) == -1,
+          "a PID ceiling excludes later entries");
 
     // ---- lock + plan policy -------------------------------------------
     const ShelluiLockState plugin_lock = parse_shellui_lock("pid 777\nrole plugin\n");
@@ -4959,6 +5155,7 @@ int main(int argc, char **argv)
     test_session_headers();
     test_sce_error_decoding();
     test_saved_files();
+    test_storage_log_gate();
     test_job_file_locks();
     test_request_framing();
     test_refresh_preserves_state();
@@ -4970,6 +5167,7 @@ int main(int argc, char **argv)
     test_ps4_statfs_abi();
     test_hedge_policy();
     test_speed_meter();
+    test_fresh_link_policy();
     test_link_expiry_policy();
     test_transport_tuning();
     test_standby_pool();

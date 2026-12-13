@@ -30,6 +30,10 @@ inline std::string job_status_json(const JobInfo &job)
     json += ",\"link_expired\":";
     json += job.link_expired ? "true" : "false";
     json += ",\"active_streams\":" + std::to_string(job.active_streams);
+    // v1.0.33: early "fresh link will boost speed" advice for the web banner.
+    json += ",\"fresh_link_recommended\":";
+    json += job.fresh_link_recommended ? "true" : "false";
+    json += ",\"fresh_link_reason\":\"" + json_escape(job.fresh_link_reason) + "\"";
     // v1.0.25: the control API returns this snapshot immediately after
     // accepting a pause, before the workers have drained their sockets.
     json += ",\"pause_requested\":";

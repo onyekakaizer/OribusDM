@@ -5,6 +5,7 @@
 #include "boot_log.hpp"
 #include "clear_confirmation.hpp"
 #include "file_manager.hpp"
+#include "fresh_link.hpp"
 #include "http_client.hpp"
 #include "idm_engine.hpp"
 #include "job_locks.hpp"
@@ -1901,6 +1902,15 @@ void Application::render_job_row(int index, const JobInfo &job, int x, int y, in
             details += "   ETA " + format_eta(remaining);
         }
         details += "   " + std::to_string(job.connections) + " conn";
+
+        // v1.0.33: the signed URL is degrading before it hard-expires. Tell the
+        // user on the download status line so they can paste a fresh link while
+        // the transfer is still fast.
+        if (job.fresh_link_recommended)
+        {
+            details += "   ";
+            details += fresh_link_hud_text();
+        }
     }
     else if (job.state == JobState::Completed)
     {
@@ -1917,11 +1927,13 @@ void Application::render_job_row(int index, const JobInfo &job, int x, int y, in
         details += job.error;
     }
 
-    const uint32_t details_color = (job.state == JobState::Failed) ? theme::Danger
-                                   : (job.state == JobState::LinkExpired ||
-                                      (job.state == JobState::Downloading && job.link_expired))
-                                         ? theme::Warning
-                                         : theme::TextDim;
+    const uint32_t details_color =
+        (job.state == JobState::Failed) ? theme::Danger
+        : (job.state == JobState::LinkExpired ||
+           (job.state == JobState::Downloading && job.link_expired) ||
+           (job.state == JobState::Downloading && job.fresh_link_recommended))
+              ? theme::Warning
+              : theme::TextDim;
     ui_.text_clipped(text_x, y + 66, 1, width - 48, details_color, details);
 }
 

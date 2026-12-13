@@ -173,6 +173,18 @@ inline bool inject_log_append(const std::string &path, const InjectBreadcrumb &c
 
     const bool synced = fsync(fd) == 0;
     close(fd);
+
+    // v1.0.33: mirror every stage breadcrumb into the main application log so
+    // "View" on oribusdm.log always shows the injection trail. Only the real
+    // /data/pkg/.oribusdm_inject.log is mirrored; tests use their own paths.
+    if (path == std::string(kInjectLogPath))
+    {
+        const std::string mirrored = line.size() > 0 && line.back() == '\n'
+                                         ? line.substr(0, line.size() - 1)
+                                         : line;
+        ORIBUS_LOG_INFO("[inject] %s", mirrored.c_str());
+    }
+
     return synced;
 }
 

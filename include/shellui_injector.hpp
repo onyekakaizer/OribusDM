@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -42,17 +43,14 @@
 #include <signal.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 
 #include <orbis/libkernel.h>
 
-// OrbisOS exposes ptrace/syscall through libc, but the public toolchain drops
-// the sysctl wrapper; the raw __sysctl syscall (202) is what everything uses.
-#ifndef SYS___sysctl
-#define SYS___sysctl 202
-#endif
+// `sceKernelGetProcessName` is exported by OrbisOS libkernel but some SDK
+// headers omit it, so the injector declares the ABI it resolves at runtime.
+extern "C" int32_t sceKernelGetProcessName(int32_t pid, char *name);
 #endif // !ORIBUS_HOST_BUILD
 
 namespace oribus {
@@ -61,29 +59,20 @@ constexpr const char *kShelluiProcessName = "SceShellUI";
 constexpr const char *kShelluiLegacyProcessName = "ShellUI";
 constexpr const char *kInjectedPrxPath = "/data/GoldHEN/plugins/OribusDM.prx";
 
-// sysctl MIB: CTL_KERN / KERN_PROC / KERN_PROC_PROC.
-constexpr int kShelluiCtlKern = 1;
-constexpr int kShelluiKernProc = 14;
-constexpr int kShelluiKernProcProc = 8;
+// OrbisOS PID discovery. v1.0.33 abandons sysctl(KERN_PROC_PROC): on retail
+// PS4 firmware that sysctl node is not implemented (errno 78 / ENOSYS), which
+// left the injector unable to find SceShellUI at all. The native path is
+// sceKernelGetProcessName(pid, name), resolved from libkernel at runtime and
+// scanned over PIDs 1..4096; procfs status files are the fallback.
+constexpr int kShelluiScanMaxPid = 4096;
 
-// FreeBSD's struct kinfo_proc starts with int ki_structsize / int ki_layout and
-// then eight pointers, so ki_pid is at offset 8 + 8 * 8 = 72 on every version
-// OrbisOS derives from. The process name is located by scanning the entry, so
-// a layout change cannot point us at the wrong PID.
-constexpr size_t kKinfoPidOffset = 72;
-constexpr size_t kKinfoMinEntryBytes = 128;
-constexpr size_t kKinfoMaxEntryBytes = 8192;
-constexpr size_t kKinfoNameScanBytes = 1024;
+// The process name buffer used by sceKernelGetProcessName (the firmware writes
+// at most 32 bytes); a larger buffer keeps the ABI safe across firmwares.
+constexpr size_t kShelluiProcessNameBytes = 64;
 
 // A tight x86-64 stub: set the six integer arguments, load
 // sceKernelLoadStartModule and trap after it returns.
 constexpr size_t kLoadModuleShellcodeBytes = 35;
-
-inline uint32_t shellui_read_le32(const uint8_t *data)
-{
-    return static_cast<uint32_t>(data[0]) | (static_cast<uint32_t>(data[1]) << 8) |
-           (static_cast<uint32_t>(data[2]) << 16) | (static_cast<uint32_t>(data[3]) << 24);
-}
 
 inline void shellui_emit_u64(std::vector<uint8_t> &out, uint64_t value)
 {
@@ -120,58 +109,94 @@ inline std::vector<uint8_t> assemble_load_module_shellcode(uint64_t function_add
     return code;
 }
 
-// Find `name` as a NUL-terminated token inside one KERN_PROC_PROC buffer and
-// return that entry's ki_pid. Returns -1 when the name is absent or the buffer
-// is not a plausible kinfo_proc array.
-inline int find_process_pid_in_kinfo(const uint8_t *data, size_t size,
-                                     const std::string &name)
-{
-    if (data == nullptr || name.empty() || size < kKinfoMinEntryBytes)
-        return -1;
-
-    size_t offset = 0;
-    while (offset + kKinfoMinEntryBytes <= size)
-    {
-        const uint32_t stride32 = shellui_read_le32(data + offset);
-        if (stride32 < kKinfoMinEntryBytes || stride32 > kKinfoMaxEntryBytes)
-            return -1;
-
-        const size_t stride = static_cast<size_t>(stride32);
-        if (offset + stride > size)
-            break;
-
-        const int32_t pid =
-            static_cast<int32_t>(shellui_read_le32(data + offset + kKinfoPidOffset));
-        if (pid > 0)
-        {
-            const size_t scan_end = offset + (stride < kKinfoNameScanBytes
-                                                  ? stride
-                                                  : kKinfoNameScanBytes);
-            for (size_t cursor = offset; cursor + name.size() < scan_end; ++cursor)
-            {
-                if (data[cursor] != static_cast<uint8_t>(name[0]))
-                    continue;
-                if (std::memcmp(data + cursor, name.data(), name.size()) == 0 &&
-                    data[cursor + name.size()] == '\0')
-                    return static_cast<int>(pid);
-            }
-        }
-
-        offset += stride;
-    }
-
-    return -1;
-}
-
 inline bool shellui_equals_ci(const std::string &left, const std::string &right)
 {
     return to_lower(trim(left)) == to_lower(trim(right));
 }
 
+// The home screen is identified by either process-name spelling or by its
+// Title ID; some firmware reports the latter as the process name.
 inline bool shellui_process_is_shellui(const std::string &name)
 {
     return shellui_equals_ci(name, kShelluiProcessName) ||
-           shellui_equals_ci(name, kShelluiLegacyProcessName);
+           shellui_equals_ci(name, kShelluiLegacyProcessName) ||
+           shellui_equals_ci(name, "NPXS20001");
+}
+
+// A resolver seam so the scanner is testable without a console.
+using ShelluiProcessNameLookup = std::function<std::string(int)>;
+
+// Scan `1..max_pid` and return the first matching PID, or -1.
+inline int scan_pids_for_shellui(const ShelluiProcessNameLookup &lookup, int max_pid)
+{
+    if (!lookup || max_pid <= 0)
+        return -1;
+
+    for (int pid = 1; pid <= max_pid; ++pid)
+    {
+        const std::string name = trim(lookup(pid));
+        if (shellui_process_is_shellui(name))
+            return pid;
+    }
+    return -1;
+}
+
+// procfs status fallback: FreeBSD/OrbisOS status files start with
+// "Name: <comm>" (some variants use "comm:"). Returns false when no name field
+// is present.
+inline bool parse_procfs_status_name(const std::string &content, std::string &name)
+{
+    name.clear();
+    size_t cursor = 0;
+    while (cursor < content.size())
+    {
+        const size_t end = content.find('\n', cursor);
+        const std::string line =
+            trim(content.substr(cursor, end == std::string::npos ? std::string::npos
+                                                                 : end - cursor));
+        const size_t colon = line.find(':');
+        if (colon != std::string::npos)
+        {
+            const std::string key = to_lower(trim(line.substr(0, colon)));
+            if (key == "name" || key == "comm")
+            {
+                name = trim(line.substr(colon + 1));
+                return !name.empty();
+            }
+        }
+        if (end == std::string::npos)
+            break;
+        cursor = end + 1;
+    }
+    return false;
+}
+
+inline std::string shellui_procfs_status_path(const std::string &root, int pid)
+{
+    if (root.empty() || pid <= 0)
+        return std::string();
+    const std::string base = root.back() == '/' ? root.substr(0, root.size() - 1) : root;
+    return base + "/" + std::to_string(pid) + "/status";
+}
+
+// Read `<root>/<pid>/status` for 1..max_pid and return the SceShellUI PID.
+// A missing procfs mount simply yields -1; the caller tries the next root.
+inline int scan_procfs_for_shellui(const std::string &root, int max_pid)
+{
+    if (root.empty() || max_pid <= 0)
+        return -1;
+
+    for (int pid = 1; pid <= max_pid; ++pid)
+    {
+        std::string content;
+        if (!read_text_file(shellui_procfs_status_path(root, pid), content))
+            continue;
+
+        std::string name;
+        if (parse_procfs_status_name(content, name) && shellui_process_is_shellui(name))
+            return pid;
+    }
+    return -1;
 }
 
 struct ShelluiLockState
@@ -298,6 +323,8 @@ public:
 
     const ShelluiInjectionResult &result() const { return result_; }
     const std::string &log_path() const { return log_path_; }
+    // How find_pid located SceShellUI ("sceKernelGetProcessName" or "procfs:...").
+    const std::string &discovery_method() const { return discovery_method_; }
 
     ShelluiInjectionResult inject(const std::string &prx_path)
     {
@@ -314,7 +341,10 @@ public:
         }
 
         result_.pid = pid;
-        step(kInjectStageFindPid, true, 0, "pid=" + std::to_string(pid));
+        step(kInjectStageFindPid, true, 0,
+             "pid=" + std::to_string(pid) +
+                 (discovery_method_.empty() ? std::string()
+                                            : " via " + discovery_method_));
 
         result_.stage = kInjectStagePtAttach;
         if (!attach(pid, error, err))
@@ -437,46 +467,121 @@ private:
     }
 
     // --- stages -------------------------------------------------------
-    bool find_pid(int &pid, std::string &error, int &err)
+    // v1.0.33: resolve sceKernelGetProcessName from the resident libkernel
+    // (or libkernel_sys) through sceKernelDlsym. sysctl(KERN_PROC_PROC) is not
+    // implemented on retail OrbisOS (errno 78 / ENOSYS), so the native export
+    // is the only reliable way to enumerate process names.
+    using GetProcessNameFn = int32_t (*)(int32_t, char *);
+
+    static int32_t find_module_handle(const char *needle)
     {
-        int mib[3] = {kShelluiCtlKern, kShelluiKernProc, kShelluiKernProcProc};
-        size_t size = 0;
-        if (::syscall(SYS___sysctl, mib, 3u, nullptr, &size, nullptr, 0u) != 0 ||
-            size == 0)
+        OrbisKernelModule modules[256];
+        size_t count = 0;
+        if (sceKernelGetModuleList(modules, 256, &count) < 0)
+            return -1;
+
+        for (size_t index = 0; index < count && index < 256; ++index)
         {
-            error = "sysctl(KERN_PROC_PROC) size query failed";
-            err = errno;
-            return false;
+            OrbisKernelModuleInfo info;
+            std::memset(&info, 0, sizeof(info));
+            info.size = sizeof(info);
+            if (sceKernelGetModuleInfo(modules[index], &info) < 0)
+                continue;
+            if (contains_ci(info.name, needle))
+                return static_cast<int32_t>(modules[index]);
+        }
+        return -1;
+    }
+
+    static GetProcessNameFn resolve_process_name_fn()
+    {
+        // Cached: the lookup is stable for the life of the process.
+        static GetProcessNameFn cached = nullptr;
+        static bool resolved = false;
+        if (resolved)
+            return cached;
+        resolved = true;
+
+        void *symbol = nullptr;
+
+        const int32_t kernel_handle = find_module_handle("libkernel");
+        if (kernel_handle >= 0 &&
+            sceKernelDlsym(kernel_handle, "sceKernelGetProcessName", &symbol) == 0 &&
+            symbol != nullptr)
+        {
+            cached = reinterpret_cast<GetProcessNameFn>(symbol);
+            return cached;
         }
 
-        // Kernels add processes between the two calls; retry once with headroom.
-        for (int attempt = 0; attempt < 2; ++attempt)
+        const int32_t sys_handle = sceKernelLoadStartModule(
+            "libkernel_sys.sprx", 0, nullptr, 0, nullptr, nullptr);
+        symbol = nullptr;
+        if (sys_handle >= 0 &&
+            sceKernelDlsym(sys_handle, "sceKernelGetProcessName", &symbol) == 0 &&
+            symbol != nullptr)
         {
-            std::vector<uint8_t> buffer(size + 64 * 1024);
-            size_t length = buffer.size();
-            if (::syscall(SYS___sysctl, mib, 3u, buffer.data(), &length, nullptr, 0u) != 0)
-            {
-                error = "sysctl(KERN_PROC_PROC) read failed";
-                err = errno;
-                size += 64 * 1024;
-                continue;
-            }
+            cached = reinterpret_cast<GetProcessNameFn>(symbol);
+            return cached;
+        }
 
-            int found = find_process_pid_in_kinfo(buffer.data(), length, kShelluiProcessName);
-            if (found <= 0)
-                found = find_process_pid_in_kinfo(buffer.data(), length,
-                                                  kShelluiLegacyProcessName);
+        // The injector's own main module may re-export it on some builds.
+        symbol = nullptr;
+        if (sceKernelDlsym(0, "sceKernelGetProcessName", &symbol) == 0 &&
+            symbol != nullptr)
+        {
+            cached = reinterpret_cast<GetProcessNameFn>(symbol);
+            return cached;
+        }
+
+        return nullptr;
+    }
+
+    bool find_pid(int &pid, std::string &error, int &err)
+    {
+        err = 0;
+
+        // 1. OrbisOS-native: sceKernelGetProcessName over PIDs 1..4096.
+        const GetProcessNameFn name_fn = resolve_process_name_fn();
+        if (name_fn != nullptr)
+        {
+            const ShelluiProcessNameLookup lookup = [name_fn](int candidate) -> std::string {
+                char buffer[kShelluiProcessNameBytes];
+                std::memset(buffer, 0, sizeof(buffer));
+                if (name_fn(static_cast<int32_t>(candidate), buffer) != 0)
+                    return std::string();
+                buffer[sizeof(buffer) - 1] = '\0';
+                return std::string(buffer);
+            };
+
+            const int found = scan_pids_for_shellui(lookup, kShelluiScanMaxPid);
             if (found > 0)
             {
                 pid = found;
+                discovery_method_ = "sceKernelGetProcessName";
                 return true;
             }
 
-            error = "SceShellUI is not in the process table";
-            err = 0;
-            return false;
+            error = "SceShellUI was not found by sceKernelGetProcessName";
+        }
+        else
+        {
+            error = "sceKernelGetProcessName is unavailable";
         }
 
+        // 2. procfs fallback: /mnt/proc (OrbisOS) then /proc.
+        static const char *const kProcRoots[] = {"/mnt/proc", "/proc"};
+        for (const char *root : kProcRoots)
+        {
+            const int found = scan_procfs_for_shellui(root, kShelluiScanMaxPid);
+            if (found > 0)
+            {
+                pid = found;
+                discovery_method_ = std::string("procfs:") + root;
+                return true;
+            }
+        }
+
+        error += "; no SceShellUI entry in /mnt/proc or /proc";
         return false;
     }
 
@@ -945,6 +1050,7 @@ private:
     }
 
     std::string log_path_;
+    std::string discovery_method_;
     ShelluiInjectionResult result_;
 };
 

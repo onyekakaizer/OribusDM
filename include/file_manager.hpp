@@ -5,9 +5,11 @@
  * on a workstation and carries no dependency on the download engine.
  *
  * Listing rules:
- *   - internal dotfiles (.oribusdm.lock, .oribusdm_prx.log,
- *     .oribusdm_inject.log, ...) and incomplete "<file>.part" temporaries are
- *     NEVER listed; they are implementation detail, not installable files;
+ *   - non-log dotfiles (.oribusdm.lock, ...) and incomplete "<file>.part"
+ *     temporaries are NEVER listed; they are implementation detail;
+ *   - every "*.log" file, including the hidden .oribusdm_prx.log and
+ *     .oribusdm_inject.log, stays visible so the Web UI can render its View
+ *     button (v1.0.33);
  *   - every other regular file in the folder is listed, so leftovers from older
  *     sessions can always be cleaned up;
  *   - a "<file>.state" sidecar is hidden while "<file>" exists, because it is
@@ -78,11 +80,21 @@ struct FileListing
 // v1.0.32: entries that must never appear in SAVED FILES / GET /api/files.
 // Internal dotfiles and incomplete .part temporaries are hidden; a finished
 // payload (including a `.pkg`) is shown.
+inline bool saved_file_is_log(const std::string &name)
+{
+    return ends_with_ci(name, ".log");
+}
+
 inline bool saved_file_is_hidden(const std::string &name)
 {
-    if (name.empty() || name[0] == '.')
+    if (name.empty())
         return true;
-    return ends_with_ci(name, ".part");
+    if (ends_with_ci(name, ".part"))
+        return true;
+    // Dotfiles are implementation detail, except logs the user can inspect.
+    if (name[0] == '.' && !saved_file_is_log(name))
+        return true;
+    return false;
 }
 
 // Reject anything that could escape the save directory: "", ".", "..",

@@ -10,6 +10,7 @@
 #include "chunk_plan.hpp"
 #include "disk_space.hpp"
 #include "download_state.hpp"
+#include "fresh_link.hpp"
 #include "hot_refresh.hpp"
 #include "http_client.hpp"
 #include "http_util.hpp"
@@ -105,6 +106,19 @@ struct IdmEngine::Job
     // Requests currently inside HttpClient::fetch() (primary or probe).
     std::atomic<int> active_fetches{0};
 
+    // v1.0.33 "fresh link will boost speed" advisory. The counters are fed by
+    // the receive/retry paths; the monitor turns them into one flag.
+    std::atomic<bool> fresh_link_recommended{false};
+    std::atomic<int> fresh_link_reason{0};
+    std::atomic<int> rejected_new_requests{0};
+    std::atomic<int> connection_failures{0};
+    std::atomic<int> standby_refill_failures{0};
+    std::atomic<uint64_t> last_rejection_at{0};
+    std::atomic<uint64_t> last_connection_failure_at{0};
+    std::atomic<uint64_t> last_standby_failure_at{0};
+    std::atomic<double> peak_speed{0.0};
+    std::atomic<uint64_t> low_speed_since{0};
+
     // v1.0.32 lock-free telemetry: incremented by the receive sink on every
     // sceHttpReadData() result, before any scheduler or disk queue step. The
     // monitor turns the last exactly-one-second delta into raw speed, so a
@@ -197,6 +211,37 @@ namespace {
 void clear_expiry_strikes(IdmEngine::Job &job)
 {
     job.expiry_strikes.store(0);
+}
+
+// v1.0.33: a fresh link resets every degradation signal and the session peak.
+void reset_fresh_link_state(IdmEngine::Job &job)
+{
+    job.fresh_link_recommended.store(false);
+    job.fresh_link_reason.store(0);
+    job.rejected_new_requests.store(0);
+    job.connection_failures.store(0);
+    job.standby_refill_failures.store(0);
+    job.last_rejection_at.store(0);
+    job.last_connection_failure_at.store(0);
+    job.last_standby_failure_at.store(0);
+    job.peak_speed.store(0.0);
+    job.low_speed_since.store(0);
+}
+
+bool fresh_signal_recent(uint64_t last_at, uint64_t now)
+{
+    return last_at != 0 && now >= last_at && now - last_at <= kFreshLinkSignalWindowMs;
+}
+
+void note_rejected_request(IdmEngine::Job &job)
+{
+    // Only a rejection while authenticated sockets are still draining is a
+    // token-degradation signal; a lone 401 on an empty job is just LinkExpired.
+    if (job.active_fetches.load() > 1)
+    {
+        job.rejected_new_requests.fetch_add(1);
+        job.last_rejection_at.store(now_ms());
+    }
 }
 
 // Set the latch only once, keeping the original timestamp so the grace window
@@ -814,6 +859,7 @@ bool IdmEngine::refresh_url(uint64_t id, const std::string &new_url,
     // the warmer to re-arm the new URL immediately when process() restarts.
     HttpClient::clear_standby_connections();
     job->warm_immediately.store(true);
+    reset_fresh_link_state(*job);
 
     const HotRefreshTarget refreshed = job->target_snapshot();
     ORIBUS_LOG_INFO("job %llu refreshed: %s -> %s (%s, state %s)",
@@ -958,6 +1004,7 @@ bool IdmEngine::hot_refresh_url(uint64_t id, const std::string &new_url,
     // URL and re-warm the pool for the new one without the initial delay.
     HttpClient::clear_standby_connections();
     job->warm_immediately.store(true);
+    reset_fresh_link_state(*job);
 
     // Persist the fresh URL with the current completed intervals. A job that
     // already settled into LinkExpired must load this sidecar without being
@@ -1183,6 +1230,9 @@ std::vector<JobInfo> IdmEngine::jobs() const
         info.custom_headers = !target.referer.empty() || !target.cookie.empty();
         info.link_expired = job->link_expired.load();
         info.active_streams = job->active_fetches.load();
+        info.fresh_link_recommended = job->fresh_link_recommended.load();
+        info.fresh_link_reason = fresh_link_reason_text(
+            static_cast<FreshLinkReason>(job->fresh_link_reason.load()));
         info.pause_requested = job->pause_req.load();
         result.push_back(info);
     }
@@ -1544,6 +1594,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     job->speed.store(0.0);
     job->bytes_received.store(0);
     job->expiry_strikes.store(0);
+    reset_fresh_link_state(*job);
     job->error.clear();
 
     // v1.0.32: a fresh run must never reuse a standby socket that was
@@ -1794,6 +1845,15 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 return ClaimResult::Done;
             }
 
+            // v1.0.33: a transport failure that delivered nothing is a fresh
+            // connection that could not open. The monitor uses it to explain a
+            // collapsed stream count.
+            if (status == 0 && bytes == 0)
+            {
+                job->connection_failures.fetch_add(1);
+                job->last_connection_failure_at.store(now_ms());
+            }
+
             if (job->cancel_req.load() || !impl_->running.load())
                 return ClaimResult::Cancelled;
             if (job->pause_req.load())
@@ -1829,6 +1889,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 else
                     snprintf(message, sizeof(message), "HTTP %d (link expired)", status);
                 note_error(message);
+                note_rejected_request(*job);
 
                 const int strikes = job->expiry_strikes.fetch_add(1) + 1;
                 if (link_expiry_strike_latches(strikes))
@@ -1936,6 +1997,10 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
             if (ranged && (status == 429 || status == 503))
             {
+                // A throttled fresh request is the same early-degradation signal
+                // as a 401/403/410: the token/edge limit is biting while other
+                // sockets still drain.
+                note_rejected_request(*job);
                 job->throttle_status.store(status);
                 job->throttled.store(true);
                 {
@@ -2128,6 +2193,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             if (hedge_probe_outcome(status, payload_invalid) ==
                 HedgeProbeOutcome::LatchLinkExpired)
             {
+                note_rejected_request(*job);
                 // v1.0.32: standby probes obey the same 3-strike rule as a
                 // Range request. One or two expired probes only park the probe
                 // pool; the third trips the refresh flow.
@@ -2611,9 +2677,19 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                         const int warmed = HttpClient::prewarm_standby(
                             warm_url, warm_target.auth(), free_slots, warm_cancelled);
                         if (warmed > 0)
+                        {
                             ORIBUS_LOG_INFO("[standby] %d connection(s) pre-warmed (%d parked)",
                                             warmed,
                                             HttpClient::standby_available(warm_url));
+                        }
+                        else if (!warm_cancelled())
+                        {
+                            // v1.0.33: the pool could not be refilled; a
+                            // sustained speed drop then means a fresh link is
+                            // the only way back to full speed.
+                            job->standby_refill_failures.fetch_add(1);
+                            job->last_standby_failure_at.store(now_ms());
+                        }
                     }
                 }
 
@@ -2696,6 +2772,10 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         bool window_primed[kMaxWorkers] = {};
         bool window_ready[kMaxWorkers] = {};
 
+        // v1.0.33: consecutive healthy ticks before the fresh-link banner
+        // clears itself (2 s of recovery at the 250 ms tick).
+        int fresh_healthy_ticks = 0;
+
         while (!workers_done.load())
         {
             sceKernelUsleep(kMonitorTickMs * 1000);
@@ -2715,6 +2795,72 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             // --- 1-second raw speed -----------------------------------
             job->speed.store(speed_meter.observe(
                 now_raw, job->bytes_received.load(std::memory_order_relaxed)));
+
+            // --- v1.0.33 fresh-link advisory ---------------------------
+            // A degrading token usually warns before it dies: fresh requests
+            // are rejected while sockets still drain, the pool collapses, or
+            // the rate sits far below the session peak. Surface one advisory
+            // flag so the user can paste a new link at full speed.
+            {
+                const double current_speed = job->speed.load();
+                if (current_speed > job->peak_speed.load())
+                    job->peak_speed.store(current_speed);
+                const double peak = job->peak_speed.load();
+
+                if (peak > 1.0 && current_speed < peak * kFreshLinkSpeedRatio)
+                {
+                    if (job->low_speed_since.load() == 0)
+                        job->low_speed_since.store(now_raw);
+                }
+                else
+                {
+                    job->low_speed_since.store(0);
+                }
+
+                int live_streams = 0;
+                {
+                    std::lock_guard<std::mutex> guard(job->range_mutex);
+                    live_streams = job->ranges.active_count();
+                }
+
+                FreshLinkInputs inputs;
+                inputs.link_expired = job->link_expired.load();
+                inputs.rejections_recent =
+                    fresh_signal_recent(job->last_rejection_at.load(), now_raw);
+                inputs.connection_failures_recent =
+                    fresh_signal_recent(job->last_connection_failure_at.load(), now_raw);
+                inputs.standby_refills_failing =
+                    fresh_signal_recent(job->last_standby_failure_at.load(), now_raw);
+                inputs.active_streams = live_streams;
+                inputs.target_streams = job->chunk_count;
+                inputs.speed_bps = current_speed;
+                inputs.peak_speed_bps = peak;
+                const uint64_t low_since = job->low_speed_since.load();
+                inputs.low_speed_ms = low_since != 0 && now_raw >= low_since
+                                          ? now_raw - low_since
+                                          : 0;
+
+                const FreshLinkReason reason = evaluate_fresh_link(inputs);
+                if (reason != FreshLinkReason::None)
+                {
+                    job->fresh_link_reason.store(static_cast<int>(reason));
+                    job->fresh_link_recommended.store(true);
+                    fresh_healthy_ticks = 0;
+                }
+                else if (job->fresh_link_recommended.load())
+                {
+                    if (++fresh_healthy_ticks >= 8)
+                    {
+                        job->fresh_link_recommended.store(false);
+                        job->fresh_link_reason.store(0);
+                        fresh_healthy_ticks = 0;
+                    }
+                }
+                else
+                {
+                    fresh_healthy_ticks = 0;
+                }
+            }
 
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_save).count() >=
                 kStateSaveIntervalMs)

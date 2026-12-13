@@ -99,6 +99,12 @@ struct JobInfo
     // requests currently inside HttpClient::fetch() (including probes).
     bool link_expired = false;
     int active_streams = 0;
+
+    // v1.0.33: the signed URL is degrading (rejections, a collapsed stream
+    // count, or a sustained drop from the session peak) while the transfer is
+    // still draining. A fresh link restores full speed without a restart.
+    bool fresh_link_recommended = false;
+    std::string fresh_link_reason;
     // A pause request landed while the job was still downloading. The state
     // stays Downloading until the workers settle, so the API/UI use this flag
     // to show "Pausing..." instead of offering a duplicate Pause.

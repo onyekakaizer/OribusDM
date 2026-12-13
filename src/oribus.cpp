@@ -5,6 +5,7 @@
 
 #include "boot_log.hpp"
 #include "ps4_statfs.hpp"
+#include "storage_log_gate.hpp"
 #include "ps4_modules.hpp"
 #include "storage_diag.hpp"
 #include "storage_info.hpp"
@@ -619,6 +620,11 @@ namespace {
 std::mutex g_storage_diag_mutex;
 std::string g_storage_diag = "storage diagnostic not collected yet";
 
+// v1.0.33: /api/status polls the readout continuously. Log a provider miss once
+// per (path, reason) instead of on every poll, so oribusdm.log stays readable.
+std::mutex g_storage_miss_mutex;
+StorageMissLogGate g_storage_miss_gate;
+
 void record_storage_diag(const std::string &text)
 {
     std::lock_guard<std::mutex> guard(g_storage_diag_mutex);
@@ -885,8 +891,17 @@ StorageInfo storage_info(const std::string &path)
         }
         else if (!reading.detail.empty())
         {
-            ORIBUS_LOG_INFO("[storage] primary provider miss for %s: %s",
-                            path.c_str(), reading.detail.c_str());
+            bool log_once = false;
+            {
+                std::lock_guard<std::mutex> guard(g_storage_miss_mutex);
+                log_once = g_storage_miss_gate.should_log(path, reading.detail);
+            }
+            if (log_once)
+            {
+                ORIBUS_LOG_INFO("[storage] primary provider miss for %s: %s "
+                                "(logged once per path/reason)",
+                                path.c_str(), reading.detail.c_str());
+            }
         }
     }
 

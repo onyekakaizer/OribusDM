@@ -219,6 +219,16 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
   .hotrefresh button.apply {
     flex: 0 0 auto; background: linear-gradient(145deg, #ffb020, #d98a00); color: #1b1408;
   }
+  .freshlink {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    margin-top: 10px; padding: 10px 12px; border-radius: 12px;
+    border: 1px solid #2f6fe0; background: linear-gradient(180deg, rgba(76,141,255,.18), rgba(76,141,255,.07));
+  }
+  .freshlink .pill {
+    color: #cfe0ff; font-size: 13px; font-weight: 800; letter-spacing: .01em;
+  }
+  .freshlink .why { color: #9fb8dd; font-size: 12px; flex: 1 1 auto; }
+  .freshlink button.mini { flex: 0 0 auto; }
   .pathtag { text-transform: none; letter-spacing: 0; color: var(--muted); font-weight: 400; }
   .file {
     display: flex; align-items: center; gap: 10px;
@@ -478,6 +488,10 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
       // still drain. That is the one case where a fresh URL must be applied
       // without pausing the transfer.
       var hotExpired = (j.state === 'Downloading' && j.link_expired === true);
+      // v1.0.33: the token is degrading but not expired yet. Offer the same
+      // hot-refresh flow before the transfer stalls completely.
+      var freshRecommended = (j.state === 'Downloading' && j.fresh_link_recommended === true);
+      var showHot = hotExpired || freshRecommended;
       var activeStreams = Number(j.active_streams || 0);
       // v1.0.25 controls. `pause_requested` is returned by the control API the
       // moment a pause lands, before the workers have drained their sockets.
@@ -534,12 +548,25 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
         html += '</div>';
       }
 
-      if (hotExpired) {
+      if (freshRecommended) {
+        html += '<div class="freshlink" data-freshbanner="' + j.id + '">' +
+          '<span class="pill">Fresh link will boost speed</span>' +
+          (j.fresh_link_reason
+            ? '<span class="why">' + esc(j.fresh_link_reason) + '</span>' : '') +
+          '<button class="mini primary" type="button" data-fresh="' + j.id + '">' +
+          'Refresh Link</button></div>';
+      }
+
+      if (showHot) {
         var hotValue = (hotDraft[j.id] || {}).url || '';
         html += '<div class="hotrefresh" data-hotform="' + j.id + '">' +
-          '<div class="hotline">Link token expired (' + esc(activeStreams) + ' stream' +
-          (activeStreams === 1 ? '' : 's') + ' still draining) &mdash; paste a fresh link to ' +
-          'restore full speed without stopping</div>' +
+          '<div class="hotline">' +
+          (hotExpired
+            ? 'Link token expired (' + esc(activeStreams) + ' stream' +
+              (activeStreams === 1 ? '' : 's') + ' still draining)'
+            : 'Current link is degrading (' + esc(activeStreams) + ' stream' +
+              (activeStreams === 1 ? '' : 's') + ' still draining)') +
+          ' &mdash; paste a fresh link to restore full speed without stopping</div>' +
           '<label class="hotlabel" for="hot-' + j.id + '">Hot-Refresh Link</label>' +
           '<input id="hot-' + j.id + '" class="hot-url" data-hotdraft="' + j.id + '" ' +
           'autocapitalize="off" autocorrect="off" spellcheck="false" ' +
@@ -964,10 +991,14 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
         for (var i = 0; i < data.files.length; i++) {
           var f = data.files[i];
           var action = '';
-          // The application log is the first thing to open when a download
-          // misbehaves: one click shows it in a new tab via GET /api/log.
-          if (!f.sidecar && String(f.name).toLowerCase() === 'oribusdm.log') {
-            action += '<a class="mini" href="api/log" target="_blank" rel="noopener">View</a>';
+          // Every .log file is viewable (v1.0.33): oribusdm.log, the PRX status
+          // log and the injection breadcrumbs all open in a new tab.
+          var fileName = String(f.name);
+          if (!f.sidecar && /\.log$/i.test(fileName)) {
+            var logHref = fileName.toLowerCase() === 'oribusdm.log'
+              ? 'api/log'
+              : 'api/log?file=' + encodeURIComponent(fileName);
+            action += '<a class="mini" href="' + logHref + '" target="_blank" rel="noopener">View</a>';
           }
           if (f.active) {
             action += '<span class="badge active">ACTIVE</span>' +
@@ -1152,6 +1183,17 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
     var control = event.target.closest('[data-control]');
     var toggle = event.target.closest('[data-refresh]');
     var send = event.target.closest('[data-send]');
+    var freshButton = event.target.closest('[data-fresh]');
+    if (freshButton) {
+      var freshId = freshButton.getAttribute('data-fresh');
+      var freshInput = document.getElementById('hot-' + freshId);
+      if (freshInput) {
+        if (freshInput.scrollIntoView) freshInput.scrollIntoView({ block: 'center' });
+        freshInput.focus();
+      }
+      return;
+    }
+
     var hotApply = event.target.closest('[data-hot-apply]');
 
     if (control) {
@@ -2334,9 +2376,25 @@ struct WebPasteServer::Impl : public std::enable_shared_from_this<WebPasteServer
         }
         else if (request.method == "GET" && path == kLogEndpointPath)
         {
-            // One-click log viewer: the last 64 KiB of /data/pkg/oribusdm.log,
-            // served as plain text so the browser renders it directly.
-            const std::string body = log_tail_body(kLogPath);
+            // One-click log viewer: the last 64 KiB of oribusdm.log by default.
+            // v1.0.33: ?file=<name> opens any .log in the save folder (the PRX
+            // status and injection breadcrumb logs included). Only a safe
+            // basename ending in .log is accepted.
+            const std::string requested = query_parameter(request.path, "file");
+            std::string log_path = kLogPath;
+            if (!requested.empty())
+            {
+                const std::string directory =
+                    engine ? engine->target() : std::string(kDataDir);
+                if (!is_safe_file_name(requested) || !saved_file_is_log(requested))
+                {
+                    send_response(fd, 400, "Bad Request", kLogContentType,
+                                  "not a viewable log file\n");
+                    return;
+                }
+                log_path = path_join(directory, requested);
+            }
+            const std::string body = log_tail_body(log_path);
             send_response(fd, 200, "OK", kLogContentType, body);
         }
         else if (request.method == "POST" && path == "/api/stream-session")

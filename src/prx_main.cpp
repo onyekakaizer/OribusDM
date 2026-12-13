@@ -423,6 +423,11 @@ __attribute__((visibility("default"))) int32_t module_start(size_t argc, const v
         return 0;
 
     const PrxHostIdentity host_identity = prx_guard_state_identity(g_host_guard);
+
+    // v1.0.33: share the application log so every injection breadcrumb this
+    // module writes is also visible under "View" on oribusdm.log.
+    log_init();
+
     prx_breadcrumb(kInjectStagePrxEnter, true, 0,
                    "pid=" + std::to_string(static_cast<long>(getpid())));
 
