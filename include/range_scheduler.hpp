@@ -50,16 +50,20 @@ static_assert(kFirstReserveSlot == 16 && kLastReserveSlot == 19,
 // Straggler (hedged reserve) policy
 //----------------------------------------------------------------------------
 // The monitor samples each live worker's position and keeps a rolling speed
-// window. A worker is replaced once its windowed speed falls under half of the
+// window. A worker is replaced once its windowed speed falls under 60% of the
 // active pool's per-worker average with at least kStealMinBytes left, and never
-// during the first 4 seconds of the job (connection setup is not a straggler).
-// A reserve whose probe fails is parked for 5 seconds so a flapping CDN does not
+// during the first 2 seconds of the job (connection setup is not a straggler).
+// A reserve whose probe fails is parked for 2 seconds so a flapping CDN does not
 // burn a slot per monitor tick; a probe that returns 401/403/410 latches
 // job.link_expired immediately instead (see http_status_is_link_expired()).
-constexpr uint32_t kHedgeWarmupMs    = 4000;
-constexpr uint32_t kWorkerSpeedWindowMs = 3000;
-constexpr double   kStragglerRatio   = 0.50;
-constexpr uint32_t kHedgeCooldownMs  = 5000;
+//
+// The 2 s / 2 s / 60% / 2 s ladder replaces a throttled stream in roughly 2-3 s
+// (warmup + one window), which is what keeps the sustained floor near the
+// 20-25 MB/s ceiling instead of dipping for 7-17 s.
+constexpr uint32_t kHedgeWarmupMs    = 2000;
+constexpr uint32_t kWorkerSpeedWindowMs = 2000;
+constexpr double   kStragglerRatio   = 0.60;
+constexpr uint32_t kHedgeCooldownMs  = 2000;
 
 inline bool hedge_slot_is_reserve(int slot)
 {
@@ -71,8 +75,8 @@ inline bool hedge_warmup_elapsed(uint64_t now, uint64_t started_at)
     return now >= started_at && now - started_at >= kHedgeWarmupMs;
 }
 
-// "Slower than half the pool": a worker at exactly 50% of the average is kept,
-// so only genuinely sluggish streams are replaced.
+// "Slower than 60% of the pool": a worker at exactly the threshold is kept, so
+// only genuinely sluggish streams are replaced.
 inline bool hedge_is_straggler(double worker_bps, double pool_average_bps)
 {
     return worker_bps < pool_average_bps * kStragglerRatio;

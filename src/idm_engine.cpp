@@ -1470,10 +1470,20 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 return ClaimResult::Exit;
             }
 
-            ORIBUS_LOG_WARN("retrying %s slot %d (%s), attempt %d/%d",
+            // Deterministic per-slot jitter on top of the exponential backoff:
+            // without it, several slots that failed at the same moment retry on
+            // the same millisecond and re-trigger 0x804101C9 (HTTP BUSY).
+            const uint32_t retry_jitter_ms = worker_retry_jitter_ms(slot);
+
+            ORIBUS_LOG_WARN("retrying %s slot %d (%s), attempt %d/%d (+%u ms jitter)",
                             job->filename.c_str(), slot,
                             error.empty() ? "network error" : error.c_str(),
-                            attempts, kMaxRetriesPerChunk);
+                            attempts, kMaxRetriesPerChunk,
+                            static_cast<unsigned>(retry_jitter_ms));
+
+            if (retry_jitter_ms > 0 &&
+                !(job->cancel_req.load() || job->pause_req.load() || !impl_->running.load()))
+                sceKernelUsleep(retry_jitter_ms * 1000);
 
             for (int sleep_slice = 0; sleep_slice < attempts * 5; ++sleep_slice)
             {

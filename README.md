@@ -12,7 +12,7 @@ POSIX-socket web UI, all in C++17.
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 676](https://img.shields.io/badge/host%20tests-689%20passing-brightgreen)
+![Host tests: 687](https://img.shields.io/badge/host%20tests-700%20passing-brightgreen)
 ![Version](https://img.shields.io/badge/release-v1.0.20-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
@@ -43,8 +43,8 @@ GoldHEN's package installer already watches.
 | Capability | Detail |
 | --- | --- |
 | Parallel ranged downloads | **16 primary** `Range:` streams + **4 hedged reserves** (20 connections max), re-split on completion |
-| Straggler handling | after 4 s, any stream under 50% of the 3 s pool average is raced by one of four reserves; the live socket is only dropped after the probe proves itself |
-| Disk I/O | **512 KiB** lock-free per-worker arena, one positional `pwrite()` per flush (`ChunkWriter`) |
+| Straggler handling | after 2 s, any stream under 60% of the 2 s pool average is raced by one of four reserves; throttled streams are replaced in ~2-3 s |
+| Disk I/O | **256 KiB** `sceHttpReadData` chunks feeding a **512 KiB** lock-free arena, one positional `pwrite()` per flush (`ChunkWriter`) |
 | Pre-allocation | `ftruncate()` reserves the extent before the first byte |
 | Free-space guard | `fstatfs()`/`getfsstat()` pre-flight with a **64 MiB** safety margin |
 | Resume | persistent `.state` sidecar, offset-exact across reboots |
@@ -53,7 +53,7 @@ GoldHEN's package installer already watches.
 | Redirects | `301`/`302`/`303`/`307`/`308` followed on probe and every range request (5 hops, cross-host), HTML-for-binary rejected |
 | Diagnostics | one-click **View** for `oribusdm.log` (64 KiB tail), live `storage_diag` in `/api/status` |
 | Direct install | drag & drop a `.pkg`: BGFT/ShellCore streams it from the browser through a loopback Range relay into `/user/app` |
-| Startup | worker connects staggered by **35 ms** per slot to avoid `0x804101C9` handshake bursts |
+| Startup/retry | worker connects staggered by **35 ms** per slot and retries jittered by `(slot * 37) % 150 ms` to avoid `0x804101C9` bursts |
 | Session-gated hosts | custom `Referer` / `Cookie` injection on probe and chunks |
 | Archives | streaming ZIP extraction on console (zip-slip safe) |
 
@@ -138,19 +138,20 @@ Two mechanisms adapt to stragglers without ever risking a live socket:
   simply stops at the new boundary) and takes the upper half. The lower threshold
   keeps all 16 streams working right up to 100% instead of parking a worker next
   to a sub-4 MiB tail.
-* **Hedged reserve (16 + 4).** After a **4 s** warmup, every worker whose rolling
-  **3 s** speed is below **50%** of the active pool's per-worker average (with at
+* **Hedged reserve (16 + 4).** After a **2 s** warmup, every worker whose rolling
+  **2 s** speed is below **60%** of the active pool's per-worker average (with at
   least **2 MiB** left) gets a reserve probe: a fresh request at its current
   offset while the slow socket keeps running. Four reserves mean several
   throttled CDN streams are raced in the same monitor tick instead of queueing
   behind a single hedge slot. Only when a probe returns `206` **and** delivers its
   first clean chunk does OribusDM clamp the victim and hand the remaining span to
   the reserve; the old socket closes, so the active count returns to 16. A probe
-  that fails (timeout, `5xx`, or a `200` mismatch) is abandoned with a **5 s**
+  that fails (timeout, `5xx`, or a `200` mismatch) is abandoned with a **2 s**
   cooldown and the live socket is left completely untouched; `401`/`403`/`410`
   still latch `link_expired` on the first strike. The commit also verifies the
   victim still owns the same claim, so a worker that finished and moved on during
-  the probe can never be clamped by mistake.
+  the probe can never be clamped by mistake. Together, warmup + one window means
+  a throttled stream is normally replaced within **2-3 seconds**.
 * **Single-strike latch.** The first `401`/`403`/`410` (or an expired `200`
   mismatch) on a steal or a hedge flips a job-wide `link_expired` latch. A
   stolen span is handed back to the victim by extending its end when it is still
@@ -246,7 +247,13 @@ Sixteen TLS handshakes in the same millisecond are what triggered
 `0x804101C9` (`SCE_HTTP_ERROR_BUSY` / CDN handshake rate limits) and made the
 first second of a download unreliable. Primary slot *n* now waits *n* × **35 ms**
 (0–525 ms across slots 0–15) before its first `Range` request; the four reserve
-hedge slots stay demand-driven and unstaggered. The full ladder is compiled and
+hedge slots stay demand-driven and unstaggered.
+
+The same collision returns mid-transfer when several slots retry after a transient
+error: identical backoffs expire on the same millisecond and burst the HTTP stack
+again. Every retry now adds a deterministic per-slot offset
+**`(slot * 37) % 150 ms`** — `0, 37, 74, 111, 148, 35, …` for slots 0–15, all
+distinct — so a retry storm is spread over 150 ms. Both schedules are compiled and
 host-tested, so the spacing cannot drift.
 
 ### Quiet probe logs and live `storage_diag`
@@ -485,7 +492,7 @@ Other useful targets: `make assets` (regenerate `icon0`/`pic0`/`pic1`),
 ### Host test suite
 
 The console-independent logic — PKG header/SFO parsing, the pull/push stream
-relay, BGFT install-state mapping, the 35 ms worker stagger, `storage_diag`
+relay, BGFT install-state mapping, the 35 ms stagger and retry jitter, `storage_diag`
 formatting, range partitioning, hedge policy, the 512 KiB coalescer, redirect
 resolution, the HTML-for-binary guard, log tailing, saved-file sizes, `getfsstat`
 mount matching, the state codec, URL sanitising, request framing, archive
@@ -499,8 +506,8 @@ extraction and free-space policy — builds and runs on a workstation under
 /tmp/oribus_host_test
 ```
 
-**689 assertions across 32 host test groups.** Without an archive fixture the
-extraction group is skipped (676 assertions); to run all of them, generate the
+**700 assertions across 32 host test groups.** Without an archive fixture the
+extraction group is skipped (687 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash

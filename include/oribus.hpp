@@ -43,13 +43,17 @@ constexpr uint64_t kMinRangedSize  = 1 * 1024 * 1024;   // below 1 MiB: single s
 // Both buffers are heap-allocated per worker (never on the thread stack):
 //   read  - what one sceHttpReadData() call may return in one go
 //   write - how much one worker coalesces before a single positional pwrite()
-// 512 KiB keeps 16 streams to one write per half megabyte and turns the
-// per-stream writes into HDD-friendly sequential extents: a PS4 HDD seek costs
-// milliseconds, so writing every 8-64 KiB socket fragment straight through is
-// what made the sustained-floor dip.
+// A 256 KiB receive buffer minimises userland/kernel syscall overhead at
+// >20 MB/s, and exactly two reads fill the 512 KiB write arena. 512 KiB keeps
+// 16 streams to one write per half megabyte and turns the per-stream writes
+// into HDD-friendly sequential extents: a PS4 HDD seek costs milliseconds, so
+// writing every 8-64 KiB socket fragment straight through is what made the
+// sustained-floor dip.
 constexpr uint32_t kReadBufferSize  = 256 * 1024;
 constexpr uint32_t kWriteBufferSize = 512 * 1024;
-static_assert(kWriteBufferSize >= 512 * 1024, "per-worker write coalescing is 512 KiB");
+static_assert(kReadBufferSize == 262144, "sceHttpReadData chunk is 256 KiB");
+static_assert(kWriteBufferSize == 2 * kReadBufferSize,
+              "two 256 KiB reads fill the 512 KiB write arena");
 
 // ---------------------------------------------------------------------------
 // String helpers

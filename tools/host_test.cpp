@@ -998,21 +998,21 @@ void test_hedge_policy()
     check(!hedge_slot_is_reserve(15), "primary slots are not reserve slots");
     check(!hedge_slot_is_reserve(20), "no slot past 19 exists");
 
-    // 4 s warmup: connection setup is not a straggler.
-    check(kHedgeWarmupMs == 4000, "hedge warmup is 4 seconds");
-    check(!hedge_warmup_elapsed(3999, 0), "3999 ms is still inside the warmup");
-    check(hedge_warmup_elapsed(4000, 0), "4000 ms ends the warmup");
-    check(hedge_warmup_elapsed(9000, 4000), "warmup is measured from the job start");
-    check(!hedge_warmup_elapsed(1000, 4000), "a clock that went backwards is not ready");
+    // 2 s warmup: connection setup is not a straggler.
+    check(kHedgeWarmupMs == 2000, "hedge warmup is 2 seconds");
+    check(!hedge_warmup_elapsed(1999, 0), "1999 ms is still inside the warmup");
+    check(hedge_warmup_elapsed(2000, 0), "2000 ms ends the warmup");
+    check(hedge_warmup_elapsed(7000, 2000), "warmup is measured from the job start");
+    check(!hedge_warmup_elapsed(1000, 2000), "a clock that went backwards is not ready");
 
-    // 50% of the per-worker rolling 3-second average.
-    check(kWorkerSpeedWindowMs == 3000, "per-worker speed window is 3 seconds");
-    check(kStragglerRatio == 0.50, "straggler threshold is 50% of the pool average");
+    // 60% of the per-worker rolling 2-second average.
+    check(kWorkerSpeedWindowMs == 2000, "per-worker speed window is 2 seconds");
+    check(kStragglerRatio == 0.60, "straggler threshold is 60% of the pool average");
     const double pool = 10.0 * static_cast<double>(mib);
-    check(hedge_is_straggler(4.9 * static_cast<double>(mib), pool),
-          "a stream at 49% of the pool is a straggler");
-    check(!hedge_is_straggler(5.0 * static_cast<double>(mib), pool),
-          "a stream at exactly 50% is kept");
+    check(hedge_is_straggler(5.9 * static_cast<double>(mib), pool),
+          "a stream at 59% of the pool is a straggler");
+    check(!hedge_is_straggler(6.0 * static_cast<double>(mib), pool),
+          "a stream at exactly 60% is kept");
     check(!hedge_is_straggler(8.0 * static_cast<double>(mib), pool),
           "a stream above the threshold is kept");
 
@@ -1023,9 +1023,9 @@ void test_hedge_policy()
     check(!hedge_is_candidate(true, 2 * mib - 1, 1.0 * static_cast<double>(mib), pool),
           "below 2 MiB remaining there is nothing worth replacing");
 
-    // 5 s cooldown after a failed probe, single-strike latch on 401/403/410.
-    check(kHedgeCooldownMs == 5000, "failed-probe cooldown is 5 seconds");
-    check(hedge_cooldown_deadline(1000) == 6000, "cooldown deadline is now + 5 s");
+    // 2 s cooldown after a failed probe, single-strike latch on 401/403/410.
+    check(kHedgeCooldownMs == 2000, "failed-probe cooldown is 2 seconds");
+    check(hedge_cooldown_deadline(1000) == 3000, "cooldown deadline is now + 2 s");
     check(hedge_probe_outcome(500, false) == HedgeProbeOutcome::Cooldown,
           "a 500 parks the hedge pool");
     check(hedge_probe_outcome(401, false) == HedgeProbeOutcome::LatchLinkExpired,
@@ -1042,7 +1042,9 @@ void test_chunk_writer()
 {
     printf("[chunk-writer]\n");
 
+    check(kReadBufferSize == 262144, "sceHttpReadData chunk is 256 KiB");
     check(kWriteBufferSize == 512 * 1024, "per-worker write arena is 512 KiB");
+    check(kWriteBufferSize == 2 * kReadBufferSize, "two 256 KiB reads fill the arena");
 
     const std::string path = "/tmp/oribus_host_chunkwriter.bin";
     remove_file(path);
@@ -1873,6 +1875,32 @@ void test_worker_stagger()
     check(kWorkerConnectStaggerMaxMs == 525, "the full 16-slot window is 525 ms");
     check(worker_connect_delay_ms(16) == 0, "reserve slots are not staggered");
     check(worker_connect_delay_ms(-1) == 0, "negative slots clamp to zero");
+
+    // Retry jitter: (slot * 37) % 150 ms.
+    check(kWorkerRetryJitterStepMs == 37 && kWorkerRetryJitterModuloMs == 150,
+          "retry jitter is (slot * 37) % 150 ms");
+    check(worker_retry_jitter_ms(0) == 0, "slot 0 has no retry jitter");
+    check(worker_retry_jitter_ms(1) == 37, "slot 1 jitters by 37 ms");
+    check(worker_retry_jitter_ms(4) == 148, "slot 4 jitters by 148 ms");
+    check(worker_retry_jitter_ms(5) == 35, "slot 5 wraps modulo 150 ms");
+    check(worker_retry_jitter_ms(15) == 105, "slot 15 jitters by 105 ms");
+    check(worker_retry_jitter_ms(-1) == 0, "negative slots have no jitter");
+
+    bool distinct = true;
+    bool in_range = true;
+    for (int a = 0; a < kMaxConnections; ++a)
+    {
+        const uint32_t jitter = worker_retry_jitter_ms(a);
+        if (jitter >= kWorkerRetryJitterModuloMs)
+            in_range = false;
+        for (int b = a + 1; b < kMaxConnections; ++b)
+        {
+            if (worker_retry_jitter_ms(b) == jitter)
+                distinct = false;
+        }
+    }
+    check(distinct, "all 16 retry jitters are distinct");
+    check(in_range, "every retry jitter stays inside 150 ms");
 }
 
 void test_storage_diag()
