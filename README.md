@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 24-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.23`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.24`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 815](https://img.shields.io/badge/host%20tests-828%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.23-4C8DFF)
+![Host tests: 895](https://img.shields.io/badge/host%20tests-908%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.24-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -47,7 +47,7 @@ GoldHEN's package installer already watches.
 | Receive window | **1 MiB** libSceHttp receive block (`sceHttpSetRecvBlockSize`), plus `SO_RCVBUF`/`TCP_NODELAY` on raw libSceNet sockets |
 | Straggler handling | after 2 s, any stream under 60% of the 2 s pool average is raced by one of four reserves; throttled streams are replaced in ~2-3 s |
 | Tail end | steals continue down to **512 KiB**; below 16 MiB remaining, up to **4 sockets** race the largest range and only the first delivery commits |
-| Disk I/O | **256 KiB** `sceHttpReadData` chunks feeding a **512 KiB** lock-free arena, one positional `pwrite()` per flush (`ChunkWriter`) |
+| Disk I/O | **256 KiB** `sceHttpReadData` chunks feeding a **512 KiB** arena; a bounded **64 MiB** async queue and one writer thread sort/merge blocks into sequential `pwrite()` calls |
 | Pre-allocation | `ftruncate()` reserves the extent before the first byte |
 | Free-space guard | `fstatfs()`/`getfsstat()` pre-flight with a **64 MiB** safety margin |
 | Resume | persistent `.state` sidecar, offset-exact across reboots |
@@ -73,7 +73,7 @@ GoldHEN's package installer already watches.
              ▼
         ┌─────────┐   16 claims + 4 reserve hedge slots:
         │ ENGINE  │     • a 256 KiB read buffer (heap) per worker
-        │ claims  │     • a 512 KiB write arena → one pwrite() extent
+        │ claims  │     • 512 KiB block → bounded async queue → sorted pwrite()
         └────┬────┘     • finished workers bisect the largest claim
              │            (>= 2 MiB); slow spans get a hedged probe
              │  every 2 s: chunk offsets → <file>.state
@@ -95,11 +95,12 @@ GoldHEN's package installer already watches.
    the remainder into the final chunk. Every byte is covered exactly once — a
    property enforced by host tests across awkward sizes.
 3. **Stream.** One worker per range opens its own request, streams into a heap
-   read buffer, and flushes through a batching writer that issues large positional
-   writes instead of thousands of tiny ones.
-4. **Persist.** Chunk offsets are written to a `<file>.state` sidecar every two
-   seconds and on pause/exit, so a crash or power loss resumes exactly where it
-   stopped.
+   read buffer, fills a 512 KiB block, and pushes it onto the bounded async
+   disk queue. One writer thread sorts/merges the batch and issues forward
+   positional writes instead of thousands of interleaved tiny ones.
+4. **Persist.** Only disk-confirmed intervals reach the `<file>.state` sidecar;
+   it is written every two seconds and on pause/exit, so a crash or power loss
+   resumes exactly from the last durable byte.
 5. **Finish — or survive.** On success the file is `fsync`ed, resized to its
    exact length, and optionally extracted. On failure the chunk bitmap is
    flushed and the job becomes Paused / Failed / **Link expired** with the
@@ -176,32 +177,51 @@ Two mechanisms adapt to stragglers without ever risking a live socket:
 Progress is persisted as merged completed byte intervals, so any number of
 splits and hedges survives pause, resume and `Link expired` exactly.
 
-### `ChunkWriter` — 512 KiB lock-free batched positional writes
+### Bounded async offset-sorted disk writer
 
 A socket read rarely returns exactly one buffer's worth of data. Writing every
 fragment straight through turns 24 streams into a storm of small, interleaved HDD
 writes; on a 5400 rpm PS4 drive each seek costs milliseconds, which is exactly
-the occasional 6 MB/s dip in the sustained floor. Each worker therefore owns a
-private **512 KiB** heap arena and issues one `pwrite()` at an absolute offset
-per flush:
+the occasional 6 MB/s dip in the sustained floor. v1.0.24 separates the two
+speeds completely:
 
-* packets are `memcpy`'d into the arena **without taking the range mutex**; the
-  claim boundary is re-read only at flush rate (and after a flush), not once per
-  `recv()`;
-* the single `pwrite()` runs **outside every engine lock**, and only then does
-  the commit callback take the mutex to advance the claim's `done`;
-* the batch lives on the **heap** (`std::vector<uint8_t>`), because download
-  workers run on 1 MiB stacks;
-* `chunk_done` and `done` advance **only after a batch is flushed**, so the
-  `.state` sidecar can never reference bytes still sitting in RAM;
-* a failed flush is sticky and surfaced as a disk error instead of being retried
-  as if it were a network hiccup;
-* the pending batch is flushed on pause/cancel paths too, so a resumed download
-  never re-fetches data it already paid for.
+* each network worker owns a private **512 KiB** heap arena and `memcpy`s
+  `sceHttpReadData` fragments into it without taking the range mutex;
+* a full (or claim-boundary) arena is pushed as `{offset, length, block}` onto a
+  thread-safe **`AsyncDiskWriter`** queue and the worker immediately returns to
+  `sceHttpReadData()` — no `pwrite()` and no HDD seek on the network path;
+* the queue is bounded at **128 × 512 KiB = 64 MiB**, recycled through a free
+  list. A producer waits only when every buffer is in flight (clean TCP
+  backpressure), never on disk I/O itself;
+* one **dedicated writer thread per job** drains each wake-up batch, sorts it by
+  ascending file offset, merges adjacent contiguous blocks into a reusable
+  scratch buffer, and writes forward across the file. That turns 24-way random
+  head thrashing into a forward sequential sweep on `/data/pkg` and
+  `/mnt/usb0`;
+* the range scheduler's live `done` advances at **enqueue** time, so the UI
+  speed, work stealing and hedges still see real-time network bytes;
+* a separate **`DurableProgress`** watermark advances only after `pwrite()`
+  returns. `save_job_state()` serialises only that watermark, so a power loss
+  can never record an unflushed RAM block as downloaded. The `.state` sidecar
+  may therefore lag the UI by one batch; the next resume simply re-fetches those
+  bytes;
+* `flush_and_stop()` is called on pause, cancel, link expiry, disk error and
+  completion. Every queued block is written and the writer thread is joined
+  **before** `close(fd)`; only then does the background durability thread run
+  the final `fsync()`;
+* an `ENOSPC`/`EIO`/short `pwrite()` latches the writer's error, wakes blocked
+  producers, and propagates back through `AsyncChunkWriter` so the job enters
+  `Paused` with the exact storage error (for example
+  `disk write failed at offset …: No space left on device (errno 28)`) instead
+  of silently dropping bytes.
 
-The final durability step is also off the queue thread: once every worker has
-flushed and the size is exact, the job publishes its completion metrics and
-`Completed` state immediately, then a small background thread does the
+The existing `ChunkWriter` remains as the synchronous reference implementation
+exercised by the host tests; the live engine uses `AsyncChunkWriter` from
+`include/async_disk_writer.hpp`.
+
+The final durability step is also off the network path: once every worker has
+stopped and the async queue is flushed, the job publishes its completion metrics
+and `Completed` state immediately, then a small background thread does the
 `fsync()`/`close()` (and removes the `.state` sidecar on success). A 36 GB
 `fsync()` can take seconds, and doing it before the metrics used to make the
 speed readout collapse right at 100%. A sidecar left behind by a crash before
@@ -558,7 +578,7 @@ so the fix is visible on the TV before the transfer stalls.
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.23.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.24.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -597,7 +617,7 @@ make distclean && make release
 ```
 
 `make release` produces `OribusDM.pkg` and a versioned snapshot at
-`releases/OribusDM-v1.0.23.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.24.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -622,7 +642,10 @@ extraction and free-space policy — plus the v1.0.22 **live hot-refresh** polic
 (atomic URL/header swap, latch clearing, progress/claim preservation, HTML and
 size rejection, `/api/status` serialization), the v1.0.23 **HTTP keep-alive**
 state machine (origin matching, `conn_id` reuse across Range requests,
-recreation on network error/EOF/host change), the 24-slot stagger/jitter bounds,
+recreation on network error/EOF/host change), the v1.0.24 **async disk writer**
+(concurrent out-of-order enqueueing, ascending batch sort/coalescing, 64 MiB
+backpressure, free-list reuse, `flush_and_stop` before close, durable
+watermarks, and ENOSPC/error propagation), the 24-slot stagger/jitter bounds,
 and the **clean storage readout** (no `unavailable`, no `0 B free`) — builds and
 runs on a workstation under
 `-DORIBUS_HOST_BUILD`:
@@ -634,8 +657,8 @@ runs on a workstation under
 /tmp/oribus_host_test
 ```
 
-**828 assertions across 37 host test groups.** Without an archive fixture the
-extraction group is skipped (815 assertions); to run all of them, generate the
+**908 assertions across 38 host test groups.** Without an archive fixture the
+extraction group is skipped (895 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash

@@ -9,6 +9,7 @@
  * Usage: host_test <path-to-generated-zip>
  */
 #include "archive_extractor.hpp"
+#include "async_disk_writer.hpp"
 #include "chunk_plan.hpp"
 #include "chunk_writer.hpp"
 #include "clear_confirmation.hpp"
@@ -34,10 +35,15 @@
 #include "worker_startup.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <fcntl.h>
@@ -1049,6 +1055,329 @@ void test_hedge_policy()
           "410 latches immediately (single strike)");
     check(hedge_probe_outcome(200, true) == HedgeProbeOutcome::LatchLinkExpired,
           "an HTML/short 200 payload invalidates saved progress");
+}
+
+void test_async_disk_writer()
+{
+    printf("[async-disk]\n");
+
+    const size_t block = 64 * 1024;
+
+    // Pure coalescing: sorted input, adjacent/overlapping spans folded.
+    const std::vector<AsyncDiskRun> runs = coalesce_async_spans({
+        {100, 50, 1}, {0, 50, 1}, {50, 50, 1}, {300, 50, 1}});
+    check(runs.size() == 2, "coalescing produces one run per gap");
+    check(runs[0].offset == 0 && runs[0].length == 150 && runs[0].blocks == 3,
+          "adjacent spans merge into one ascending run");
+    check(runs[1].offset == 300 && runs[1].length == 50,
+          "a gap starts a second run");
+
+    // Durable intervals merge out-of-order writes and never double count.
+    DurableProgress durable;
+    durable.note_written(100, 50);
+    durable.note_written(0, 100);
+    durable.note_written(50, 20);
+    const auto merged = durable.intervals();
+    check(merged.size() == 1 && merged[0].first == 0 && merged[0].second == 150,
+          "durable writes merge into one contiguous interval");
+    check(durable.bytes() == 150, "overlapping writes are counted once");
+    durable.seed({{0, 10}, {20, 30}});
+    check(durable.intervals().size() == 2 && durable.bytes() == 20,
+          "seeding restores the durable watermark");
+
+    struct Sink
+    {
+        std::mutex mutex;
+        std::vector<uint8_t> data;
+        std::vector<std::pair<uint64_t, size_t>> writes;
+        std::atomic<int> calls{0};
+        int fail_after = -1;
+        int fail_errno = ENOSPC;
+
+        bool block_writes = false;
+        std::mutex gate_mutex;
+        std::condition_variable gate_cv;
+        bool gate_open = true;
+        bool entered = false;
+
+        ssize_t write(int, uint64_t offset, const uint8_t *bytes, size_t length)
+        {
+            if (block_writes)
+            {
+                std::unique_lock<std::mutex> lock(gate_mutex);
+                entered = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lock, [&]() { return gate_open; });
+            }
+
+            const int index = calls.fetch_add(1);
+            if (fail_after >= 0 && index >= fail_after)
+            {
+                errno = fail_errno;
+                return -1;
+            }
+
+            std::lock_guard<std::mutex> lock(mutex);
+            if (data.size() < offset + length)
+                data.resize(static_cast<size_t>(offset + length));
+            std::memcpy(data.data() + offset, bytes, length);
+            writes.push_back({offset, length});
+            return static_cast<ssize_t>(length);
+        }
+
+        AsyncDiskWriter::WriteFn fn()
+        {
+            return [this](int fd, uint64_t offset, const uint8_t *bytes, size_t length) {
+                return write(fd, offset, bytes, length);
+            };
+        }
+    };
+
+    // Out-of-order enqueueing from several network-shaped threads.
+    {
+        Sink sink;
+        DurableProgress written;
+        AsyncDiskWriter writer(-1, sink.fn(), block, 128, &written);
+        check(writer.start(), "async writer thread starts");
+
+        std::vector<std::thread> producers;
+        for (int thread_index = 0; thread_index < 8; ++thread_index)
+        {
+            producers.emplace_back([&, thread_index]() {
+                for (int item = 0; item < 10; ++item)
+                {
+                    AsyncDiskWriter::Block *buffer = writer.acquire_block();
+                    if (buffer == nullptr)
+                        return;
+                    const uint8_t pattern = static_cast<uint8_t>(thread_index * 16 + item);
+                    std::memset(buffer->data.data(), pattern, block);
+                    const uint64_t offset =
+                        static_cast<uint64_t>(thread_index * 10 + item) * block;
+                    if (!writer.enqueue(buffer, offset, block))
+                        writer.release_block(buffer);
+                }
+            });
+        }
+        for (auto &thread : producers)
+            thread.join();
+
+        check(writer.flush_and_stop(), "flush_and_stop drains every concurrent batch");
+        check(writer.stats().blocks_written == 80, "all 80 queued blocks reach disk");
+        check(written.bytes() == 80 * block, "durable progress covers all queued bytes");
+        check(written.intervals().size() == 1 && written.intervals()[0].first == 0 &&
+                  written.intervals()[0].second == 80 * block,
+              "concurrent out-of-order writes merge into one durable interval");
+
+        bool payload_ok = sink.data.size() == 80 * block;
+        for (int index = 0; index < 80 && payload_ok; ++index)
+        {
+            const uint8_t expected = static_cast<uint8_t>((index / 10) * 16 + (index % 10));
+            for (size_t i = 0; i < block; ++i)
+            {
+                if (sink.data[static_cast<size_t>(index) * block + i] != expected)
+                {
+                    payload_ok = false;
+                    break;
+                }
+            }
+        }
+        check(payload_ok, "no concurrent block was lost or overwritten");
+    }
+
+    // Deterministic coalescing: enqueue before the writer starts so one batch
+    // contains all adjacent blocks, then verify one merged pwrite.
+    {
+        Sink sink;
+        DurableProgress written;
+        AsyncDiskWriter writer(-1, sink.fn(), block, 16, &written);
+        bool queued = true;
+        for (int i = 0; i < 4; ++i)
+        {
+            AsyncDiskWriter::Block *buffer = writer.acquire_block();
+            if (buffer == nullptr)
+            {
+                queued = false;
+                break;
+            }
+            std::memset(buffer->data.data(), static_cast<int>(i), block);
+            if (!writer.enqueue(buffer, static_cast<uint64_t>(i) * block, block))
+            {
+                writer.release_block(buffer);
+                queued = false;
+            }
+        }
+        check(queued, "pre-start blocks queued for one batch");
+        check(writer.start(), "coalescing writer starts after enqueue");
+        check(writer.flush_and_stop(), "coalescing writer drains one batch");
+        check(writer.stats().merged_writes > 0, "adjacent blocks are merged into one write");
+        check(sink.writes.size() == 1 && sink.writes[0].second == 4 * block,
+              "one ascending coalesced pwrite covers all four blocks");
+    }
+
+    // Bounded queue: the third acquire blocks until the writer frees a block.
+    {
+        Sink sink;
+        sink.block_writes = true;
+        sink.gate_open = false;
+        DurableProgress written;
+        AsyncDiskWriter writer(-1, sink.fn(), block, 2, &written);
+        check(writer.start(), "bounded writer thread starts");
+
+        auto *first = writer.acquire_block();
+        auto *second = writer.acquire_block();
+        check(first != nullptr && second != nullptr, "both budgeted blocks are available");
+        std::memset(first->data.data(), 0xAA, block);
+        std::memset(second->data.data(), 0xBB, block);
+        check(writer.enqueue(first, 0, block), "first block queued");
+        check(writer.enqueue(second, 2 * block, block), "second block queued");
+
+        {
+            std::unique_lock<std::mutex> lock(sink.gate_mutex);
+            sink.gate_cv.wait_for(lock, std::chrono::milliseconds(500),
+                                  [&]() { return sink.entered; });
+        }
+
+        std::atomic<bool> acquired{false};
+        std::atomic<bool> finished{false};
+        std::thread blocked([&]() {
+            AsyncDiskWriter::Block *buffer = writer.acquire_block();
+            acquired.store(buffer != nullptr);
+            if (buffer != nullptr)
+                writer.release_block(buffer);
+            finished.store(true);
+        });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        check(!finished.load() && !acquired.load(),
+              "a third acquire waits at the 64 MiB / two-block cap");
+
+        {
+            std::lock_guard<std::mutex> lock(sink.gate_mutex);
+            sink.gate_open = true;
+        }
+        sink.gate_cv.notify_all();
+        blocked.join();
+        check(acquired.load(), "backpressure releases as soon as a buffer is recycled");
+        check(writer.flush_and_stop(), "bounded writer drains after backpressure");
+    }
+
+    // Free-list reuse: many sequential blocks, never more than the budget.
+    {
+        Sink sink;
+        DurableProgress written;
+        AsyncDiskWriter writer(-1, sink.fn(), block, 4, &written);
+        check(writer.start(), "reuse writer thread starts");
+        for (int i = 0; i < 32; ++i)
+        {
+            AsyncDiskWriter::Block *buffer = writer.acquire_block();
+            check(buffer != nullptr, "reuse block acquired");
+            if (buffer == nullptr)
+                break;
+            std::memset(buffer->data.data(), static_cast<int>(i), block);
+            if (!writer.enqueue(buffer, static_cast<uint64_t>(i) * block, block))
+                writer.release_block(buffer);
+        }
+        check(writer.flush_and_stop(), "reuse writer drains");
+        check(writer.allocated_buffers() <= 4, "allocated buffers stay within the budget");
+        check(writer.stats().buffers_reused > 0, "buffers are recycled through the free list");
+    }
+
+    // ENOSPC / write failure propagation: no durable bytes for a failed write.
+    {
+        Sink sink;
+        sink.fail_after = 0;
+        DurableProgress written;
+        AsyncDiskWriter writer(-1, sink.fn(), block, 4, &written);
+        check(writer.start(), "failing writer thread starts");
+        auto *buffer = writer.acquire_block();
+        check(buffer != nullptr, "failing write block acquired");
+        std::memset(buffer->data.data(), 0xCC, block);
+        check(writer.enqueue(buffer, 0, block), "failing write block queued");
+        check(!writer.flush_and_stop(), "flush_and_stop reports the write failure");
+        check(writer.failed(), "writer latches its failed state");
+        check(writer.error().find("disk write failed") != std::string::npos,
+              "the failure carries a storage error");
+        check(writer.error().find("No space") != std::string::npos ||
+                  writer.error().find("errno 28") != std::string::npos,
+              "ENOSPC is visible in the error text");
+        check(written.bytes() == 0, "a failed write is never marked durable");
+    }
+
+    // Real pwrite path + flush_and_stop ordering before close().
+    {
+        const std::string path = "/tmp/oribus_async_disk_real.bin";
+        remove_file(path);
+        const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+        check(fd >= 0, "real async test file opens");
+        if (fd >= 0)
+        {
+            DurableProgress written;
+            AsyncDiskWriter writer(fd, AsyncDiskWriter::WriteFn(), 4096, 16, &written);
+            check(writer.start(), "real async writer thread starts");
+
+            bool queued = true;
+            for (int i = 3; i >= 0; --i)
+            {
+                AsyncDiskWriter::Block *buffer = writer.acquire_block();
+                if (buffer == nullptr)
+                {
+                    queued = false;
+                    break;
+                }
+                std::memset(buffer->data.data(), 'A' + i, 4096);
+                if (!writer.enqueue(buffer, static_cast<uint64_t>(i) * 4096, 4096))
+                {
+                    writer.release_block(buffer);
+                    queued = false;
+                }
+            }
+            check(queued, "real async blocks queued");
+            check(writer.flush_and_stop(), "real async flush_and_stop completes");
+
+            // The descriptor is still open here, proving every queued block was
+            // written before close().
+            uint8_t readback[4096];
+            bool read_ok = true;
+            for (int i = 0; i < 4; ++i)
+            {
+                const ssize_t got = pread(fd, readback, sizeof(readback),
+                                          static_cast<off_t>(i) * 4096);
+                if (got != 4096)
+                {
+                    read_ok = false;
+                    break;
+                }
+                for (size_t j = 0; j < sizeof(readback); ++j)
+                {
+                    if (readback[j] != static_cast<uint8_t>('A' + i))
+                        read_ok = false;
+                }
+            }
+            check(read_ok, "every block is on disk before the fd is closed");
+            close(fd);
+            check(file_size(path) == 4 * 4096, "the async file has the expected extent");
+            remove_file(path);
+        }
+    }
+
+    // Network-side AsyncChunkWriter: live commit on enqueue, durable after write.
+    {
+        Sink sink;
+        DurableProgress written;
+        AsyncDiskWriter writer(-1, sink.fn(), 4096, 8, &written);
+        check(writer.start(), "chunk writer thread starts");
+
+        uint64_t committed = 0;
+        AsyncChunkWriter chunk(writer, []() { return UINT64_MAX; },
+                               [&committed](uint64_t position) { committed = position; }, 4096);
+        chunk.reset(0);
+        std::vector<uint8_t> payload(4096, 0x5A);
+        check(chunk.append(payload.data(), payload.size()), "chunk append accepted");
+        check(chunk.flush(), "chunk flush enqueues the block");
+        check(committed == 4096, "live commit advances on enqueue, not disk completion");
+        check(writer.flush_and_stop(), "chunk writer drains");
+        check(written.bytes() == 4096, "durable progress advances only after pwrite");
+    }
 }
 
 void test_chunk_writer()
@@ -3064,6 +3393,7 @@ int main(int argc, char **argv)
     test_range_state();
     test_link_latch();
     test_tail_race();
+    test_async_disk_writer();
     test_chunk_writer();
     test_redirects();
     test_pkg_header_parsing();

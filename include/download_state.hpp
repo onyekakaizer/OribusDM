@@ -29,10 +29,12 @@ namespace oribus {
 
 constexpr const char *kDownloadStateMagic = "ORIBUSDM-STATE 1";
 
-// A download may be split into more intervals than the initial 16 connections
-// (work stealing and hedges create extra boundaries). Completed intervals are
-// merged, so at most one per active claim is ever stored.
-constexpr int kMaxDoneRanges = 32;
+// A download may be split into more intervals than the initial 24 connections
+// (work stealing and hedges create extra boundaries). The async disk writer
+// tracks a durable prefix per claim, so allow two ranges per worker before
+// truncating the sidecar (truncation is safe but forces a refetch).
+constexpr int kMaxDoneRanges = 64;
+static_assert(kMaxDoneRanges >= kMaxWorkers * 2, "durable intervals per worker");
 
 struct DownloadState
 {

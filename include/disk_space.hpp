@@ -22,7 +22,7 @@ namespace oribus {
 
 // Kept clear on top of the download size so the last writes, the .state sidecar
 // and an extraction cannot land on a volume with literally zero bytes left.
-// v1.0.12 used 32 MiB; 64 MiB is the conservative value for 16 concurrent
+// v1.0.12 used 32 MiB; 64 MiB is the conservative value for 24 concurrent
 // streams, each holding a 256 KiB write batch that flushes in bursts.
 constexpr uint64_t kSpaceHeadroom = 64ULL * 1024 * 1024;
 
@@ -62,7 +62,7 @@ inline bool should_preallocate(bool resumed, uint64_t content_length)
     return !resumed && content_length > 0;
 }
 
-// Reserve the full extent up front so 16 concurrent pwrite() workers do not
+// Reserve the full extent up front so 24 concurrent async writers do not
 // force the filesystem to extend the inode (and zero sparse gaps) in 4 KiB
 // steps while they write. Best-effort: a filesystem that refuses pre-allocation
 // still grows correctly on demand, so the caller only logs the failure.

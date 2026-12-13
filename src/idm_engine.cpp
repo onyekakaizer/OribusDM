@@ -1,9 +1,10 @@
 /* OribusDM - PS4 download manager
- * idm_engine.cpp - 16-connection segmented downloader with resume support.
+ * idm_engine.cpp - 24-connection segmented downloader with resume support.
  */
 #include "idm_engine.hpp"
 
 #include "archive_extractor.hpp"
+#include "async_disk_writer.hpp"
 #include "boot_log.hpp"
 #include "chunk_writer.hpp"
 #include "chunk_plan.hpp"
@@ -116,6 +117,11 @@ struct IdmEngine::Job
     // Serialises .state sidecar writes between the monitor and the web thread.
     std::mutex state_mutex;
 
+    // v1.0.24: bytes confirmed by the dedicated disk writer thread. Only these
+    // intervals are persisted, so an unflushed queue block can never be
+    // mistaken for downloaded data after a crash.
+    DurableProgress durable;
+
     std::atomic<int> state{static_cast<int>(JobState::Queued)};
     std::atomic<uint64_t> total{0};
     std::atomic<uint64_t> done{0};
@@ -196,8 +202,8 @@ void mark_link_expired(IdmEngine::Job &job)
 
 } // namespace
 
-// Per-worker disk writer is defined in chunk_writer.hpp (512 KiB arena per
-// worker, one pwrite() per flush, no range mutex on the packet path).
+// Per-worker 512 KiB blocks are queued through async_disk_writer.hpp; the
+// network path never calls pwrite() or takes the range mutex per packet.
 
 // ---------------------------------------------------------------------------
 // Engine internals
@@ -280,22 +286,19 @@ void save_job_state(IdmEngine::Job &job)
     state.ranged = job.ranged.load();
     state.connections = job.chunk_count > 0 ? job.chunk_count : 1;
 
-    // Completed intervals are the authoritative progress: they survive any
-    // number of splits and hedges, and they merge cleanly.
+    // v1.0.24: only disk-confirmed intervals are persisted. The live
+    // RangeScheduler advances on enqueue for UI/steal purposes, but a queued
+    // 512 KiB block still sitting in RAM must never appear in the sidecar.
+    const std::vector<std::pair<uint64_t, uint64_t>> intervals = job.durable.intervals();
+    state.has_ranges = true;
+    const size_t count = intervals.size() > static_cast<size_t>(kMaxDoneRanges)
+                             ? static_cast<size_t>(kMaxDoneRanges)
+                             : intervals.size();
+    state.done_range_count = static_cast<int>(count);
+    for (size_t i = 0; i < count; ++i)
     {
-        std::lock_guard<std::mutex> guard(job.range_mutex);
-        const std::vector<std::pair<uint64_t, uint64_t>> intervals = job.ranges.done_intervals();
-
-        state.has_ranges = true;
-        const size_t count = intervals.size() > static_cast<size_t>(kMaxDoneRanges)
-                                 ? static_cast<size_t>(kMaxDoneRanges)
-                                 : intervals.size();
-        state.done_range_count = static_cast<int>(count);
-        for (size_t i = 0; i < count; ++i)
-        {
-            state.done_range_start[i] = intervals[i].first;
-            state.done_range_end[i] = intervals[i].second;
-        }
+        state.done_range_start[i] = intervals[i].first;
+        state.done_range_end[i] = intervals[i].second;
     }
 
     if (!write_text_file(job.state_path, serialize_download_state(state)))
@@ -379,6 +382,10 @@ bool load_job_state(IdmEngine::Job &job)
     }
     if (job.chunk_count < 1)
         job.chunk_count = 1;
+
+    // The sidecar is already durable: seed the async watermark with exactly
+    // these intervals so the first 2 s save cannot fall back to empty.
+    job.durable.seed(completed);
 
     // Headers are part of the session: resume with exactly what worked before.
     if (!state.referer.empty())
@@ -1412,6 +1419,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     {
         apply_chunk_plan(*job);
         job->done.store(0);
+        job->durable.reset();
         remove_state_file(*job);
     }
 
@@ -1471,6 +1479,28 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                     total > 0 ? format_bytes(total).c_str() : "unknown size",
                     job->chunk_count,
                     format_bytes(job->done.load()).c_str());
+
+    // v1.0.24: one dedicated writer thread per job. Network workers never call
+    // pwrite() directly; they enqueue 512 KiB blocks and go straight back to
+    // sceHttpReadData(). The writer sorts/merges and writes sequentially.
+    AsyncDiskWriter disk(fd, AsyncDiskWriter::WriteFn(), kAsyncDiskBlockSize,
+                         kAsyncDiskMaxBlocks, &job->durable);
+    if (!disk.start())
+    {
+        job->error = disk.error().empty() ? "could not start the disk writer"
+                                          : disk.error();
+        ORIBUS_LOG_ERROR("%s: %s", job->filename.c_str(), job->error.c_str());
+        close(fd);
+        job->set_state(JobState::Failed);
+        return;
+    }
+
+    const auto stop_disk = [&]() -> bool {
+        const bool ok = disk.flush_and_stop();
+        if (!ok && job->error.empty())
+            job->error = disk.error();
+        return ok;
+    };
 
     // --- Worker bookkeeping ------------------------------------------------
     const uint64_t process_target_epoch = job->target_epoch.load();
@@ -1535,22 +1565,29 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         }
     };
 
-    // Every worker owns one coalescing writer. The limit/commit callbacks are
+    // Every worker owns one coalescing block. The limit/commit callbacks are
     // the only places that touch the shared range table, and they run once per
-    // 512 KiB flush - never on the per-packet path.
+    // 512 KiB enqueue - never on the per-packet path. The commit advances the
+    // LIVE scheduler on enqueue; durable progress is advanced by the writer
+    // thread after pwrite() completes.
     auto make_writer = [&](int slot) {
-        const ChunkWriter::LimitFn limit = [&job, slot]() -> uint64_t {
+        const AsyncChunkWriter::LimitFn limit = [&job, slot]() -> uint64_t {
             std::lock_guard<std::mutex> guard(job->range_mutex);
             return job->ranges.claim(slot).end;
         };
-        const ChunkWriter::CommitFn commit = [&job, slot](uint64_t committed) {
+        const AsyncChunkWriter::CommitFn commit = [&job, slot](uint64_t enqueued) {
             std::lock_guard<std::mutex> guard(job->range_mutex);
             const RangeClaim &claim = job->ranges.claim(slot);
+            // An aborted hedge/tail racer no longer owns this claim; its
+            // duplicate bytes may still land on disk, but must not advance a
+            // stale slot's live progress.
+            if (claim.owner != slot || claim.probing)
+                return;
             const uint64_t span = claim.end > claim.begin ? claim.end - claim.begin : 0;
-            const uint64_t done = committed > claim.begin ? committed - claim.begin : 0;
+            const uint64_t done = enqueued > claim.begin ? enqueued - claim.begin : 0;
             job->ranges.set_done(slot, done > span ? span : done);
         };
-        return ChunkWriter(fd, limit, commit);
+        return AsyncChunkWriter(disk, limit, commit);
     };
 
     enum class ClaimResult
@@ -1564,7 +1601,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
     // Drain the current claim. Returns Done when the claim has no unread bytes
     // left, including the case where a thief shrank `end` under us.
-    auto drain_claim = [&](int slot, ChunkWriter &writer) -> ClaimResult {
+    auto drain_claim = [&](int slot, AsyncChunkWriter &writer) -> ClaimResult {
         int attempts = 0;
 
         for (;;)
@@ -1637,7 +1674,8 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
             if (!flushed)
             {
-                note_error("cannot write to " + job->filename);
+                note_error(disk.error().empty() ? ("cannot write to " + job->filename)
+                                                : disk.error());
                 return ClaimResult::Failed;
             }
 
@@ -1839,7 +1877,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         const HotRefreshTarget target = job->target_snapshot();
         const std::string fetch_url = target.fetch_url();
 
-        ChunkWriter probe_writer = make_writer(slot);
+        AsyncChunkWriter probe_writer = make_writer(slot);
         uint64_t begin = 0;
         uint64_t end = 0;
         {
@@ -1954,7 +1992,8 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
         if (!flushed)
         {
-            note_error("cannot write to " + job->filename);
+            note_error(disk.error().empty() ? ("cannot write to " + job->filename)
+                                            : disk.error());
             return ProbeResult::Failed;
         }
 
@@ -1965,7 +2004,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     // One worker slot: finish the current claim, then either pick up an
     // unowned claim or bisect the largest remaining one.
     auto worker_loop = [&](int slot) -> WorkerCode {
-        ChunkWriter writer = make_writer(slot);
+        AsyncChunkWriter writer = make_writer(slot);
 
         for (;;)
         {
@@ -2543,6 +2582,10 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     workers_done.store(true);
     monitor.join();
 
+    // Every network worker has stopped enqueueing. Drain the queue and join
+    // the writer before any path below closes the descriptor.
+    const bool disk_ok = stop_disk();
+
     // --- Finalise ---------------------------------------------------------
     uint64_t done = 0;
     {
@@ -2574,9 +2617,31 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         remove_file(job->path);
         remove_state_file(*job);
         job->done.store(0);
+        job->durable.reset();
         job->error = "cancelled";
         job->set_state(JobState::Cancelled);
         ORIBUS_LOG_INFO("job %llu cancelled", static_cast<unsigned long long>(job->id));
+        return;
+    }
+
+    // A pwrite failure (ENOSPC, EIO, read-only volume) is a storage condition,
+    // not a network failure: flush what is durable, persist the honest
+    // watermark, and pause so the user can free space and resume.
+    if (!disk_ok)
+    {
+        save_job_state(*job);
+        job->done.store(job->durable.bytes());
+        close(fd);
+        job->speed.store(0.0);
+        if (job->error.empty())
+            job->error = disk.error();
+        if (job->error.empty())
+            job->error = "disk write failed - progress saved";
+        job->set_state(JobState::Paused);
+        ORIBUS_LOG_ERROR("job %llu paused after disk error: %s",
+                         static_cast<unsigned long long>(job->id), job->error.c_str());
+        boot_log_note("[download] %s paused after disk error: %s",
+                      job->filename.c_str(), job->error.c_str());
         return;
     }
 
@@ -2626,6 +2691,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             job->ranges.reset(total, 1);
         }
         job->done.store(0);
+        job->durable.reset();
         job->speed.store(0.0);
         remove_state_file(*job);
 
@@ -2658,6 +2724,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             job->ranges.reset(total, next > 1 ? next : 1);
         }
         job->done.store(0);
+        job->durable.reset();
         job->speed.store(0.0);
         remove_state_file(*job);
 
@@ -2674,6 +2741,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     if (any_paused || job->pause_req.load())
     {
         save_job_state(*job);
+        job->done.store(job->durable.bytes());
         close(fd);
         job->error.clear();
         job->set_state(JobState::Paused);
@@ -2687,6 +2755,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         // Fail and survive: flush the completed intervals, close the
         // descriptor, and leave the partial file plus its sidecar in place.
         save_job_state(*job);
+        job->done.store(job->durable.bytes());
         close(fd);
         job->speed.store(0.0);
 
@@ -2714,9 +2783,9 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     if (total == 0)
         job->total.store(done);
 
-    // Publish the finished metrics before the durability sync: the last
-    // ChunkWriter flushes are already on disk, and a full-file fsync must not
-    // make the last 0.1% look like a speed drop.
+    // Publish the finished metrics before the durability sync: the async
+    // writer has been flushed and joined, and a full-file fsync must not make
+    // the last 0.1% look like a speed drop.
     job->done.store(total > 0 ? total : done);
     job->speed.store(0.0);
     job->error.clear();

@@ -15,7 +15,7 @@ namespace oribus {
 // Application metadata
 // ---------------------------------------------------------------------------
 constexpr const char *kAppName    = "OribusDM";
-constexpr const char *kAppVersion = "1.0.23";
+constexpr const char *kAppVersion = "1.0.24";
 constexpr const char *kTitleId    = "ORBD00001";
 
 // Default destinations.
@@ -47,13 +47,12 @@ constexpr uint32_t kReceiveWindowBytes = 1024u * 1024u;
 
 // Both buffers are heap-allocated per worker (never on the thread stack):
 //   read  - what one sceHttpReadData() call may return in one go
-//   write - how much one worker coalesces before a single positional pwrite()
+//   write - how much one worker coalesces before enqueueing an async block
 // A 256 KiB receive buffer minimises userland/kernel syscall overhead at
-// >20 MB/s, and exactly two reads fill the 512 KiB write arena. 512 KiB keeps
-// 24 streams to one write per half megabyte and turns the per-stream writes
-// into HDD-friendly sequential extents: a PS4 HDD seek costs milliseconds, so
-// writing every 8-64 KiB socket fragment straight through is what made the
-// sustained-floor dip.
+// >20 MB/s, and exactly two reads fill the 512 KiB block. One dedicated writer
+// thread sorts and merges those blocks into forward sequential extents: a PS4
+// HDD seek costs milliseconds, so writing every 8-64 KiB socket fragment
+// straight through is what made the sustained-floor dip.
 constexpr uint32_t kReadBufferSize  = 256 * 1024;
 constexpr uint32_t kWriteBufferSize = 512 * 1024;
 static_assert(kReadBufferSize == 262144, "sceHttpReadData chunk is 256 KiB");
