@@ -6,15 +6,15 @@
  * application compares that bundled copy against
  * /data/GoldHEN/plugins/OribusDM.prx and copies it only when it is missing or
  * byte-different, then ensures the plugin is listed exactly once under
- * [NPXS20001], [SceShellUI], [ShellUI], [global] and [default] in
- * /data/GoldHEN/plugins.ini.
+ * [NPXS20001], [SceShellUI] and [ShellUI] in /data/GoldHEN/plugins.ini and
+ * removes it from [global] and [default].
  *
- * GoldHEN resolves plugin sections in two ways: by Title ID (the home screen is
- * NPXS20001 / SceShellUI) and by section keyword (SceShellUI, ShellUI, global,
- * default). v1.0.30 registers all five spellings so :8080 is bound on the home
- * screen regardless of the GoldHEN release, and inside games through the
- * [global]/[default] sections. The PRX self-guard and the single-instance lock
- * keep those extra loads safe.
+ * v1.0.30 registered all five spellings. That made GoldHEN inject the PRX into
+ * ORBD00001 and every retail game (CUSA/PPSA), and a plugin load inside those
+ * processes is what produced CE-34878-0. v1.0.31 keeps only the ShellUI
+ * spellings: GoldHEN now loads the PRX exclusively in SceShellUI, and the
+ * OribusDM app starts it there directly through shellui_injector.hpp. The
+ * plugin's own host guard still rejects anything but ShellUI as a last resort.
  *
  * All helpers are header-only and parameterised by path so the host test suite
  * can exercise the byte-diff and INI idempotency rules without touching /data.
@@ -144,19 +144,25 @@ inline bool plugins_ini_is_section(const std::string &line, const std::string &n
     return to_lower(trim(trimmed.substr(1, trimmed.size() - 2))) == to_lower(name);
 }
 
-// GoldHEN releases differ in how they resolve plugin sections. Registering
-// under all five covers:
+// GoldHEN resolves plugin sections both by Title ID and by keyword. v1.0.31
+// registers exactly the three ShellUI spellings:
 //   [NPXS20001]  the PS4 home screen (SceShellUI) matched by Title ID,
 //   [SceShellUI] the explicit ShellUI keyword used by current GoldHEN builds,
-//   [ShellUI]    the legacy ShellUI spelling still shipped by some builds,
-//   [global]     every title, including games, and
-//   [default]    the fallback section of [default]-only GoldHEN builds.
-// The PRX self-guard and the single-instance lock keep those loads safe.
+//   [ShellUI]    the legacy ShellUI spelling still shipped by some builds.
+// [global] and [default] are deliberately NOT used: they inject the PRX into
+// ORBD00001 and retail games, which is the CE-34878-0 crash this release fixes.
+// They are also purged when an older OribusDM left an entry behind.
 constexpr const char *kGoldhenShellTitleSection = "NPXS20001";
 constexpr const char *kGoldhenPluginSection = "SceShellUI";
 constexpr const char *kGoldhenPluginSectionLegacy = "ShellUI";
 constexpr const char *kGoldhenGlobalSection = "global";
 constexpr const char *kGoldhenDefaultSection = "default";
+
+// Sections that must never carry the plugin entry (games / ORBD00001).
+constexpr const char *kGoldhenForbiddenSections[] = {
+    kGoldhenGlobalSection,
+    kGoldhenDefaultSection,
+};
 
 // Ensure `entry` appears exactly once under `target_section`. An optional
 // `purge_section` removes it from another section when a caller explicitly
@@ -269,11 +275,77 @@ inline std::string ensure_plugins_ini_entry(
     return result;
 }
 
-// Register once under [NPXS20001], [SceShellUI], [ShellUI], [global] and
-// [default], in that order, so a fresh plugins.ini reads exactly like the
-// ShellUI-title, ShellUI-keyword, global and fallback coverage v1.0.30 wants.
-// No pass purges another section, so an existing user entry is never removed.
-// Running the helper twice produces a byte-identical file.
+// Remove every occurrence of `entry` from `section`, preserving the section
+// header, its other plugins, comments and every other section byte-for-byte.
+// Running it twice produces a byte-identical file.
+inline std::string remove_plugins_ini_entry_from_section(const std::string &content,
+                                                          const std::string &entry,
+                                                          const std::string &section)
+{
+    std::vector<std::string> lines;
+    std::string current;
+    for (char ch : content)
+    {
+        if (ch == '\n')
+        {
+            if (!current.empty() && current.back() == '\r')
+                current.pop_back();
+            lines.push_back(current);
+            current.clear();
+        }
+        else
+        {
+            current.push_back(ch);
+        }
+    }
+    if (!current.empty())
+    {
+        if (current.back() == '\r')
+            current.pop_back();
+        lines.push_back(current);
+    }
+
+    const std::string target = to_lower(trim(section));
+
+    std::vector<std::string> output;
+    output.reserve(lines.size());
+
+    std::string in_section;
+    for (const std::string &line : lines)
+    {
+        const std::string trimmed = trim(line);
+        const bool is_section =
+            trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']';
+
+        if (is_section)
+        {
+            in_section = to_lower(trim(trimmed.substr(1, trimmed.size() - 2)));
+            output.push_back(line);
+            continue;
+        }
+
+        if (in_section == target && plugins_ini_line_is_entry(line, entry))
+            continue;
+
+        output.push_back(line);
+    }
+
+    while (!output.empty() && trim(output.back()).empty())
+        output.pop_back();
+
+    std::string result;
+    for (const std::string &line : output)
+    {
+        result += line;
+        result.push_back('\n');
+    }
+    return result;
+}
+
+// Register once under [NPXS20001], [SceShellUI] and [ShellUI], then make sure
+// the entry is gone from [global] and [default] so GoldHEN can never inject the
+// PRX into ORBD00001 or a retail game. Every other section, plugin and comment
+// is preserved, and running the helper twice produces a byte-identical file.
 inline std::string ensure_plugins_ini_entry_all(const std::string &content,
                                                  const std::string &entry)
 {
@@ -281,13 +353,15 @@ inline std::string ensure_plugins_ini_entry_all(const std::string &content,
         kGoldhenShellTitleSection,     // NPXS20001 (SceShellUI by Title ID)
         kGoldhenPluginSection,         // SceShellUI
         kGoldhenPluginSectionLegacy,   // ShellUI
-        kGoldhenGlobalSection,         // global
-        kGoldhenDefaultSection,        // default
     };
 
     std::string updated = content;
     for (const char *section : kSections)
         updated = ensure_plugins_ini_entry(updated, entry, section, std::string());
+
+    for (const char *section : kGoldhenForbiddenSections)
+        updated = remove_plugins_ini_entry_from_section(updated, entry, section);
+
     return updated;
 }
 
@@ -379,8 +453,9 @@ inline PluginInstallResult install_background_plugin_at(const std::string &sourc
         result.up_to_date = true;
     }
 
-    // plugins.ini: inject once under [NPXS20001], [SceShellUI], [ShellUI],
-    // [global] and [default], preserving every other line/section/comment.
+    // plugins.ini: inject once under [NPXS20001], [SceShellUI] and [ShellUI],
+    // purge [global]/[default] so games can never load the PRX, and preserve
+    // every other line/section/comment.
     std::string ini_content;
     const bool ini_exists = read_text_file(ini, ini_content);
     const std::string updated = ensure_plugins_ini_entry_all(ini_content, destination);

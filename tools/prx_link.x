@@ -40,15 +40,13 @@ SECTIONS
 	   __data_relro_start = .;
 	}
 	
+	# Standard OpenOrbis PRX layout. v1.0.31 has no __attribute__((constructor))
+	# at all, so these are ordinary C++ static constructors that module_start
+	# runs itself - never the dynamic linker during relocation.
 	.init_array : {
 		__init_array_start = .;
-		# v1.0.30: the priority-101 host guard must be the FIRST constructor,
-		# before the engine's default-priority .init_array entries. lld drops a
-		# bare SORT_BY_NAME() pattern here, so the guard is matched explicitly
-		# and the remaining priority sections follow it.
-		KEEP(*(.init_array.101))
-		KEEP(*(.init_array.*))
 		KEEP(*(.init_array))
+		KEEP(*(.init_array.*))
 		__init_array_end = .;
 	}
 	

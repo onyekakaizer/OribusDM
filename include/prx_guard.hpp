@@ -1,21 +1,21 @@
 /* OribusDM - PS4 download manager
  * prx_guard.hpp - host-process guard for the background GoldHEN plugin.
  *
- * v1.0.30 registers the plugin under [NPXS20001], [SceShellUI], [ShellUI],
- * [global] and [default], so GoldHEN may inject it into SceShellUI (the home
- * screen), into a running game, and into the OribusDM .pkg app itself. The
- * guard decides before any engine state exists: SceShellUI, ShellUI, NPXS*,
- * CUSA/PPSA games and system contexts are allowed; only ORBD00001 (the
- * OribusDM .pkg app) is refused, so reopening the app never creates a second
- * engine on :8080.
+ * v1.0.31 registers the plugin only under [NPXS20001]/[SceShellUI]/[ShellUI],
+ * and the OribusDM app starts it inside SceShellUI through ptrace. The guard is
+ * the safety net: it runs at the very top of module_start(), before sceNet,
+ * sceSsl, threads or /data/pkg are touched, and it allows EXACTLY SceShellUI,
+ * ShellUI and the home-screen title NPXS20001. ORBD00001 (the OribusDM .pkg
+ * app), any retail game (CUSA/PPSA), and anything else are refused with an
+ * immediate `return 0` - loading the PRX into those processes is what caused
+ * CE-34878-0.
  *
  * The state type below is deliberately POD. prx_main.cpp keeps one instance in
- * .bss and evaluates it from a priority-101 constructor *and* from the top of
- * module_start before .init_array runs, so the ORBD00001 check never depends on
- * a dynamic C++ constructor, a heap allocation or a libc++ global.
+ * .bss and fills it at the top of module_start (no __attribute__((constructor))
+ * syscalls, no dynamic C++ constructor, no heap allocation before the verdict).
  *
  * Header-only and free of console dependencies so the host suite can exercise
- * every verdict and every early-guard transition without a PS4.
+ * every verdict and every guard transition without a PS4.
  */
 #ifndef ORIBUS_PRX_GUARD_HPP
 #define ORIBUS_PRX_GUARD_HPP
@@ -27,6 +27,10 @@
 #include "oribus.hpp"
 
 namespace oribus {
+
+// The PS4 home screen (SceShellUI) Title ID. This is the only non-name identity
+// that authorises the plugin.
+constexpr const char *kShelluiTitleId = "NPXS20001";
 
 struct PrxHostIdentity
 {
@@ -56,6 +60,7 @@ enum class PrxGuardPhase
 struct PrxEarlyGuardState
 {
     int phase;                  // PrxGuardPhase
+    int verdict;                // PrxHostVerdict, kept for diagnostics
     char process_name[64];
     char title_id[16];          // TITLE_ID is at most 9 chars + NUL
 };
@@ -73,11 +78,33 @@ inline bool prx_host_name_is_oribus(const std::string &name)
     return contains_ci(name, "oribusdm") || contains_ci(name, "orbd00001");
 }
 
-// Block only the OribusDM .pkg app itself. GoldHEN's [global]/[default]
-// sections inject the PRX into games too; that is intentional and safe because
-// the single-instance lock makes a game load yield to an existing ShellUI
-// owner. Everything except ORBD00001 is allowed: SceShellUI, ShellUI, NPXS*,
-// games (CUSA*/PPSA*) and system/unknown contexts.
+// Retail game Title IDs are CUSAxxxxx (PS4) and PPSAxxxxx (PS5 titles that also
+// run on PS4). A game process must never host the plugin.
+inline bool prx_title_is_game(const std::string &title)
+{
+    const std::string value = to_lower(trim(title));
+    return starts_with(value, "cusa") || starts_with(value, "ppsa");
+}
+
+// A process whose executable name is a retail Title ID is a game too.
+inline bool prx_process_name_is_game(const std::string &name)
+{
+    const std::string value = to_lower(trim(name));
+    return starts_with(value, "cusa") || starts_with(value, "ppsa");
+}
+
+// The only hosts allowed to run the plugin: the home screen process under
+// either process-name spelling, or the NPXS20001 home-screen title.
+inline bool prx_host_is_shellui(const PrxHostIdentity &identity)
+{
+    return prx_host_equals_ci(identity.process_name, "SceShellUI") ||
+           prx_host_equals_ci(identity.process_name, "ShellUI") ||
+           prx_host_equals_ci(identity.title_id, kShelluiTitleId);
+}
+
+// Strict allow-list. Order matters: the OribusDM app and games are rejected on
+// every piece of evidence, and anything that is not provably SceShellUI is
+// refused instead of being treated as a harmless system context.
 inline PrxHostVerdict classify_prx_host(const PrxHostIdentity &identity)
 {
     const std::string name = trim(identity.process_name);
@@ -86,7 +113,13 @@ inline PrxHostVerdict classify_prx_host(const PrxHostIdentity &identity)
     if (prx_host_name_is_oribus(name) || prx_host_equals_ci(title, kTitleId))
         return PrxHostVerdict::RejectOribusApp;
 
-    return PrxHostVerdict::AllowShellUI;
+    if (prx_title_is_game(title) || prx_process_name_is_game(name))
+        return PrxHostVerdict::RejectGame;
+
+    if (prx_host_is_shellui(identity))
+        return PrxHostVerdict::AllowShellUI;
+
+    return PrxHostVerdict::RejectUnknown;
 }
 
 inline const char *prx_host_verdict_token(PrxHostVerdict verdict)
@@ -105,7 +138,7 @@ inline const char *prx_host_verdict_text(PrxHostVerdict verdict)
 {
     switch (verdict)
     {
-    case PrxHostVerdict::AllowShellUI:   return "host allowed (non-OribusDM process)";
+    case PrxHostVerdict::AllowShellUI:   return "host allowed (SceShellUI)";
     case PrxHostVerdict::RejectOribusApp: return "refusing to load inside the OribusDM app";
     case PrxHostVerdict::RejectGame:     return "refusing to load inside a game process";
     case PrxHostVerdict::RejectUnknown:  return "refusing to load: host process is not identifiable";
@@ -122,6 +155,7 @@ inline const char *prx_host_verdict_text(PrxHostVerdict verdict)
 inline void prx_guard_state_reset(PrxEarlyGuardState &state)
 {
     state.phase = static_cast<int>(PrxGuardPhase::NotEvaluated);
+    state.verdict = static_cast<int>(PrxHostVerdict::RejectUnknown);
     for (size_t i = 0; i < kPrxGuardProcessNameMax; ++i)
         state.process_name[i] = '\0';
     for (size_t i = 0; i < kPrxGuardTitleIdMax; ++i)
@@ -150,6 +184,7 @@ inline void prx_guard_state_record(PrxEarlyGuardState &state,
 {
     prx_guard_copy_text(state.process_name, kPrxGuardProcessNameMax, identity.process_name);
     prx_guard_copy_text(state.title_id, kPrxGuardTitleIdMax, identity.title_id);
+    state.verdict = static_cast<int>(verdict);
     state.phase = static_cast<int>(verdict == PrxHostVerdict::AllowShellUI
                                        ? PrxGuardPhase::Allowed
                                        : PrxGuardPhase::Rejected);
@@ -167,11 +202,9 @@ inline bool prx_guard_state_allows(const PrxEarlyGuardState &state)
 
 inline PrxHostVerdict prx_guard_state_verdict(const PrxEarlyGuardState &state)
 {
-    if (state.phase == static_cast<int>(PrxGuardPhase::Allowed))
-        return PrxHostVerdict::AllowShellUI;
-    if (state.phase == static_cast<int>(PrxGuardPhase::Rejected))
-        return PrxHostVerdict::RejectOribusApp;
-    return PrxHostVerdict::RejectUnknown;
+    if (!prx_guard_state_evaluated(state))
+        return PrxHostVerdict::RejectUnknown;
+    return static_cast<PrxHostVerdict>(state.verdict);
 }
 
 inline PrxHostIdentity prx_guard_state_identity(const PrxEarlyGuardState &state)

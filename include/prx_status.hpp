@@ -142,9 +142,17 @@ inline std::string prx_status_host_label(const PrxStatusInfo &info)
     return who;
 }
 
+inline std::string prx_status_host_label_with_pid(const PrxStatusInfo &info)
+{
+    std::string label = prx_status_host_label(info);
+    if (info.pid > 0)
+        label += " (PID " + std::to_string(info.pid) + ")";
+    return label;
+}
+
 inline std::string prx_status_hud_detail(const PrxStatusInfo &info)
 {
-    return prx_status_host_label(info) +
+    return prx_status_host_label_with_pid(info) +
            (info.server_running ? ", :8080" : ", no :8080");
 }
 
@@ -156,9 +164,9 @@ inline std::string prx_status_hud_text(bool active, bool installed, bool reboot_
 
     if (active)
     {
-        // A successful :8080 probe is authoritative: a game process may have
-        // written the last log line while yielding to the ShellUI instance.
-        return have_log ? "Active - " + prx_status_host_label(info) + ", :8080"
+        // A successful :8080 probe is authoritative: show the SceShellUI PID
+        // that owns the listener, e.g. "Active - SceShellUI (PID 42), :8080".
+        return have_log ? "Active - " + prx_status_host_label_with_pid(info) + ", :8080"
                         : "Active - :8080";
     }
 

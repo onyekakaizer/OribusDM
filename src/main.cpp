@@ -11,6 +11,7 @@
 #include "oribus.hpp"
 #include "plugin_installer.hpp"
 #include "prx_status.hpp"
+#include "shellui_injector.hpp"
 #include "single_instance.hpp"
 #include "storage_display.hpp"
 #include "system_service.hpp"
@@ -216,6 +217,7 @@ private:
     void submit_typed_url();
     void install_background_plugin_action();
     void refresh_plugin_status_from_log(bool force = false);
+    void try_shellui_injection(bool force = false);
 
     // Background-plugin client mode / fallback.
     bool probe_background_plugin();
@@ -291,6 +293,9 @@ private:
     PrxStatusInfo prx_status_;
     bool prx_status_known_ = false;
     uint64_t prx_status_at_ = 0;
+    // v1.0.31 live SceShellUI injection (no reboot, no [default]/[global]).
+    bool inject_attempted_ = false;
+    ShelluiInjectionResult inject_result_;
     SingleInstanceLock instance_lock_;
     TvHttpClient tv_client_;
     TvStatus tv_status_;
@@ -445,6 +450,13 @@ bool Application::initialise()
     tv_client_.configure(kTvClientHost, kWebPort);
     client_mode_ = probe_background_plugin();
 
+    // v1.0.31: the PRX is no longer injected into games/ORBD00001 by GoldHEN.
+    // If :8080 is not already live, load it into the running SceShellUI right
+    // now; success means the home screen and every game keep :8080 with no
+    // reboot, and this app becomes a thin client.
+    if (!client_mode_)
+        try_shellui_injection();
+
     bool engine_ok = false;
     if (client_mode_)
     {
@@ -474,7 +486,11 @@ bool Application::initialise()
     boot_log_note("system keyboard deferred until first use");
 
     started_at_ = now_ms();
-    if (client_mode_)
+    if (client_mode_ && inject_result_.ok)
+        status_message_ = "Background plugin injected into SceShellUI (PID " +
+                          std::to_string(inject_result_.pid) +
+                          ") - :8080 live, no reboot needed.";
+    else if (client_mode_)
         status_message_ = "Background plugin active - the TV is now a live client of :8080.";
     else if (!instance_ready_)
         status_message_ = "Another OribusDM instance holds the engine lock - downloads are read-only here.";
@@ -682,6 +698,84 @@ bool Application::post_tv_action(TvAction action, uint64_t job_id, const std::st
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// v1.0.31: live SceShellUI injection.
+//
+// GoldHEN no longer loads the PRX in games or ORBD00001 (that was CE-34878-0),
+// so the app starts it inside the already-running SceShellUI with ptrace. A
+// successful load owns :8080 on the home screen and while a game runs, and
+// survives closing the app without rebooting the console.
+// ---------------------------------------------------------------------------
+void Application::try_shellui_injection(bool force)
+{
+    if (client_mode_ && !force)
+        return;
+    if (inject_attempted_ && !force)
+        return;
+    if (!plugin_installed_)
+    {
+        boot_log_note("shellui injection skipped: the plugin is not installed");
+        return;
+    }
+    if (!net_ready_)
+    {
+        boot_log_note("shellui injection skipped: network stack unavailable");
+        return;
+    }
+
+    inject_attempted_ = true;
+
+    const bool port_live = client_mode_ || probe_background_plugin();
+
+    std::string lock_content;
+    const bool lock_present = read_text_file(kInstanceLockPath, lock_content);
+    const ShelluiLockState lock =
+        parse_shellui_lock(lock_present ? lock_content : std::string());
+    const bool lock_owner_alive =
+        lock.pid > 0 && instance_lock_process_alive(lock.pid);
+
+    const ShelluiInjectionPlan plan =
+        plan_shellui_injection(port_live, plugin_installed_, lock, lock_owner_alive);
+    if (!plan.inject)
+    {
+        boot_log_note("shellui injection skipped: %s", plan.reason.c_str());
+        return;
+    }
+
+    // A lock left behind by a CRASHED plugin would make the freshly loaded PRX
+    // stand down immediately; reclaim it first.
+    if (lock.present && lock.owner_plugin && !lock_owner_alive)
+    {
+        if (SingleInstanceLock::break_lock(kInstanceLockPath, "plugin"))
+            boot_log_note("cleared a stale plugin instance lock before injection");
+    }
+
+    boot_log_note("shellui injection: %s", plan.reason.c_str());
+
+    ShelluiInjector injector;
+    inject_result_ = injector.inject(kGoldhenPluginPath);
+
+    if (inject_result_.ok)
+    {
+        // The injector only returns success after :8080 answered /api/status.
+        client_mode_ = true;
+        plugin_reboot_required_ = false;
+        plugin_status_ = background_plugin_status_text(true, true, false);
+        boot_log_note("shellui injection -> SceShellUI pid %d, :8080 live (no reboot needed)",
+                      inject_result_.pid);
+        notify("OribusDM background plugin active in SceShellUI (PID " +
+               std::to_string(inject_result_.pid) + ")");
+        poll_client_status();
+        refresh_plugin_status_from_log(true);
+    }
+    else
+    {
+        boot_log_note("shellui injection failed at %s: %s", inject_result_.stage.c_str(),
+                      inject_result_.error.c_str());
+        notify("OribusDM: SceShellUI injection failed (" + inject_result_.stage + ")");
+    }
+}
+
 void Application::install_background_plugin_action()
 {
     const PluginInstallResult result = install_background_plugin();
@@ -701,6 +795,12 @@ void Application::install_background_plugin_action()
 
     boot_log_note("manual plugin install -> ok=%d copied=%d (%s)", result.ok ? 1 : 0,
                   result.copied ? 1 : 0, result.detail.c_str());
+
+    // A fresh copy normally means "reboot once"; v1.0.31 can load it into the
+    // running SceShellUI instead, so R3 never requires a reboot.
+    if (result.ok && result.copied)
+        try_shellui_injection(true);
+
     notify(plugin_status_);
 }
 
@@ -725,6 +825,21 @@ void Application::refresh_plugin_status_from_log(bool force)
     plugin_hud_text_ = prx_status_hud_text(client_mode_, plugin_installed_,
                                            plugin_reboot_required_, prx_status_known_,
                                            prx_status_);
+
+    // v1.0.31: make the injection itself visible on the HUD. On success the
+    // PRX's own status line carries the SceShellUI PID; before it is written,
+    // the injector's verified PID is just as authoritative. On failure the last
+    // flush-on-write breadcrumb becomes the diagnostic.
+    if (!client_mode_ && inject_attempted_ && !inject_result_.ok &&
+        !inject_result_.last_breadcrumb.empty())
+    {
+        plugin_hud_text_ = shellui_failure_hud_text(inject_result_.last_breadcrumb);
+    }
+    else if (client_mode_ && inject_result_.ok && inject_result_.pid > 0 &&
+             (!prx_status_known_ || prx_status_.pid <= 0))
+    {
+        plugin_hud_text_ = shellui_active_hud_text(inject_result_.pid);
+    }
 }
 
 std::string Application::current_target() const
