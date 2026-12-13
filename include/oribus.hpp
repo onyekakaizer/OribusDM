@@ -15,7 +15,7 @@ namespace oribus {
 // Application metadata
 // ---------------------------------------------------------------------------
 constexpr const char *kAppName    = "OribusDM";
-constexpr const char *kAppVersion = "1.0.33";
+constexpr const char *kAppVersion = "1.0.34";
 constexpr const char *kTitleId    = "ORBD00001";
 
 // v1.0.25: the companion GoldHEN PRX is built from the same engine/web sources
@@ -48,24 +48,11 @@ constexpr int    kMaxWorkers       = kMaxConnections + kReserveSlots;
 static_assert(kMaxWorkers == 28, "24 primary + 4 reserve hedge slots");
 constexpr uint64_t kMinRangedSize  = 1 * 1024 * 1024;   // below 1 MiB: single stream
 
-// TCP receive-window target. v1.0.32 lowers it to 512 KiB per connection: with
-// 28 workers + 8 warm standbys the libSceHttp pool must stay inside its budget,
-// and 512 KiB is still several bandwidth-delay products on a PSN-class link.
-// libSceHttp owns the socket descriptor, so the exposed equivalent is
-// sceHttpSetRecvBlockSize(); the raw-socket helper in ps4_modules.cpp applies
-// the same value as SO_RCVBUF where a descriptor is available.
-constexpr uint32_t kReceiveWindowBytes = 512u * 1024u;
-
-// v1.0.32 raw speed telemetry: the reported speed is the bytes received in the
-// last exactly-one-second window divided by 1.0 s. No EMA, no smoothing, and no
-// dependence on the range scheduler's commit cadence (which is what used to
-// produce 0 B/s ticks while a worker was bisecting or reconnecting).
-constexpr uint32_t kSpeedWindowMs = 1000;
-
-// Tight stall timeout applied to the libSceHttp template while a download is
-// streaming. A CDN packet stall then surfaces in under a second and the standby
-// rotation can replace the flow instead of waiting out the 60 s default.
-constexpr uint32_t kStallRecvTimeoutUsec = 800u * 1000u;
+// v1.0.23 TCP receive-window target. libSceHttp owns the socket descriptor, so
+// the exposed equivalent is sceHttpSetRecvBlockSize(); the raw-socket helper in
+// ps4_modules.cpp applies the same value as SO_RCVBUF where a descriptor is
+// available.
+constexpr uint32_t kReceiveWindowBytes = 1024u * 1024u;
 
 // Both buffers are heap-allocated per worker (never on the thread stack):
 //   read  - what one sceHttpReadData() call may return in one go

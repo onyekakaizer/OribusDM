@@ -39,7 +39,6 @@
 #include "range_scheduler.hpp"
 #include "shellui_injector.hpp"
 #include "single_instance.hpp"
-#include "speed_meter.hpp"
 #include "standby_pool.hpp"
 #include "storage_diag.hpp"
 #include "storage_display.hpp"
@@ -1060,16 +1059,14 @@ void test_hedge_policy()
     check(hedge_warmup_elapsed(7000, 2000), "warmup is measured from the job start");
     check(!hedge_warmup_elapsed(1000, 2000), "a clock that went backwards is not ready");
 
-    // v1.0.32: 45% of the per-worker rolling 750 ms cohort MEDIAN.
-    check(kWorkerSpeedWindowMs == 750, "per-worker speed window is 750 ms");
-    check(kStragglerRatio == 0.45, "rotation threshold is 45% of the cohort median");
-    check(kMonitorTickMs == 250, "the monitor ticks every 250 ms");
-    check(kEvictionMaxPerTick == 2, "at most two evictions per 250 ms tick");
+    // v1.0.31 (restored): 35% of the per-worker rolling 2 s cohort MEDIAN.
+    check(kWorkerSpeedWindowMs == 2000, "per-worker speed window is 2 s");
+    check(kStragglerRatio == 0.35, "rotation threshold is 35% of the cohort median");
     const double pool = 10.0 * static_cast<double>(mib);
-    check(hedge_is_straggler(4.4 * static_cast<double>(mib), pool),
-          "a stream at 44% of the median is a straggler");
-    check(!hedge_is_straggler(4.5 * static_cast<double>(mib), pool),
-          "a stream at exactly 45% is kept");
+    check(hedge_is_straggler(3.4 * static_cast<double>(mib), pool),
+          "a stream at 34% of the median is a straggler");
+    check(!hedge_is_straggler(3.5 * static_cast<double>(mib), pool),
+          "a stream at exactly 35% is kept");
     check(!hedge_is_straggler(8.0 * static_cast<double>(mib), pool),
           "a stream above the threshold is kept");
 
@@ -1083,28 +1080,28 @@ void test_hedge_policy()
     const double single[] = {7.5};
     check(cohort_median(single, 1) == 7.5, "a cohort of one returns that sample");
 
-    check(kHedgeMinBytes == 512 * 1024, "the hand-over probe needs 512 KiB");
-    check(hedge_is_candidate(true, 512 * 1024, 1.0 * static_cast<double>(mib), pool),
-          "a slow window with 512 KiB left is replaceable");
-    check(!hedge_is_candidate(false, 512 * 1024, 1.0 * static_cast<double>(mib), pool),
+    check(kHedgeMinBytes == 2 * mib, "hedge replacement still needs 2 MiB");
+    check(hedge_is_candidate(true, 2 * mib, 1.0 * static_cast<double>(mib), pool),
+          "a slow window with 2 MiB left is replaceable");
+    check(!hedge_is_candidate(false, 2 * mib, 1.0 * static_cast<double>(mib), pool),
           "a worker without a full window is never judged");
-    check(!hedge_is_candidate(true, 512 * 1024 - 1, 1.0 * static_cast<double>(mib), pool),
-          "below 512 KiB remaining there is nothing worth replacing");
+    check(!hedge_is_candidate(true, 2 * mib - 1, 1.0 * static_cast<double>(mib), pool),
+          "below 2 MiB remaining there is nothing worth replacing");
 
-    // v1.0.32: a stalled chunk is bisected down to 512 KiB.
-    check(kSlowStreamMinBytes == 512 * 1024, "standby bisection needs only 512 KiB");
-    check(standby_rotation_candidate(true, 512 * 1024, 1.0 * static_cast<double>(mib), pool),
-          "a 10% stream with 512 KiB left rotates a warm standby in");
-    check(!standby_rotation_candidate(true, 512 * 1024 - 1, 1.0 * static_cast<double>(mib), pool),
-          "below 512 KiB the tail is raced instead of bisected");
+    // v1.0.31 (restored): a stalled chunk is bisected at 4 MiB.
+    check(kSlowStreamMinBytes == 4 * mib, "standby bisection needs 4 MiB");
+    check(standby_rotation_candidate(true, 4 * mib, 1.0 * static_cast<double>(mib), pool),
+          "a 10% stream with 4 MiB left rotates a warm standby in");
+    check(!standby_rotation_candidate(true, 4 * mib - 1, 1.0 * static_cast<double>(mib), pool),
+          "below 4 MiB the tail is raced instead of bisected");
     check(!standby_rotation_candidate(false, 64 * mib, 1.0 * static_cast<double>(mib), pool),
-          "a stream without a full 750 ms window is never rotated");
-    check(!standby_rotation_candidate(true, 64 * mib, 4.5 * static_cast<double>(mib), pool),
-          "a stream at the 45% threshold is kept");
+          "a stream without a full 2 s window is never rotated");
+    check(!standby_rotation_candidate(true, 64 * mib, 3.5 * static_cast<double>(mib), pool),
+          "a stream at the 35% threshold is kept");
     check(!standby_rotation_candidate(true, 64 * mib, 1.0 * static_cast<double>(mib), 0.5),
           "no rotation when the cohort median is not measurable");
 
-    // 2 s cooldown after a failed probe; the third 401/403/410 latches.
+    // 2 s cooldown after a failed probe; the first 401/403/410 latches.
     check(kHedgeCooldownMs == 2000, "failed-probe cooldown is 2 seconds");
     check(hedge_cooldown_deadline(1000) == 3000, "cooldown deadline is now + 2 s");
     check(hedge_probe_outcome(500, false) == HedgeProbeOutcome::Cooldown,
@@ -1117,90 +1114,11 @@ void test_hedge_policy()
           "410 is an expiry signal");
     check(hedge_probe_outcome(200, true) == HedgeProbeOutcome::LatchLinkExpired,
           "an HTML/short 200 payload is an expiry signal");
-    check(link_expiry_strike_latches(3) && !link_expiry_strike_latches(2) &&
-              kLinkExpiryStrikes == 3,
-          "three consecutive expiry strikes latch the refresh flow");
-}
-
-void test_speed_meter()
-{
-    printf("[speed-meter]\n");
-    const uint64_t mib = 1024 * 1024;
-
-    check(kSpeedWindowMs == 1000, "the raw speed window is exactly one second");
-
-    // Constant 4 MiB/s: 1 MiB per 250 ms tick.
-    RawSpeedMeter meter;
-    check(meter.observe(0, 0) == 0.0, "the first sample has no history");
-    meter.observe(250, mib);
-    meter.observe(500, 2 * mib);
-    meter.observe(750, 3 * mib);
-    const double at_one_second = meter.observe(1000, 4 * mib);
-    check(std::fabs(at_one_second - 4.0 * static_cast<double>(mib)) < 1.0,
-          "one second of 4 MiB reports exactly 4 MiB/s");
-    check(at_one_second == meter.last_speed(), "the meter exposes its last raw value");
-
-    // A rotation/scheduler pause inside the window must not zero the readout:
-    // the fixed one-second delta still sees the bytes from before the pause.
-    meter.observe(1250, 4 * mib);   // no bytes for 250 ms
-    const double after_pause = meter.observe(1500, 5 * mib);
-    check(std::fabs(after_pause - 3.0 * static_cast<double>(mib)) < 1.0,
-          "a mid-window pause reports the true one-second delta, never 0 B/s");
-
-    // No EMA: a burst is reported raw, and once a full second of silence has
-    // passed the honest value is zero.
-    RawSpeedMeter burst;
-    burst.observe(0, 0);
-    const double raw_burst = burst.observe(1000, 8 * mib);
-    check(std::fabs(raw_burst - 8.0 * static_cast<double>(mib)) < 1.0,
-          "an 8 MiB burst is reported as 8 MiB/s, not smoothed");
-
-    RawSpeedMeter idle;
-    idle.observe(0, 4 * mib);
-    idle.observe(1000, 4 * mib);
-    check(idle.observe(2000, 4 * mib) == 0.0,
-          "a genuinely silent second reads 0 B/s");
-
-    // A counter reset (job restart) must not produce a negative or huge value.
-    RawSpeedMeter reset;
-    reset.observe(0, 100 * mib);
-    reset.observe(100, 110 * mib);
-    const double after_reset = reset.observe(200, 1 * mib);
-    check(after_reset >= 0.0, "a counter reset never reports a negative speed");
-
-    // The receive counter is a plain relaxed atomic incremented from every
-    // worker; the meter's delta must match its total.
-    std::atomic<uint64_t> counter{0};
-    std::vector<std::thread> workers;
-    for (int worker = 0; worker < 4; ++worker)
-    {
-        workers.emplace_back([&counter]() {
-            for (int chunk = 0; chunk < 1000; ++chunk)
-                counter.fetch_add(1024, std::memory_order_relaxed);
-        });
-    }
-    for (auto &worker : workers)
-        worker.join();
-
-    check(counter.load() == 4u * 1000u * 1024u,
-          "the atomic receive counter sums every chunk without a lock");
-    RawSpeedMeter atomic_meter;
-    atomic_meter.observe(0, 0);
-    const double atomic_speed = atomic_meter.observe(1000, counter.load());
-    check(std::fabs(atomic_speed - static_cast<double>(counter.load())) < 1.0,
-          "the meter reports the raw atomic delta over the one-second window");
 }
 
 void test_link_expiry_policy()
 {
     printf("[link-expiry]\n");
-
-    check(kLinkExpiryStrikes == 3, "three consecutive strikes trip expiration");
-    check(!link_expiry_strike_latches(0) && !link_expiry_strike_latches(1) &&
-              !link_expiry_strike_latches(2),
-          "one or two expiry responses retry instead of aborting");
-    check(link_expiry_strike_latches(3) && link_expiry_strike_latches(4),
-          "the third back-to-back strike moves to LinkExpired");
 
     check(http_status_is_link_expired(401), "401 is an expiry status");
     check(http_status_is_link_expired(403), "403 is an expiry status");
@@ -1227,15 +1145,12 @@ void test_transport_tuning()
 {
     printf("[transport-tuning]\n");
 
-    check(kReceiveWindowBytes == 512 * 1024,
-          "the per-connection receive window is 512 KiB");
-    check(kStallRecvTimeoutUsec == 800 * 1000,
-          "the streaming stall timeout is 800 ms");
-    check(kHttpMaxRedirects == 5,
-          "Range requests follow up to five CDN edge redirects");
-    check(kStandbySocketCount == 8, "eight pre-warmed standby sockets");
-    check(kStandbyHeadWarmupMs == 120, "HEAD warm-ups are spaced 120 ms apart");
-    check(kSpeedWindowMs == 1000, "speed telemetry is a fixed one-second window");
+    check(kReceiveWindowBytes == 1024 * 1024,
+          "the restored v1.0.31 receive window is 1 MiB");
+    check(kStandbySocketCount == 4, "four pre-warmed standby sockets");
+    check(kStandbyWarmGapMs == 120, "warm handshakes are spaced 120 ms apart");
+    check(kMaxConnections == 24 && kReserveSlots == 4 && kMaxWorkers == 28,
+          "the 24 + 4 connection pool is kept");
 }
 
 void test_standby_pool()
@@ -1243,13 +1158,13 @@ void test_standby_pool()
     printf("[standby-pool]\n");
     const uint64_t mib = 1024 * 1024;
 
-    check(kStandbySocketCount == 8, "eight standby sockets alongside 24 workers");
+    check(kStandbySocketCount == 4, "four standby sockets alongside 24 workers");
     check(kStandbyMaxIdleMs == 30000, "an idle standby socket expires after 30 s");
     check(kStandbyFirstWarmDelayMs == 250, "warm-up starts after the primaries");
     check(kStandbyWarmGapMs == 120, "warm handshakes are spaced out");
 
     StandbyPool pool;
-    check(pool.capacity() == 8, "the pool is capped at eight sockets");
+    check(pool.capacity() == 4, "the pool is capped at four sockets");
     check(pool.empty() && !pool.full(), "a fresh pool is empty");
     check(pool.add(101, "https://cdn.example/a.pkg", 1000), "first warm socket added");
     check(pool.add(102, "https://cdn.example/a.pkg", 1100), "second warm socket added");
@@ -1268,12 +1183,12 @@ void test_standby_pool()
     check(pool.take("https://cdn.example/a.pkg", 1700) == 101,
           "the older matching socket is still usable");
 
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < 4; ++i)
         check(pool.add(200 + i, "https://cdn.example/c.pkg", 2000),
-              "the pool accepts up to eight sockets");
+              "the pool accepts up to four sockets");
     check(pool.full(), "the pool reports full");
     check(!pool.add(299, "https://cdn.example/c.pkg", 2000),
-          "a ninth standby socket is refused");
+          "a fifth standby socket is refused");
 
     // Stale connections must never be handed to a worker: the CDN has almost
     // certainly closed them, and reusing one would burn a rotation.
@@ -1281,7 +1196,7 @@ void test_standby_pool()
     const int expired =
         pool.take("https://cdn.example/c.pkg", 2000 + kStandbyMaxIdleMs + 1, &stale);
     check(expired == -1, "a stale socket is never handed out");
-    check(stale.size() == 8, "expired sockets are returned for deletion");
+    check(stale.size() == 4, "expired sockets are returned for deletion");
     check(pool.empty(), "expiry drains the stale pool");
 
     // A clock that moved backwards invalidates the entry instead of making it
@@ -1299,7 +1214,7 @@ void test_standby_pool()
           "drain hands every handle back for deletion");
     check(drainable.empty(), "drain empties the pool");
 
-    // ---- v1.0.32 stalled-chunk bisection (512 KiB floor) ----------------
+    // ---- v1.0.31 stalled-chunk bisection (4 MiB floor) ------------------
     RangeScheduler s;
     s.reset(200 * mib, 4);
     s.set_done(1, 10 * mib);   // slot 1 sits at 60 MiB with 40 MiB to go
@@ -1321,9 +1236,9 @@ void test_standby_pool()
 
     RangeScheduler small;
     small.reset(16 * mib, 4);   // four 4 MiB claims
-    check(small.remaining(0) == 4 * mib, "the stalled chunk is 4 MiB");
+    check(small.remaining(0) == 4 * mib, "the stalled chunk is exactly 4 MiB");
     check(small.steal_from(0, kFirstReserveSlot),
-          "a 4 MiB claim is bisected at 2 MiB (512 KiB floor)");
+          "a 4 MiB claim is still bisected at the 4 MiB floor");
     check(small.claim(0).end == 2 * mib,
           "the slow socket keeps the lower 2 MiB half");
     check(small.claim(kFirstReserveSlot).begin == 2 * mib &&
@@ -1331,10 +1246,10 @@ void test_standby_pool()
           "the standby takes the upper 2 MiB half");
 
     RangeScheduler tiny;
-    tiny.reset(2 * mib, 2);   // two 1 MiB claims
-    tiny.set_done(0, mib + 512 * 1024);   // 512 KiB - 1: below the bisection floor
+    tiny.reset(4 * mib, 2);   // two 2 MiB claims
+    tiny.set_done(0, 512 * 1024);   // 1.5 MiB left, under the 4 MiB floor
     check(!tiny.steal_from(0, kFirstReserveSlot),
-          "under 512 KiB the stalled chunk is not bisected");
+          "under 4 MiB the stalled chunk is not bisected");
 
     RangeScheduler probing;
     probing.reset(200 * mib, 2);
@@ -2740,13 +2655,11 @@ void test_tail_race()
     const uint64_t mib = 1024 * 1024;
     const uint64_t kib = 1024;
 
-    // v1.0.32 policy gates: endgame starts at 32 MiB with three racers.
-    check(kTailRaceRemainingBytes == 32 * mib, "endgame racing starts at 32 MiB");
-    check(kEndgameMaxRacers == 3, "three workers race the tail");
+    // v1.0.31 (restored) policy gates: tail racing starts below 16 MiB.
+    check(kTailRaceRemainingBytes == 16 * mib, "tail racing starts under 16 MiB");
     check(kTailRaceMaxRacers == 4, "the victim plus three racers hold the range");
-    check(tail_race_window(false, 31 * mib), "31 MiB left opens the endgame window");
-    check(tail_race_window(false, 32 * mib), "exactly 32 MiB still qualifies");
-    check(!tail_race_window(false, 32 * mib + 1), "above 32 MiB there is no endgame race");
+    check(tail_race_window(false, 15 * mib), "15 MiB left opens the tail window");
+    check(!tail_race_window(false, 16 * mib), "exactly 16 MiB is not the tail yet");
     check(!tail_race_window(false, 0), "an empty job has no tail");
     check(!tail_race_window(true, 8 * mib), "the link-expired latch disables tail racing");
 
@@ -2764,7 +2677,7 @@ void test_tail_race()
     check(s.launch_racer(1, 3), "primary slot 3 may race the tail");
     check(s.launch_racer(1, 4), "primary slot 4 may race the tail");
     check(s.racers_on(1) == 3, "three duplicate racers are active");
-    check(!s.launch_racer(1, 5), "a fourth duplicate on the same range is refused");
+    check(!s.launch_racer(1, 5), "a fifth socket on the same range is refused");
     check(s.total_remaining() == 1 * mib, "probing racers are excluded from the total");
     check(!s.launch_racer(1, 0), "an active slot cannot become a racer");
     check(!s.launch_racer(1, 1), "the victim cannot race itself");
@@ -3865,6 +3778,13 @@ void test_plugin_installer()
         printf("    (cleanup warning)\n");
     check(make_dirs(root), "plugin test directory created");
 
+    auto safe_plugin_bytes = []() {
+        std::vector<uint8_t> bytes = {'P', 'R', 'X', 1, 0, 0xFF, 0x42};
+        const std::string marker(kSafePrxMarker);
+        bytes.insert(bytes.end(), marker.begin(), marker.end());
+        return bytes;
+    };
+
     const std::string source = root + "/bundled.prx";
     const std::string destination = root + "/GoldHEN/plugins/OribusDM.prx";
     const std::string ini = root + "/GoldHEN/plugins.ini";
@@ -4145,6 +4065,57 @@ void test_plugin_installer()
     check(remove_plugins_ini_entry_from_section(purged_global, entry, "global") ==
               purged_global,
           "the purge is idempotent");
+
+    // ---- v1.0.34: [NPXS20001]-first + marker-gated [default] ----------
+    check(prx_bytes_have_safe_marker(safe_plugin_bytes()),
+          "the v1.0.31+ safety marker is detected in a PRX payload");
+    check(!prx_bytes_have_safe_marker(plugin),
+          "a v1.0.30-era PRX without the marker is not considered safe");
+    check(!prx_bytes_have_safe_marker({}), "an empty PRX payload is not safe");
+    check(prx_file_is_safe(source) == prx_bytes_have_safe_marker(plugin),
+          "prx_file_is_safe mirrors the byte check");
+
+    const std::string default_entry = destination;
+    const std::string fresh_safe_ini = ensure_plugins_ini_entry_all("", default_entry, true);
+    check(fresh_safe_ini == expected_sections(
+                               {"NPXS20001", "SceShellUI", "ShellUI", "default"},
+                               default_entry),
+          "a safe PRX registers NPXS20001 first and [default] last");
+    check(fresh_safe_ini.rfind("[NPXS20001]\n" + default_entry, 0) == 0,
+          "[NPXS20001] is the first section in a fresh plugins.ini");
+    const std::string fresh_unsafe_ini =
+        ensure_plugins_ini_entry_all("", default_entry, false);
+    check(fresh_unsafe_ini == expected_sections(shellui_only, default_entry),
+          "an unsafe PRX keeps only the three ShellUI sections");
+    check(!section_has_entry(fresh_unsafe_ini, "default", default_entry),
+          "an unsafe PRX is never registered under [default]");
+
+    // Integration: a marker-carrying PRX gains [default]; reverting to an
+    // unmarked PRX purges it again.
+    std::vector<uint8_t> marker_plugin = plugin;
+    const std::string marker_text(kSafePrxMarker);
+    marker_plugin.insert(marker_plugin.end(), marker_text.begin(), marker_text.end());
+    check(write_binary_file(source, marker_plugin), "write a marker-carrying PRX");
+    const PluginInstallResult safe_install =
+        install_background_plugin_at(source, destination, ini);
+    check(safe_install.ok && safe_install.copied, "the safe PRX is installed");
+    std::string safe_ini;
+    check(read_text_file(ini, safe_ini), "safe plugins.ini readable");
+    check(section_has_entry(safe_ini, "default", destination),
+          "a safe PRX is also registered under [default]");
+    check(section_has_entry(safe_ini, "NPXS20001", destination),
+          "[NPXS20001] stays present for a safe PRX");
+
+    check(write_binary_file(source, plugin), "revert to an unmarked PRX");
+    const PluginInstallResult unsafe_install =
+        install_background_plugin_at(source, destination, ini);
+    check(unsafe_install.ok && unsafe_install.copied, "the unmarked PRX is installed");
+    std::string unsafe_ini;
+    check(read_text_file(ini, unsafe_ini), "unsafe plugins.ini readable");
+    check(!section_has_entry(unsafe_ini, "default", destination),
+          "installing an unmarked PRX purges [default] again");
+    check(section_has_entry(unsafe_ini, "NPXS20001", destination),
+          "[NPXS20001] remains for the unmarked PRX");
 
     check(background_plugin_status_text(true, true, false) == "Background Plugin: Active",
           "active plugin status line");
@@ -4442,40 +4413,56 @@ void test_shellui_injector()
               !shellui_process_is_shellui(""),
           "other process names do not match");
 
-    // The native scan: the resolver is a plain pid -> name callback.
-    const std::map<int, std::string> native_table = {
-        {1, "SceSysCore"}, {2, "SceShellCore"}, {37, "SceShellUI"}, {90, "eboot.bin"}};
+    // The native scan: the resolver returns the name + Title ID identity.
+    const std::map<int, ShelluiProcessInfo> native_table = {
+        {1, {1, "SceSysCore", ""}},
+        {2, {2, "SceShellCore", ""}},
+        {34, {34, "eboot.bin", "NPXS20001"}},
+        {90, {90, "eboot.bin", "CUSA12345"}}};
+
+    ShelluiPidScan scan;
     const int native_pid = scan_pids_for_shellui(
         [&native_table](int pid) {
             const auto found = native_table.find(pid);
-            return found == native_table.end() ? std::string() : found->second;
+            return found == native_table.end() ? ShelluiProcessInfo() : found->second;
         },
-        4096);
-    check(native_pid == 37, "sceKernelGetProcessName scan finds SceShellUI at pid 37");
+        4096, &scan);
+    check(native_pid == 34,
+          "the Title ID NPXS20001 finds SceShellUI even though its name is eboot.bin");
+    check(scan.pid == 34, "the scan result records the matched pid");
+    check(scan.candidates.size() == 3,
+          "non-empty identities seen up to the match are collected");
+    check(format_shellui_candidates(scan.candidates) ==
+              "1:SceSysCore:-, 2:SceShellCore:-, 34:eboot.bin:NPXS20001",
+          "candidates are logged as pid:name:title");
 
-    const std::map<int, std::string> legacy_table = {{5, "ShellUI"}, {9, "SceShellUI"}};
+    check(shellui_identity_is_shellui({34, "eboot.bin", "NPXS20001"}),
+          "a Title ID match accepts a plain eboot.bin process");
+    check(shellui_identity_is_shellui({5, "SceShellUI", ""}),
+          "a process-name match is still accepted");
+    check(!shellui_identity_is_shellui({90, "eboot.bin", "CUSA12345"}),
+          "a retail game identity does not match");
+
+    const std::map<int, ShelluiProcessInfo> legacy_table = {
+        {5, {5, "ShellUI", ""}}, {9, {9, "SceShellUI", ""}}};
     check(scan_pids_for_shellui(
               [&legacy_table](int pid) {
                   const auto found = legacy_table.find(pid);
-                  return found == legacy_table.end() ? std::string() : found->second;
+                  return found == legacy_table.end() ? ShelluiProcessInfo() : found->second;
               },
               4096) == 5,
           "the first matching PID wins (lowest pid)");
 
-    const std::map<int, std::string> title_table = {{11, "NPXS20001"}};
+    ShelluiPidScan miss_scan;
     check(scan_pids_for_shellui(
-              [&title_table](int pid) {
-                  const auto found = title_table.find(pid);
-                  return found == title_table.end() ? std::string() : found->second;
-              },
-              4096) == 11,
-          "a process named NPXS20001 is accepted");
-
-    check(scan_pids_for_shellui([](int) { return std::string("eboot.bin"); }, 64) == -1,
+              [](int pid) { return ShelluiProcessInfo{pid, "eboot.bin", "CUSA00001"}; },
+              64, &miss_scan) == -1,
           "a scan with no ShellUI process returns -1");
-    check(scan_pids_for_shellui(ShelluiProcessNameLookup(), 64) == -1,
+    check(miss_scan.candidates.size() == 32,
+          "the candidate log is bounded");
+    check(scan_pids_for_shellui(ShelluiProcessLookup(), 64) == -1,
           "a null resolver is rejected");
-    check(scan_pids_for_shellui([](int) { return std::string("SceShellUI"); }, 0) == -1,
+    check(scan_pids_for_shellui([](int) { return ShelluiProcessInfo(); }, 0) == -1,
           "a zero PID ceiling is rejected");
 
     // procfs fallback: Name:/comm: status files under either root.
@@ -5166,7 +5153,6 @@ int main(int argc, char **argv)
     test_storage_fallback();
     test_ps4_statfs_abi();
     test_hedge_policy();
-    test_speed_meter();
     test_fresh_link_policy();
     test_link_expiry_policy();
     test_transport_tuning();

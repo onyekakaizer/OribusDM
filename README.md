@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 24-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.33`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.34`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
 ![Host tests: 1406](https://img.shields.io/badge/host%20tests-1419%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.33-4C8DFF)
+![Version](https://img.shields.io/badge/release-v1.0.34-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -51,22 +51,17 @@ GoldHEN's package installer already watches.
   game. That `[global]`/`[default]` injection is exactly what caused
   `CE-34878-0`.
 * **Live SceShellUI injection, no reboot** — when `:8080` is not already up, the
-  app finds `SceShellUI` with `sysctl`, `PT_ATTACH`es it, maps a tiny RWX stub
+  app finds `SceShellUI` by Title ID `NPXS20001`, `PT_ATTACH`es it, maps a tiny RWX stub
   that calls `sceKernelLoadStartModule("/data/GoldHEN/plugins/OribusDM.prx", …)`,
   restores the registers and detaches. The plugin then owns `:8080` on the home
   screen **and** in every game, and closing the app does not stop it.
-* **Raw 1-second speed, zero sampling dropouts** — every `sceHttpReadData`
-  result bumps a lock-free atomic, and the HUD/web readout is the exact byte
-  delta across a fixed **1.0 s** window with **no EMA**. There is no scheduler
-  dependency, so rotations and bisections can never show `0 B/s`.
-* **Sub-second slow-stream eviction** — eight pre-TLS-handshaked standby sockets
-  wait next to the 24 workers. A stream below **45% of the active cohort median**
-  over a **750 ms** window is bisected (down to **512 KiB**) and replaced, with at
-  most **2 rotations per 250 ms** so a CDN burst limiter is never tripped.
-* **Endgame tail racing** — with **≤ 32 MiB** left and nothing left to bisect,
-  three workers race the remaining ranges through warm connections; the first
-  writer wins and every duplicate is cancelled. No more 0 B/s ↔ 4–5 MB/s
-  alternation in the final percent of a large `.pkg`.
+* **v1.0.31 full-speed engine (restored)** — the transport, scheduler and
+  standby pool are byte-for-byte the v1.0.31 implementation: a **1 MiB** receive
+  window, four pre-TLS standby sockets, a **2 s / 35%** cohort-median rotation,
+  **4 MiB** bisection and **16 MiB** tail racing. The v1.0.32 800 ms timeout,
+  750 ms eviction window and eight-socket HEAD pool are removed.
+* **Raw instantaneous speed** — the HUD/web readout is the committed bytes since
+  the previous monitor tick divided by the elapsed time, with **no EMA**.
 * **Fresh-link advisory** — when the signed URL starts degrading (new
   `Range`/standby attempts rejected, streams collapsing, or speed stuck below
   **35% of the session peak for 10 s**), `/api/status`, the web card and the TV
@@ -91,19 +86,16 @@ GoldHEN's package installer already watches.
 
 | Capability | Detail |
 | --- | --- |
-| Parallel ranged downloads | **24 primary** `Range:` streams + **4 reserves** + **8 HEAD-warmed standbys** (36 connections peak), re-split on completion |
-| Connection reuse | one HTTP/1.1 keep-alive `conn_id` per worker across sequential `Range` requests and work-steal bisections; recreated on network error, early EOF or a URL/host change, plus **8 HEAD-warmed standby** sockets adopted without a TLS handshake |
-| Stall failover | libSceHttp receive timeout tightened to **800 ms** while streaming, so a silent CDN packet stall fails over to a warm standby in under a second |
-| Receive window | **512 KiB** libSceHttp receive block (`sceHttpSetRecvBlockSize`), plus `SO_RCVBUF`/`TCP_NODELAY` on raw libSceNet sockets |
+| Parallel ranged downloads | **24 primary** `Range:` streams + **4 reserves** + **4 pre-warmed standbys** (32 connections peak), re-split on completion |
+| Connection reuse | one HTTP/1.1 keep-alive `conn_id` per worker across sequential `Range` requests and work-steal bisections; recreated on network error, early EOF or a URL/host change, plus **4 pre-warmed standby** sockets adopted without a TLS handshake |
+| Receive window | **1 MiB** libSceHttp receive block (`sceHttpSetRecvBlockSize`), plus `SO_RCVBUF`/`TCP_NODELAY` on raw libSceNet sockets |
 | Redirects | `301`/`302`/`307`/`308` followed on the probe **and on every `Range` request** (5 hops), so refreshed CDN edge redirects work on all workers |
-| Expired links | **3 consecutive** 401/403/410/HTML responses move the job to `Link expired - refresh URL to resume`, keeping the `.part` bitmap; a refresh flushes and re-warms the standby pool for the new URL |
+| Expired links | a 401/403/410 or HTML-for-binary response moves the job to `Link expired - refresh URL to resume`, keeping the `.part` bitmap for the refresh-URL flow |
 | Saved files | non-log dotfiles (`.oribusdm.lock`, …) and incomplete `.part` temporaries are hidden; **every `*.log`** — including `.oribusdm_prx.log` and `.oribusdm_inject.log` — is listed with a **View** button (`GET /api/log?file=…`) |
 | Fresh-link advice | `fresh_link_recommended` + `fresh_link_reason` in `/api/status`; a **“Fresh link will boost speed”** pill with a one-click **Refresh Link** on the active web card, and the same text on the TV HUD status line |
 | Inspection | all injection breadcrumbs are mirrored into `oribusdm.log`, and repetitive storage-provider misses are logged once per path/reason instead of on every poll |
-| Speed telemetry | lock-free `std::atomic<uint64_t>` byte counter on the receive path; **exactly 1.0 s** raw delta, no EMA, no scheduler dependency |
-| Straggler handling | after 2 s warmup, any stream under **45% of the 750 ms active-cohort median** is bisected (down to **512 KiB**) and rotated onto a pre-warmed standby; **max 2 evictions per 250 ms** |
-| Endgame | at **≤ 32 MiB** remaining with no slice ≥ 512 KiB to bisect, **3 workers** race the tail through warm sockets; first writer wins, duplicates cancelled |
-| Tail end | steals continue down to **512 KiB**; at **32 MiB** remaining and nothing left to bisect, **3 workers** race the tail and only the first delivery commits |
+| Straggler handling | after 2 s warmup, any stream under **35% of the 2 s active-cohort median** with 4 MiB left is bisected and rotated onto a pre-warmed standby |
+| Tail end | steals continue down to **512 KiB**; below 16 MiB remaining, up to **4 sockets** race the tail and only the first delivery commits |
 | Disk I/O | **256 KiB** `sceHttpReadData` chunks feeding a **512 KiB** arena; a bounded **128 MiB** offset-sorted async queue and one writer thread `pwrite()` every out-of-order block at its own offset — no contiguous frontier, no head-of-line stall |
 | Pre-allocation | `ftruncate()` reserves the extent before the first byte |
 | Free-space guard | `fstatfs()`/`getfsstat()` pre-flight with a **64 MiB** safety margin |
@@ -178,15 +170,15 @@ GoldHEN's package installer already watches.
 ### 24-stream range engine with adaptive back-off
 
 The engine opens 24 primary TLS connections, holds four reserve slots
-(`kMaxWorkers = 28`) and parks eight more pre-handshaked **standby** sockets, so
-the peak is 36 libSceHttp connections. The pool budget is a compile-time
+(`kMaxWorkers = 28`) and parks four more pre-handshaked **standby** sockets, so
+the peak is 32 libSceHttp connections. The pool budget is a compile-time
 invariant rather than a comment:
 
 ```cpp
-constexpr size_t kPeakHttpConnections = kMaxWorkers + kStandbySocketCount; // 36
+constexpr size_t kPeakHttpConnections = kMaxWorkers + kStandbySocketCount; // 32
 static_assert(kReceiveWindowBytes * kPeakHttpConnections <= kHttpPoolSize / 2,
               "receive blocks would starve the libSceHttp pool");
-// 512 KiB * 36 = 18 MiB  <=  64 MiB / 2 = 32 MiB
+// 1 MiB * 32 = 32 MiB  <=  64 MiB / 2 = 32 MiB
 ```
 
 When a host answers a ranged request with **HTTP 429 or 503**, that is treated as
@@ -209,24 +201,22 @@ Two mechanisms adapt to stragglers without ever risking a live socket:
   `end` (the victim's socket stays open and simply stops at the new boundary) and
   takes the upper half. The 512 KiB floor keeps all 24 streams working almost to
   the last byte instead of parking workers next to a 2 MiB tail.
-* **Warm standby rotation (24 + 8).** Eight standby TLS connections are
-  handshaked in the background with a **HEAD** request (never a
-  `Range: bytes=0-0` GET, so a CDN's per-range limiter is not tripped early),
-  spaced 120 ms apart, and parked in a process-wide pool keyed by URL. After a
-  **2 s** warmup, the monitor compares each live worker's rolling **750 ms** rate
-  against the **median** of the active cohort — not the average, which throttled
-  flows drag down with them. A stream below **45% of that median** with at least
-  **512 KiB** left is rotated immediately: its stalled chunk is bisected at the
-  midpoint, the slow socket keeps the lower half, and the reserve streams the
-  upper half through the already-handshaked standby connection. Both transfer
-  slots stay busy, no byte is duplicated, and the 150-400 ms TLS handshake never
-  enters the critical path. At most **two evictions per 250 ms** tick are
-  dispatched, so the CDN's burst limiter never sees four swaps at once; the
-  warm-up thread tops the pool back to eight after every rotation, and the
-  rotated-out worker drops its own degraded keep-alive between requests (never
-  from another thread) so its next `Range` request starts on a healthy flow.
-* **Hedged probe fallback (below 512 KiB).** A chunk too small to bisect is raced
-  by the same reserve with the original hand-over probe: a fresh request at the
+* **Warm standby rotation (24 + 4).** Four standby TLS connections are
+  handshaked in the background (a one-byte ranged `GET` each, spaced 120 ms
+  apart) and parked in a process-wide pool keyed by URL. After a **2 s** warmup,
+  the monitor compares each live worker's rolling **2 s** rate against the
+  **median** of the active cohort — not the average, which throttled flows drag
+  down with them. A stream below **35% of that median** with at least **4 MiB**
+  left is rotated immediately: its stalled chunk is bisected at the midpoint, the
+  slow socket keeps the lower half, and the reserve streams the upper half
+  through the already-handshaked standby connection. Both transfer slots stay
+  busy, no byte is duplicated, and the 150-400 ms TLS handshake never enters the
+  critical path. The warm-up thread tops the pool back to four after every
+  rotation, and the rotated-out worker drops its own degraded keep-alive between
+  requests (never from another thread) so its next `Range` request starts on a
+  healthy flow.
+* **Hedged probe fallback (2-4 MiB).** A chunk too small to bisect is raced by
+  the same reserve with the original hand-over probe: a fresh request at the
   victim's current offset while the slow socket keeps running. Only when the probe
   returns `206` **and** delivers its first clean chunk does OribusDM clamp the
   victim and hand the remainder to the reserve. A probe that fails (timeout,
@@ -234,19 +224,17 @@ Two mechanisms adapt to stragglers without ever risking a live socket:
   socket is left untouched. The commit verifies the victim still owns the same
   claim, so a worker that finished and moved on during the probe can never be
   clamped by mistake.
-* **Endgame tail racing (≤ 32 MiB).** When no idle worker can acquire or bisect
-  anything (everything left is below 512 KiB) and the whole job has **32 MiB or
-  less** left, up to **three workers** may race the remaining uncompleted ranges
-  through warm standby sockets. The first one to deliver a clean chunk wins
-  `commit_hedge()`, clamps the owner and takes the remainder. Every duplicate
-  observes the moved boundary and aborts without writing or counting its bytes
-  twice, which removes the 0 B/s ↔ 4-5 MB/s alternation in the final percent of a
-  large `.pkg`. A latched/expired link disables the whole mechanism.
-* **Three-strike expiry latch.** Three consecutive `401`/`403`/`410` (or an HTML
-  error page served where the binary should be) across fresh Range requests and
-  standby probes flip a job-wide `link_expired` latch. One or two strikes only
-  retry on a fresh connection, so a single bad CDN edge cannot abort a 40 GB
-  download. A
+* **Tail duplication (< 16 MiB).** When no idle worker can acquire or bisect
+  anything and the whole job has less than **16 MiB** left, any idle slot (primary
+  or reserve) may race the largest remaining range. Up to **four sockets** total
+  (the owner plus three racers) request from the same current offset; the first
+  one to deliver a clean chunk wins `commit_hedge()`, clamps the owner and takes
+  the remainder. Every duplicate observes the moved boundary and aborts without
+  writing or counting its bytes twice. A latched/expired link disables the whole
+  mechanism.
+* **Single-strike latch.** The first `401`/`403`/`410` (or an expired `200`
+  mismatch) on a steal, a hedge or a tail racer flips a job-wide `link_expired`
+  latch. A
   stolen span is handed back to the victim by extending its end when it is still
   connected; otherwise the span stays unowned in `.state`. The thief or reserve
   retires without a retry, and no further steal or hedge request is issued — the
@@ -381,7 +369,7 @@ again. Every retry now adds a deterministic per-slot offset
 **`(slot * 37) % 150 ms`** — 24 distinct offsets across slots 0–23 — so a retry storm is spread over 150 ms. Both schedules are compiled and
 host-tested, so the spacing cannot drift.
 
-### Keep-alive across work steals, 512 KiB window, 24 streams
+### Keep-alive across work steals, 1 MiB window, 24 streams
 
 A work steal bisects a claim, but it does not change the file's host. v1.0.23
 keeps the worker's `sceHttpCreateConnectionWithURL` handle (`conn_id`) alive
@@ -393,8 +381,8 @@ re-handshaking TLS for every bisection:
 * the reuse tracker is per worker thread, so 24 primaries and four reserves each
   keep exactly one connection and release it through
   `HttpClient::release_thread_connection()` before the thread exits;
-* eight additional HEAD-warmed connections sit in the standby pool, so a
-  rotation adopts an already-handshaked TLS session instead of opening one;
+* four additional pre-warmed connections sit in the standby pool, so a rotation
+  adopts an already-handshaked TLS session instead of opening one;
 * a redirect or `POST /api/hot-refresh` that changes the origin drops the old
   `conn_id` and creates a new one; a token-only refresh on the same host keeps
   the TLS session;
@@ -407,13 +395,12 @@ re-handshaking TLS for every bisection:
 
 The libSceHttp pool is sized for the larger pool and the wider window:
 `64 MiB` HTTP, `8 MiB` SSL and `64 KiB` net. `sceHttpSetRecvBlockSize()` is the
-libSceHttp-exposed equivalent of `SO_RCVBUF`, set to **512 KiB**
-(`kReceiveWindowBytes`) so the 36-connection peak stays well inside the pool
-budget. For descriptors OribusDM owns, the `:8080` server calls
-`sceNetSetsockopt()` for both `SO_RCVBUF` and `TCP_NODELAY` through
+libSceHttp-exposed equivalent of `SO_RCVBUF`, set to **1 MiB**
+(`kReceiveWindowBytes`) so a high-RTT international link can keep a full
+bandwidth-delay product in flight. For descriptors OribusDM owns, the `:8080`
+server calls `sceNetSetsockopt()` for both `SO_RCVBUF` and `TCP_NODELAY` through
 `tune_tcp_socket()` in `ps4_modules.cpp`; libSceHttp owns the download socket
-itself, so its receive block is the supported knob there and the template's
-receive timeout is tightened to **800 ms** while a transfer streams.
+itself, so its receive block is the supported knob there.
 
 The primary pool scales from 16 to **24** staggered streams (plus the same four
 reserve slots, 28 worker connections). The startup window becomes
@@ -711,11 +698,15 @@ every launch the app:
    and atomically replaces it. Running the repair twice produces a
    byte-identical file.
 
-`[NPXS20001]` is the PS4 home screen (`SceShellUI`) matched by **Title ID**, and
-`[SceShellUI]`/`[ShellUI]` are the ShellUI **keywords** used by current and legacy
-GoldHEN builds. `[global]` and `[default]` are deliberately unused: they load the
-PRX into `ORBD00001` and every retail game (`CUSA`/`PPSA`), and a plugin load
-inside those processes is what raised `CE-34878-0`.
+`[NPXS20001]` is written **first** — it is the PS4 home screen (`SceShellUI`)
+matched by **Title ID** — followed by the `[SceShellUI]`/`[ShellUI]` keywords used
+by current and legacy GoldHEN builds. `[global]` is never used, because it loads
+the PRX into every retail game (`CUSA`/`PPSA`). `[default]` is added **only when
+the installed PRX carries the v1.0.31+ safety marker**
+(`ORIBUSDM_SAFE_PRX_v1.0.31+`, embedded by `src/prx_main.cpp`), so a GoldHEN
+build that dispatches only `[default]` still loads the plugin into `NPXS20001`
+while the strict guard returns `0` immediately in `ORBD00001` and games. An
+unmarked/older PRX is never registered under `[default]`.
 
 The PRX itself is hardened. It is built with `-fvisibility=hidden` **and** a
 version script (`tools/prx_exports.map`) that localises everything except
@@ -735,11 +726,15 @@ heap-allocated or the instance lock is touched.
 When the app starts and `:8080` is not already answering, it loads the plugin into
 the running `SceShellUI` itself (`include/shellui_injector.hpp`):
 
-1. Locate `SceShellUI` with **`sceKernelGetProcessName`**, resolved from the
-   resident `libkernel`/`libkernel_sys` through `sceKernelDlsym`, scanning PIDs
-   `1..4096` for `SceShellUI`, `ShellUI` or `NPXS20001`. `sysctl(KERN_PROC_PROC)`
-   returns `errno 78` (`ENOSYS`) on retail OrbisOS, so it is no longer used. If
-   the export is unavailable, `/mnt/proc/<pid>/status` and `/proc/<pid>/status`
+1. Locate `SceShellUI` by scanning PIDs `1..4096` with both
+   **`sceKernelGetProcessTitleId`** and `sceKernelGetProcessName`, resolved from
+   the resident `libkernel`/`libkernel_sys` through `sceKernelDlsym`. On real
+   OrbisOS the process is named `eboot.bin`, so the **Title ID `NPXS20001`** is
+   what identifies it (a `SceShellUI`/`ShellUI` process name is also accepted).
+   Every discovered `(pid, name, titleId)` candidate is written to
+   `.oribusdm_inject.log` and `oribusdm.log` when nothing matches. `sysctl`
+   returns `errno 78` (`ENOSYS`) on retail firmware, so it is not used. If the
+   exports are unavailable, `/mnt/proc/<pid>/status` and `/proc/<pid>/status`
    are scanned for a `Name:`/`comm:` field instead.
 2. `PT_ATTACH` the process and wait for the stop.
 3. Resolve `sceKernelLoadStartModule` / `sceKernelMmap` and verify the bytes at
@@ -802,7 +797,7 @@ acquires the lock and falls back to its own engine automatically.
   a healthy HDD never approaches it, and only a disk that has actually fallen
   behind a 24-stream download holds the full budget — exactly when throttling the
   transfer would be worse. The HTTP pool stays at 64 MiB with 32 MiB of headroom
-  even if the firmware charges a 512 KiB receive block to all 36 peak
+  even if the firmware charges a 1 MiB receive block to all 32 peak
   connections.
 * **Notifications.** The plugin resolves
   `sceSysUtilSendSystemNotificationWithText` at runtime from
@@ -835,7 +830,7 @@ enough.
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.33.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.34.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -875,7 +870,7 @@ make distclean && make release
 
 `make release` produces `OribusDM.pkg`, the background plugin at
 `releases/OribusDM.prx`, and a versioned snapshot at
-`releases/OribusDM-v1.0.33.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.34.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -919,20 +914,17 @@ completion gate, and the `/api/status` settings fragment), and the v1.0.27
 formatting/parsing), the v1.0.29 **universal registration** rules, the
 v1.0.30 **warm standby / 128 MiB writer** release, the v1.0.31 **no-crash /
 live-injection** release (`[NPXS20001]` / `[SceShellUI]` / `[ShellUI]`
-generation with `[global]`/`[default]` purging and `.bak`, the strict
-SceShellUI-only guard and its POD verdict state, injector `kinfo_proc`
-PID resolution, the 35-byte `sceKernelLoadStartModule` stub, lock/injection
-policy, HUD wording, and the flush-on-write breadcrumb log), and the v1.0.32
-**throughput / expiry** release (the atomic 1.0 s raw speed meter including
-mid-window rotation pauses, 750 ms / 45% median eviction with a 2-per-250 ms
-stagger, 512 KiB bisection, ≤ 32 MiB endgame racing with three workers, the
-8-socket HEAD-warmed standby pool, the 512 KiB window and 800 ms stall timeout,
-the five-hop Range redirect policy, the three-strike expiry state and the
-dotfile/`.part` filter in `GET /api/files`), and the v1.0.33 **discovery /
-advisory** release (`sceKernelGetProcessName` and procfs `SceShellUI` PID scans,
-the fresh-link telemetry policy with its 35% / 10 s / half-stream triggers and
-reset, the single-log storage-miss gate, and `.log` visibility versus non-log
-dotfile filtering) — builds and runs on a workstation under
+generation with `.bak`, the strict SceShellUI-only guard and its POD verdict
+state, the 35-byte `sceKernelLoadStartModule` stub, lock/injection policy, HUD
+wording, and the flush-on-write breadcrumb log), the v1.0.33 **discovery /
+advisory** release (`sceKernelGetProcessName`/`sceKernelGetProcessTitleId` and
+procfs `SceShellUI` PID scans, the fresh-link telemetry policy with its 35% /
+10 s / half-stream triggers and reset, the single-log storage-miss gate, and
+`.log` visibility versus non-log dotfile filtering), and the v1.0.34
+**full-speed / title-id** release (the restored v1.0.31 transport and scheduler
+parameters — 1 MiB window, four standbys, 2 s / 35%, 4 MiB bisection, 16 MiB
+tail racing — plus `NPXS20001`-first registration and the marker-gated
+`[default]` section) — builds and runs on a workstation under
 `-DORIBUS_HOST_BUILD`:
 
 ```bash

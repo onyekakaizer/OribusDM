@@ -51,6 +51,18 @@ extern "C" const char *getprogname(void);
 using namespace oribus;
 
 // ---------------------------------------------------------------------------
+// v1.0.34 safety marker.
+//
+// The installer registers [default] only when the bundled PRX carries this
+// marker, i.e. it has the strict prx_guard and no .init_array constructor
+// (v1.0.31+). GoldHEN builds that dispatch only [default] then still load the
+// plugin into NPXS20001, while the guard returns 0 immediately in ORBD00001 and
+// retail games. `used` keeps the string in .rodata; the installer scans for it.
+// ---------------------------------------------------------------------------
+extern "C" __attribute__((used, visibility("hidden")))
+const char oribusdm_safe_prx_marker[] = "ORIBUSDM_SAFE_PRX_v1.0.31+";
+
+// ---------------------------------------------------------------------------
 // Minimal PRX startup: module_start / module_stop are the exported entry
 // points; _init/_fini are what the loader calls. crtlib.o is intentionally not
 // linked (it defines hidden module_start/module_stop), so this file also emits

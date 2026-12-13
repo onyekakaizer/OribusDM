@@ -16,11 +16,6 @@
 
 namespace oribus {
 
-// Redirect hops followed on the probe and on every ranged request. v1.0.32
-// keeps the same five-hop ceiling for Range requests so a refreshed CDN edge
-// redirect works seamlessly on all 24 workers.
-constexpr int kHttpMaxRedirects = 5;
-
 // Result of a HEAD (or probing GET) request.
 struct UrlInfo
 {
@@ -113,12 +108,6 @@ public:
     // request re-handshakes. Called by a worker after the monitor rotated its
     // stream out; never called from another thread while the socket is in use.
     static void discard_thread_connection();
-
-    // v1.0.32: switch the libSceHttp template between the normal 60 s receive
-    // timeout and the 800 ms stall timeout used while a download is streaming.
-    // A silent CDN packet stall then fails the read in under a second and the
-    // worker falls over to a warm standby instead of blocking a slot.
-    static void set_streaming_stall_timeout(bool streaming);
 
 private:
     static bool fetch_with_standby(const std::string &url,

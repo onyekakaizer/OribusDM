@@ -18,7 +18,6 @@
 #include "link_guard.hpp"
 #include "range_scheduler.hpp"
 #include "oribus.hpp"
-#include "speed_meter.hpp"
 #include "standby_pool.hpp"
 #include "thread_util.hpp"
 #include "worker_startup.hpp"
@@ -47,9 +46,8 @@ namespace oribus {
 namespace {
 
 constexpr int kMaxRetriesPerChunk = 6;
+constexpr int kMonitorTickMs = 400;
 constexpr int kStateSaveIntervalMs = 2000;
-
-
 
 // A tripped link latch keeps the job in Downloading for this grace period so a
 // pasted replacement link can wake parked workers instead of restarting the
@@ -106,8 +104,8 @@ struct IdmEngine::Job
     // Requests currently inside HttpClient::fetch() (primary or probe).
     std::atomic<int> active_fetches{0};
 
-    // v1.0.33 "fresh link will boost speed" advisory. The counters are fed by
-    // the receive/retry paths; the monitor turns them into one flag.
+    // v1.0.33 "fresh link will boost speed" advisory (kept on top of the
+    // v1.0.31 engine so the UI/logging release keeps its status fields).
     std::atomic<bool> fresh_link_recommended{false};
     std::atomic<int> fresh_link_reason{0};
     std::atomic<int> rejected_new_requests{0};
@@ -118,20 +116,6 @@ struct IdmEngine::Job
     std::atomic<uint64_t> last_standby_failure_at{0};
     std::atomic<double> peak_speed{0.0};
     std::atomic<uint64_t> low_speed_since{0};
-
-    // v1.0.32 lock-free telemetry: incremented by the receive sink on every
-    // sceHttpReadData() result, before any scheduler or disk queue step. The
-    // monitor turns the last exactly-one-second delta into raw speed, so a
-    // bisection, hedge commit or socket recycle can never zero the readout.
-    std::atomic<uint64_t> bytes_received{0};
-
-    // Consecutive 401/403/410/HTML responses. Reset by any successful 2xx
-    // transfer; the third back-to-back strike trips the existing refresh flow.
-    std::atomic<int> expiry_strikes{0};
-
-    // A refresh sets this so the standby warmer re-arms the new URL without
-    // waiting out the initial first-warm delay.
-    std::atomic<bool> warm_immediately{false};
     // Serialises .state sidecar writes between the monitor and the web thread.
     std::mutex state_mutex;
 
@@ -208,12 +192,24 @@ struct IdmEngine::Job
 
 namespace {
 
-void clear_expiry_strikes(IdmEngine::Job &job)
+// Set the single-strike latch only once, keeping the original timestamp so the
+// grace window cannot be extended by every worker that notices the expiry.
+void mark_link_expired(IdmEngine::Job &job)
 {
-    job.expiry_strikes.store(0);
+    bool expected = false;
+    if (job.link_expired.compare_exchange_strong(expected, true))
+    {
+        job.link_expired_at.store(now_ms());
+        job.link_latch_events.fetch_add(1);
+
+        // One toast per latch trip (not per worker): the user must know the
+        // session token died even when the TV HUD is hidden behind a game.
+        if (!job.filename.empty())
+            notify("OribusDM: link expired - " + job.filename + " (progress saved)");
+    }
 }
 
-// v1.0.33: a fresh link resets every degradation signal and the session peak.
+// v1.0.33 advisory helpers. A fresh link clears every degradation signal.
 void reset_fresh_link_state(IdmEngine::Job &job)
 {
     job.fresh_link_recommended.store(false);
@@ -241,23 +237,6 @@ void note_rejected_request(IdmEngine::Job &job)
     {
         job.rejected_new_requests.fetch_add(1);
         job.last_rejection_at.store(now_ms());
-    }
-}
-
-// Set the latch only once, keeping the original timestamp so the grace window
-// cannot be extended by every worker that notices the expiry.
-void mark_link_expired(IdmEngine::Job &job)
-{
-    bool expected = false;
-    if (job.link_expired.compare_exchange_strong(expected, true))
-    {
-        job.link_expired_at.store(now_ms());
-        job.link_latch_events.fetch_add(1);
-
-        // One toast per latch trip (not per worker): the user must know the
-        // session token died even when the TV HUD is hidden behind a game.
-        if (!job.filename.empty())
-            notify("OribusDM: link expired - " + job.filename + " (progress saved)");
     }
 }
 
@@ -850,16 +829,10 @@ bool IdmEngine::refresh_url(uint64_t id, const std::string &new_url,
     job->range_expired.store(false);
     job->hedge_cooldown_until.store(0);
     job->http_status.store(0);
-    job->expiry_strikes.store(0);
     job->error.clear();
     job->speed.store(0.0);
-    job->set_state(JobState::Queued);
-
-    // v1.0.32: the old URL's warm sockets are dead weight. Flush them and ask
-    // the warmer to re-arm the new URL immediately when process() restarts.
-    HttpClient::clear_standby_connections();
-    job->warm_immediately.store(true);
     reset_fresh_link_state(*job);
+    job->set_state(JobState::Queued);
 
     const HotRefreshTarget refreshed = job->target_snapshot();
     ORIBUS_LOG_INFO("job %llu refreshed: %s -> %s (%s, state %s)",
@@ -995,15 +968,9 @@ bool IdmEngine::hot_refresh_url(uint64_t id, const std::string &new_url,
     job->http_status.store(0);
     job->resume_refused.store(false);
     job->range_ignored.store(false);
-    job->expiry_strikes.store(0);
     job->error.clear();
     job->target_epoch.store(plan.next.target_epoch);
     job->wake_epoch.fetch_add(1);
-
-    // v1.0.32: flush the standby sockets that were handshaked for the expired
-    // URL and re-warm the pool for the new one without the initial delay.
-    HttpClient::clear_standby_connections();
-    job->warm_immediately.store(true);
     reset_fresh_link_state(*job);
 
     // Persist the fresh URL with the current completed intervals. A job that
@@ -1592,14 +1559,8 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
     job->set_state(JobState::Downloading);
     job->speed.store(0.0);
-    job->bytes_received.store(0);
-    job->expiry_strikes.store(0);
     reset_fresh_link_state(*job);
     job->error.clear();
-
-    // v1.0.32: a fresh run must never reuse a standby socket that was
-    // handshaked for a different URL (refresh / resume across jobs).
-    HttpClient::clear_standby_connections();
 
     // v1.0.25: a toast when a transfer actually starts (initial start, after a
     // resume, or after a hot refresh re-queues it).
@@ -1749,11 +1710,10 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
         for (;;)
         {
-            // Between requests only, and never under range_mutex: drop the
-            // connection the monitor judged degraded so the next Range request
-            // opens (or adopts) a healthy one. Closing a handle while holding
-            // the scheduler lock is what used to stall every other worker and
-            // produce a 0 B/s tick.
+            // Between requests only: drop the connection the monitor judged
+            // degraded so the next Range request opens (or adopts) a healthy
+            // one. This is the "recycle the slow socket in the background" half
+            // of the rotation; the standby half is already streaming.
             if (recycle_connection[slot].exchange(false))
             {
                 HttpClient::discard_thread_connection();
@@ -1806,13 +1766,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             bool content_length_known = false;
             uint64_t content_length = 0;
 
-            // v1.0.32: count the raw socket bytes here, on the receive path,
-            // before the chunk writer or any scheduler bookkeeping. This is a
-            // relaxed atomic increment; it never waits for range_mutex, so a
-            // bisection or hedge commit cannot stall the speed counter.
-            const DataSink sink = [&writer, &job](const uint8_t *data, size_t length) -> bool {
-                if (length > 0)
-                    job->bytes_received.fetch_add(length, std::memory_order_relaxed);
+            const DataSink sink = [&writer](const uint8_t *data, size_t length) -> bool {
                 return writer.append(data, length);
             };
 
@@ -1840,14 +1794,10 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             }
 
             if (ok)
-            {
-                clear_expiry_strikes(*job);
                 return ClaimResult::Done;
-            }
 
             // v1.0.33: a transport failure that delivered nothing is a fresh
-            // connection that could not open. The monitor uses it to explain a
-            // collapsed stream count.
+            // connection that could not open.
             if (status == 0 && bytes == 0)
             {
                 job->connection_failures.fetch_add(1);
@@ -1872,59 +1822,43 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             if (error == "sink rejected the data")
                 continue;
 
-            // v1.0.32: an HTML login/release page and HTTP 401/403/410 are the
-            // same failure - the signed URL is gone. A single CDN edge hiccup
-            // must not abort a 40 GB download, so only the third consecutive
-            // strike trips the existing LinkExpired/refresh flow. Below the
-            // threshold the worker drops the claim and retries on a fresh
-            // connection; the .part file and .state bitmap are never touched.
-            const bool html_payload = is_html_for_binary(content_type, fetch_url);
-            const bool expired_status = http_status_is_link_expired(status);
-            if (html_payload || expired_status)
+            // A login/release page served for a .pkg/.zip is not a transient
+            // network error: fail with the clear message, keep the partial file
+            // and its .state so a fresh link can resume.
+            if (is_html_for_binary(content_type, fetch_url))
             {
-                char message[128];
-                if (html_payload)
-                    snprintf(message, sizeof(message), "HTML page instead of the file (HTTP %d)",
-                             status);
-                else
-                    snprintf(message, sizeof(message), "HTTP %d (link expired)", status);
-                note_error(message);
                 note_rejected_request(*job);
-
-                const int strikes = job->expiry_strikes.fetch_add(1) + 1;
-                if (link_expiry_strike_latches(strikes))
-                {
-                    mark_link_expired(*job);
-                    job->range_expired.store(true);
-                    {
-                        std::lock_guard<std::mutex> guard(job->range_mutex);
-                        // If this was a stolen span, extend the victim back to
-                        // the original end when it is still streaming;
-                        // otherwise the span stays unowned and .state keeps it.
-                        job->ranges.return_stolen_span(slot);
-                    }
-                    ORIBUS_LOG_WARN("%s: %s strike %d/%d - link expired, progress preserved",
-                                    job->filename.c_str(), message, strikes,
-                                    kLinkExpiryStrikes);
-                    return ClaimResult::Exit;
-                }
-
-                ORIBUS_LOG_WARN("%s: %s strike %d/%d - retrying on a fresh connection",
-                                job->filename.c_str(), message, strikes,
-                                kLinkExpiryStrikes);
+                note_error(html_for_binary_error());
                 {
                     std::lock_guard<std::mutex> guard(job->range_mutex);
                     job->ranges.return_claim(slot);
                 }
-                // Give the CDN edge a moment to rotate before the retry.
-                sceKernelUsleep(250 * 1000);
-                continue;
+                return ClaimResult::Exit;
             }
 
-            // Any real 2xx payload resets the strike counter: the token still
-            // works, the previous responses were edge noise.
-            if (status >= 200 && status < 300)
-                clear_expiry_strikes(*job);
+            // An expired session link is not retryable. Return the claim so the
+            // remaining bytes stay in .state; other live sockets keep draining.
+            if (http_status_is_link_expired(status))
+            {
+                note_rejected_request(*job);
+                mark_link_expired(*job);
+                job->range_expired.store(true);
+                {
+                    char message[96];
+                    snprintf(message, sizeof(message), "HTTP %d (link expired)", status);
+                    note_error(message);
+                }
+                {
+                    std::lock_guard<std::mutex> guard(job->range_mutex);
+                    // If this was a stolen span, extend the victim back to the
+                    // original end when it is still streaming; otherwise the
+                    // span stays unowned and .state keeps it.
+                    job->ranges.return_stolen_span(slot);
+                }
+                ORIBUS_LOG_WARN("%s: HTTP %d, session link expired - progress preserved",
+                                job->filename.c_str(), status);
+                return ClaimResult::Exit;
+            }
 
             if (range_dropped)
             {
@@ -1942,28 +1876,6 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
                 if (response_invalidates_saved_progress(meta, total, has_progress))
                 {
-                    // v1.0.32: an HTML 200 is the same expired-link signal as a
-                    // 401/403/410 and follows the 3-strike rule. A changed
-                    // payload size is different: the bytes on disk belong to
-                    // another file, so latch immediately.
-                    if (content_type_is_html(content_type))
-                    {
-                        const int strikes = job->expiry_strikes.fetch_add(1) + 1;
-                        if (!link_expiry_strike_latches(strikes))
-                        {
-                            note_error("server returned an HTML page (retrying)");
-                            {
-                                std::lock_guard<std::mutex> guard(job->range_mutex);
-                                job->ranges.return_claim(slot);
-                            }
-                            ORIBUS_LOG_WARN("%s: HTML payload strike %d/%d - retrying",
-                                            job->filename.c_str(), strikes,
-                                            kLinkExpiryStrikes);
-                            sceKernelUsleep(250 * 1000);
-                            continue;
-                        }
-                    }
-
                     mark_link_expired(*job);
                     note_error(content_type_is_html(content_type)
                                    ? "server returned an HTML page (progress kept)"
@@ -1997,9 +1909,6 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
             if (ranged && (status == 429 || status == 503))
             {
-                // A throttled fresh request is the same early-degradation signal
-                // as a 401/403/410: the token/edge limit is biting while other
-                // sockets still drain.
                 note_rejected_request(*job);
                 job->throttle_status.store(status);
                 job->throttled.store(true);
@@ -2124,10 +2033,6 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 }
                 committed = true;
             }
-            // Duplicate bytes that lose the race are discarded, so only a
-            // committed racer's bytes enter the raw speed counter.
-            if (length > 0)
-                job->bytes_received.fetch_add(length, std::memory_order_relaxed);
             return probe_writer.append(data, length);
         };
 
@@ -2194,27 +2099,14 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 HedgeProbeOutcome::LatchLinkExpired)
             {
                 note_rejected_request(*job);
-                // v1.0.32: standby probes obey the same 3-strike rule as a
-                // Range request. One or two expired probes only park the probe
-                // pool; the third trips the refresh flow.
-                const int strikes = job->expiry_strikes.fetch_add(1) + 1;
-                if (link_expiry_strike_latches(strikes))
-                {
-                    mark_link_expired(*job);
-                    job->range_expired.store(true);
-                    ORIBUS_LOG_WARN("%s probe for slot %d hit an expired link "
-                                    "(strike %d/%d); latch set, live sockets keep draining",
-                                    tail_race ? "tail race" : "hedge", victim, strikes,
-                                    kLinkExpiryStrikes);
-                    return ProbeResult::Expired;
-                }
-
-                ORIBUS_LOG_WARN("%s probe for slot %d hit an expired link "
-                                "(strike %d/%d); probe pool parked, live socket kept",
-                                tail_race ? "tail race" : "hedge", victim, strikes,
-                                kLinkExpiryStrikes);
-                job->hedge_cooldown_until.store(hedge_cooldown_deadline(now_ms()));
-                return ProbeResult::Aborted;
+                // One expired probe is enough: stop every future steal, hedge
+                // and tail race, and let the authenticated sockets drain.
+                mark_link_expired(*job);
+                job->range_expired.store(true);
+                ORIBUS_LOG_WARN("%s probe for slot %d hit an expired link; "
+                                "latch set, live sockets keep draining",
+                                tail_race ? "tail race" : "hedge", victim);
+                return ProbeResult::Expired;
             }
 
             job->hedge_cooldown_until.store(hedge_cooldown_deadline(now_ms()));
@@ -2231,7 +2123,6 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             return ProbeResult::Failed;
         }
 
-        clear_expiry_strikes(*job);
         (void)ok;
         return ProbeResult::Committed;
     };
@@ -2569,19 +2460,6 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         }
     };
 
-    // v1.0.32: while the transfer is live the libSceHttp template uses an
-    // 800 ms receive timeout, so a silent CDN packet stall fails the read in
-    // under a second and the worker falls over to a warm standby instead of
-    // sitting in a 60 s recv(). The guard restores the 60 s probe timeout on
-    // every exit path, including an exception between start and join.
-    struct StallTimeoutGuard
-    {
-        StallTimeoutGuard() { HttpClient::set_streaming_stall_timeout(true); }
-        ~StallTimeoutGuard() { HttpClient::set_streaming_stall_timeout(false); }
-    };
-    StallTimeoutGuard stall_timeout_guard;
-    (void)stall_timeout_guard;
-
     // --- Start workers -----------------------------------------------------
     const int primary_count = std::min(kMaxConnections, std::max(1, job->chunk_count));
 
@@ -2630,84 +2508,67 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         }
     }
 
-    // --- v1.0.32 warm standby pool (8 sockets, HEAD-warmed) ----------------
-    // Eight extra TLS connections are handshaked in the background while the
-    // primaries settle, so a rotation or an endgame tail racer never pays the
-    // 150-400 ms TCP/TLS handshake. The loop re-reads the job target on every
-    // pass: a hot refresh flushes the old sockets and re-warms the new URL
-    // immediately instead of waiting for the next job. The warmer is cancelled
-    // and joined as soon as the transfer slots finish.
+    // --- v1.0.30 warm standby pool ----------------------------------------
+    // Four extra TLS connections are handshaked in the background while the
+    // primaries settle. A slow-stream rotation then avoids the 150-400 ms
+    // TCP/TLS handshake dead time entirely. The warmer is cancelled and joined
+    // as soon as the transfer slots finish.
     std::atomic<bool> stop_standby_warmer{false};
     oribus::Thread standby_warmer;
     bool standby_warmer_started = false;
     if (job->ranged.load() && total > 0)
     {
-        standby_warmer_started = standby_warmer.start("oribus-standby", [&]() {
+        const HotRefreshTarget warm_target = job->target_snapshot();
+        const std::string warm_url = warm_target.fetch_url();
+        const HttpAuth warm_auth = warm_target.auth();
+        standby_warmer_started = standby_warmer.start("oribus-standby", [&, warm_url, warm_auth]() {
             // Let the staggered primaries win the first handshakes; a burst of
-            // 36 TLS handshakes is what libSceHttp answers with 0x804101C9.
+            // 32 TLS handshakes is what libSceHttp answers with 0x804101C9.
             for (int waited = 0; waited < static_cast<int>(kStandbyFirstWarmDelayMs);
                  waited += 25)
             {
                 if (stop_standby_warmer.load())
                     return;
-                if (job->warm_immediately.load())
-                    break;
                 sceKernelUsleep(25 * 1000);
             }
-            job->warm_immediately.store(false);
 
             const CancelCheck warm_cancelled = [&stop_standby_warmer]() {
                 return stop_standby_warmer.load();
             };
 
+            // Top the pool back up to four after every rotation. A rotation
+            // consumes one warm socket; this loop replaces it in the
+            // background so the next slow stream also skips the handshake.
             ORIBUS_LOG_INFO("[standby] warming %d connections", kStandbySocketCount);
             for (;;)
             {
                 if (stop_standby_warmer.load() || !HttpClient::ready())
                     break;
 
-                const HotRefreshTarget warm_target = job->target_snapshot();
-                const std::string warm_url = warm_target.fetch_url();
-                if (!warm_url.empty())
+                const int free_slots =
+                    kStandbySocketCount - HttpClient::standby_available(warm_url);
+                if (free_slots > 0)
                 {
-                    const int free_slots =
-                        kStandbySocketCount - HttpClient::standby_available(warm_url);
-                    if (free_slots > 0)
+                    const int warmed = HttpClient::prewarm_standby(
+                        warm_url, warm_auth, free_slots, warm_cancelled);
+                    if (warmed > 0)
                     {
-                        const int warmed = HttpClient::prewarm_standby(
-                            warm_url, warm_target.auth(), free_slots, warm_cancelled);
-                        if (warmed > 0)
-                        {
-                            ORIBUS_LOG_INFO("[standby] %d connection(s) pre-warmed (%d parked)",
-                                            warmed,
-                                            HttpClient::standby_available(warm_url));
-                        }
-                        else if (!warm_cancelled())
-                        {
-                            // v1.0.33: the pool could not be refilled; a
-                            // sustained speed drop then means a fresh link is
-                            // the only way back to full speed.
-                            job->standby_refill_failures.fetch_add(1);
-                            job->last_standby_failure_at.store(now_ms());
-                        }
+                        ORIBUS_LOG_INFO("[standby] %d connection(s) pre-warmed (%d parked)",
+                                        warmed,
+                                        HttpClient::standby_available(warm_url));
+                    }
+                    else if (!warm_cancelled())
+                    {
+                        // v1.0.33: the pool could not be refilled; a sustained
+                        // speed drop then means a fresh link is the way back.
+                        job->standby_refill_failures.fetch_add(1);
+                        job->last_standby_failure_at.store(now_ms());
                     }
                 }
 
-                // 250 ms slices: cheap when the pool is full, prompt after a
-                // rotation, and quick to notice a refresh.
-                for (int slice = 0; slice < 5 && !stop_standby_warmer.load(); ++slice)
-                {
-                    if (job->warm_immediately.load())
-                        break;
+                // 500 ms: cheap when the pool is full, prompt after a rotation.
+                for (int slice = 0; slice < 10 && !stop_standby_warmer.load(); ++slice)
                     sceKernelUsleep(50 * 1000);
-                }
-
-                if (job->warm_immediately.exchange(false))
-                {
-                    // The target changed: drop the old URL's sockets and loop
-                    // straight back into the HEAD warm-up for the new one.
-                    HttpClient::clear_standby_connections();
-                }
             }
         });
 
@@ -2749,22 +2610,17 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     std::atomic<bool> workers_done{false};
     oribus::Thread monitor;
     monitor.start("oribus-monitor", [&]() {
-        auto last_save = std::chrono::steady_clock::now();
+        uint64_t last_done = 0;
+        auto last_time = std::chrono::steady_clock::now();
+        auto last_save = last_time;
         uint64_t last_saved_done = 0;
         const uint64_t started_at = now_ms();
 
-        // v1.0.32 raw speed: one sample per 250 ms monitor tick, reported as
-        // the exact byte delta over a fixed 1000 ms window divided by 1.0 s.
-        // The counter itself is a lock-free atomic incremented on the receive
-        // path, so no EMA, no smoothing and no scheduler dependency can produce
-        // a spurious 0 B/s tick during a rotation.
-        RawSpeedMeter speed_meter(kSpeedWindowMs);
-
         // Rolling per-slot speed: (position - window start) / window time.
-        // 750 ms is short enough to notice a throttled CDN edge before it drags
-        // the floor down, and long enough to ride out one slow recv(). The raw
-        // value is what the standby rotation compares against the cohort
-        // median.
+        // Two seconds is short enough to notice a throttled CDN stream before
+        // it drags the total floor down, and long enough to ride out a single
+        // slow recv(). The raw value is what the standby rotation compares
+        // against the active cohort median.
         double speed_window[kMaxWorkers] = {};
         uint64_t window_pos[kMaxWorkers] = {};
         uint64_t window_at[kMaxWorkers] = {};
@@ -2772,8 +2628,6 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         bool window_primed[kMaxWorkers] = {};
         bool window_ready[kMaxWorkers] = {};
 
-        // v1.0.33: consecutive healthy ticks before the fresh-link banner
-        // clears itself (2 s of recovery at the 250 ms tick).
         int fresh_healthy_ticks = 0;
 
         while (!workers_done.load())
@@ -2790,17 +2644,24 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             job->done.store(current);
 
             const auto now = std::chrono::steady_clock::now();
-            const uint64_t now_raw = now_ms();
+            const double elapsed = std::chrono::duration<double>(now - last_time).count();
 
-            // --- 1-second raw speed -----------------------------------
-            job->speed.store(speed_meter.observe(
-                now_raw, job->bytes_received.load(std::memory_order_relaxed)));
+            if (elapsed > 0.05)
+            {
+                // v1.0.30: raw, instantaneous telemetry. No EMA and no
+                // artificial smoothing: the HUD/web speed is exactly the bytes
+                // committed since the previous tick divided by the elapsed
+                // time, so a CDN throttle shows up in the same 400 ms tick
+                // that the standby rotation acts on.
+                const double instant = current >= last_done
+                                           ? static_cast<double>(current - last_done) / elapsed
+                                           : 0.0;
+                job->speed.store(instant);
+                last_done = current;
+                last_time = now;
+            }
 
             // --- v1.0.33 fresh-link advisory ---------------------------
-            // A degrading token usually warns before it dies: fresh requests
-            // are rejected while sockets still drain, the pool collapses, or
-            // the rate sits far below the session peak. Surface one advisory
-            // flag so the user can paste a new link at full speed.
             {
                 const double current_speed = job->speed.load();
                 if (current_speed > job->peak_speed.load())
@@ -2810,7 +2671,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 if (peak > 1.0 && current_speed < peak * kFreshLinkSpeedRatio)
                 {
                     if (job->low_speed_since.load() == 0)
-                        job->low_speed_since.store(now_raw);
+                        job->low_speed_since.store(now_ms());
                 }
                 else
                 {
@@ -2823,21 +2684,22 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                     live_streams = job->ranges.active_count();
                 }
 
+                const uint64_t fresh_now = now_ms();
                 FreshLinkInputs inputs;
                 inputs.link_expired = job->link_expired.load();
                 inputs.rejections_recent =
-                    fresh_signal_recent(job->last_rejection_at.load(), now_raw);
+                    fresh_signal_recent(job->last_rejection_at.load(), fresh_now);
                 inputs.connection_failures_recent =
-                    fresh_signal_recent(job->last_connection_failure_at.load(), now_raw);
+                    fresh_signal_recent(job->last_connection_failure_at.load(), fresh_now);
                 inputs.standby_refills_failing =
-                    fresh_signal_recent(job->last_standby_failure_at.load(), now_raw);
+                    fresh_signal_recent(job->last_standby_failure_at.load(), fresh_now);
                 inputs.active_streams = live_streams;
                 inputs.target_streams = job->chunk_count;
                 inputs.speed_bps = current_speed;
                 inputs.peak_speed_bps = peak;
                 const uint64_t low_since = job->low_speed_since.load();
-                inputs.low_speed_ms = low_since != 0 && now_raw >= low_since
-                                          ? now_raw - low_since
+                inputs.low_speed_ms = low_since != 0 && fresh_now >= low_since
+                                          ? fresh_now - low_since
                                           : 0;
 
                 const FreshLinkReason reason = evaluate_fresh_link(inputs);
@@ -2874,11 +2736,9 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             }
 
             // --- Warm standby / slow-stream rotation -----------------------
-            // Wait out the warmup and the post-failure cooldown, then rotate
-            // every stream below 45% of the active cohort median onto a
-            // pre-warmed standby socket. Evictions are staggered to at most
-            // kEvictionMaxPerTick per 250 ms tick so a CDN burst limiter is
-            // never hit by four simultaneous swaps.
+            // Wait out the 2 s warmup and the post-failure cooldown, then rotate
+            // every stream below 35% of the active cohort median onto a
+            // pre-warmed standby socket.
             if (stop_reserves.load() || job->link_expired.load() ||
                 !hedge_warmup_elapsed(now_ms(), started_at) ||
                 now_ms() < job->hedge_cooldown_until.load())
@@ -2887,7 +2747,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             double speeds[kMaxWorkers] = {};
             bool ready[kMaxWorkers] = {};
             uint64_t remaining[kMaxWorkers] = {};
-            // v1.0.32: judge stragglers against the cohort MEDIAN, not the
+            // v1.0.30: judge stragglers against the cohort MEDIAN, not the
             // average. Throttled flows drag an average down with them, which
             // hid exactly the streams the standby pool is meant to replace.
             double cohort[kMaxWorkers] = {};
@@ -2985,12 +2845,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 }
             }
 
-            // v1.0.32: at most kEvictionMaxPerTick rotations per monitor tick.
-            // The tick is 250 ms, so this is the required "max 2 per 250 ms"
-            // stagger: a CDN burst limiter never sees all reserves swap at once.
-            int dispatched_this_tick = 0;
-            for (int i = 0; i < straggler_count && dispatched_this_tick < kEvictionMaxPerTick;
-                 ++i)
+            for (int i = 0; i < straggler_count; ++i)
             {
                 const int slot = stragglers[i];
                 bool dispatched = false;
@@ -3013,8 +2868,6 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
                 if (!dispatched)
                     break;
-
-                ++dispatched_this_tick;
             }
         }
 
@@ -3217,7 +3070,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
 
         if (job->link_expired.load() && done > 0)
         {
-            job->error = "Link expired - refresh URL to resume";
+            job->error = "link expired (progress saved)";
             job->set_state(JobState::LinkExpired);
             ORIBUS_LOG_WARN("job %llu link expired at %s - progress preserved for a refresh",
                             static_cast<unsigned long long>(job->id),
