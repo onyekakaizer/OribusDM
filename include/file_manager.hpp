@@ -25,13 +25,40 @@ namespace oribus {
 struct SavedFile
 {
     std::string name;
+    // Bytes the user has actually downloaded. For a finished file this is the
+    // real st_size; for an active job it is the live byte count, not the sparse
+    // preallocated length.
     uint64_t size = 0;
+    // Preallocated length of an active sparse file (0 for finished files), so
+    // the UI can show "12.4 MB of 1.8 GB" while a download runs.
+    uint64_t full_size = 0;
     bool active = false;      // a live queued/downloading job owns this name
     bool package = false;     // .pkg
     bool archive = false;     // .zip
     bool sidecar = false;     // "<file>.state"
     bool orphan = false;      // sidecar whose payload file is gone
 };
+
+// Live progress for one file. The engine preallocates the destination to its
+// final length (ftruncate) when a ranged download starts, so st_size reports
+// the full unfinished size and st_blocks reports the sparse allocation; neither
+// is the number SAVED FILES should display.
+struct ActiveFileProgress
+{
+    std::string name;
+    uint64_t downloaded = 0;
+};
+
+// The size SAVED FILES reports:
+//   finished file            -> true st_size (never st_blocks)
+//   active sparse file       -> downloaded byte count
+inline uint64_t saved_file_display_size(uint64_t st_size, bool active,
+                                        const ActiveFileProgress *progress)
+{
+    if (active && progress != nullptr)
+        return progress->downloaded;
+    return st_size;
+}
 
 struct FileListing
 {
@@ -48,9 +75,11 @@ struct FileListing
 bool is_safe_file_name(const std::string &name);
 
 // List the regular files of `directory`, sorted by name. `active_names` holds
-// the basenames owned by live jobs (see active_file_names()).
+// the basenames owned by live jobs (see active_file_names()); `active_progress`
+// carries their downloaded byte counts (see active_file_progress()).
 FileListing list_saved_files(const std::string &directory,
-                             const std::vector<std::string> &active_names);
+                             const std::vector<std::string> &active_names,
+                             const std::vector<ActiveFileProgress> &active_progress = {});
 
 // Delete `name` from `directory`; deleting a payload also removes its
 // "<name>.state" sidecar. Orphaned sidecars are deletable, paired sidecars are

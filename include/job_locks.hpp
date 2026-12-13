@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "file_manager.hpp"
 #include "idm_engine.hpp"
 #include "oribus.hpp"
 
@@ -65,6 +66,29 @@ inline std::vector<std::string> active_file_names(const std::vector<JobInfo> &jo
     }
 
     return names;
+}
+
+// Live downloaded byte counts for the SAVED FILES listing: an active job's
+// destination is sparse-preallocated to the final size, so the browser must
+// show the bytes already on disk instead of st_size.
+inline std::vector<ActiveFileProgress> active_file_progress(const std::vector<JobInfo> &jobs)
+{
+    std::vector<ActiveFileProgress> progress;
+
+    for (const JobInfo &job : jobs)
+    {
+        if (!job_is_live(job.state))
+            continue;
+
+        if (!job.filename.empty())
+            progress.push_back({job.filename, job.done});
+
+        const std::string basename = path_basename(job.path);
+        if (!basename.empty() && basename != job.filename)
+            progress.push_back({basename, job.done});
+    }
+
+    return progress;
 }
 
 // File names (basenames) that must be protected in the save folder listing.

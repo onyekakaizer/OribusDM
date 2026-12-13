@@ -10,6 +10,7 @@
  */
 #include "archive_extractor.hpp"
 #include "chunk_plan.hpp"
+#include "chunk_writer.hpp"
 #include "clear_confirmation.hpp"
 #include "disk_space.hpp"
 #include "download_state.hpp"
@@ -18,6 +19,7 @@
 #include "job_locks.hpp"
 #include "http_util.hpp"
 #include "link_guard.hpp"
+#include "log_tail.hpp"
 #include "oribus.hpp"
 #include "ps4_statfs.hpp"
 #include "range_scheduler.hpp"
@@ -663,18 +665,20 @@ void test_range_scheduler()
     check(s.remaining(0) == 25 * mib && s.remaining(1) == 25 * mib,
           "both halves have work");
 
-    // 4 MiB threshold.
-    RangeScheduler small;
-    small.reset(6 * mib, 2);
-    small.set_done(0, 3 * mib);
-    small.complete(0);
-    check(!small.steal(0), "steal refuses a span below 4 MiB");
+    // 2 MiB threshold (v1.0.19): every stream keeps working closer to 100%.
+    check(kStealMinBytes == 2 * mib, "work-stealing minimum split is 2 MiB");
+
+    RangeScheduler below;
+    below.reset(7 * mib / 2, 2);          // 1.75 MiB per claim
+    below.set_done(0, 7 * mib / 2);
+    below.complete(0);
+    check(!below.steal(0), "steal refuses a span below 2 MiB");
 
     RangeScheduler edge;
-    edge.reset(8 * mib, 2);
-    edge.set_done(0, 4 * mib);
+    edge.reset(4 * mib, 2);
+    edge.set_done(0, 2 * mib);
     edge.complete(0);
-    check(edge.steal(0), "steal accepts exactly 4 MiB");
+    check(edge.steal(0), "steal accepts exactly 2 MiB");
 
     // Hedge: connect first, commit only on success.
     RangeScheduler h;
@@ -746,7 +750,7 @@ void test_range_scheduler()
     check(!bad_unknown.restore(0, two_prefixes, 1),
           "unknown-length resume rejects disjoint prefixes");
 
-    // Only the two reserve slots may host hedges.
+    // Only the last four slots may host hedges.
     RangeScheduler hedge_slots;
     hedge_slots.reset(200 * mib, 3);
     hedge_slots.set_done(0, 10 * mib);
@@ -754,6 +758,18 @@ void test_range_scheduler()
     check(hedge_slots.launch_hedge(0, 16), "reserve slot 16 accepts a hedge");
     check(hedge_slots.launch_hedge(1, 17), "reserve slot 17 accepts a hedge");
     check(!hedge_slots.launch_hedge(2, 15), "primary slots cannot host a reserve hedge");
+    check(!hedge_slots.launch_hedge(0, 20), "no fifth reserve slot exists");
+
+    // Four throttled CDN streams can be raced concurrently.
+    RangeScheduler quad;
+    quad.reset(400 * mib, 8);
+    for (int i = 0; i < 8; ++i)
+        quad.set_done(i, 10 * mib);
+    check(quad.launch_hedge(0, 16) && quad.launch_hedge(1, 17) &&
+              quad.launch_hedge(2, 18) && quad.launch_hedge(3, 19),
+          "all four reserve slots hedge in the same monitor tick");
+    check(quad.claim(18).probing && quad.claim(19).probing,
+          "reserves 18/19 are live probes");
 
     // The victim can finish and take another claim while the probe connects;
     // the commit must then be refused so the wrong span is never clamped.
@@ -960,6 +976,474 @@ void test_link_latch()
 
     // A retired thief cannot be returned twice.
     check(!s.return_stolen_span(0), "retired thief cannot be returned twice");
+}
+
+void test_hedge_policy()
+{
+    printf("[hedge-policy]\n");
+    const uint64_t mib = 1024 * 1024;
+
+    // 16 active + 4 reserve slots.
+    check(kMaxConnections == 16, "16 primary connections");
+    check(kReserveSlots == 4, "4 temporary reserve slots");
+    check(kMaxWorkers == 20, "20 libSceHttp connections in total");
+    check(kFirstReserveSlot == 16 && kLastReserveSlot == 19,
+          "slots 16..19 are the reserve hedge pool");
+    check(hedge_slot_is_reserve(16) && hedge_slot_is_reserve(19),
+          "reserve slots are recognised");
+    check(!hedge_slot_is_reserve(15), "primary slots are not reserve slots");
+    check(!hedge_slot_is_reserve(20), "no slot past 19 exists");
+
+    // 4 s warmup: connection setup is not a straggler.
+    check(kHedgeWarmupMs == 4000, "hedge warmup is 4 seconds");
+    check(!hedge_warmup_elapsed(3999, 0), "3999 ms is still inside the warmup");
+    check(hedge_warmup_elapsed(4000, 0), "4000 ms ends the warmup");
+    check(hedge_warmup_elapsed(9000, 4000), "warmup is measured from the job start");
+    check(!hedge_warmup_elapsed(1000, 4000), "a clock that went backwards is not ready");
+
+    // 50% of the per-worker rolling 3-second average.
+    check(kWorkerSpeedWindowMs == 3000, "per-worker speed window is 3 seconds");
+    check(kStragglerRatio == 0.50, "straggler threshold is 50% of the pool average");
+    const double pool = 10.0 * static_cast<double>(mib);
+    check(hedge_is_straggler(4.9 * static_cast<double>(mib), pool),
+          "a stream at 49% of the pool is a straggler");
+    check(!hedge_is_straggler(5.0 * static_cast<double>(mib), pool),
+          "a stream at exactly 50% is kept");
+    check(!hedge_is_straggler(8.0 * static_cast<double>(mib), pool),
+          "a stream above the threshold is kept");
+
+    check(hedge_is_candidate(true, 2 * mib, 1.0 * static_cast<double>(mib), pool),
+          "a slow window with 2 MiB left is replaceable");
+    check(!hedge_is_candidate(false, 2 * mib, 1.0 * static_cast<double>(mib), pool),
+          "a worker without a full window is never judged");
+    check(!hedge_is_candidate(true, 2 * mib - 1, 1.0 * static_cast<double>(mib), pool),
+          "below 2 MiB remaining there is nothing worth replacing");
+
+    // 5 s cooldown after a failed probe, single-strike latch on 401/403/410.
+    check(kHedgeCooldownMs == 5000, "failed-probe cooldown is 5 seconds");
+    check(hedge_cooldown_deadline(1000) == 6000, "cooldown deadline is now + 5 s");
+    check(hedge_probe_outcome(500, false) == HedgeProbeOutcome::Cooldown,
+          "a 500 parks the hedge pool");
+    check(hedge_probe_outcome(401, false) == HedgeProbeOutcome::LatchLinkExpired,
+          "401 latches immediately (single strike)");
+    check(hedge_probe_outcome(403, false) == HedgeProbeOutcome::LatchLinkExpired,
+          "403 latches immediately (single strike)");
+    check(hedge_probe_outcome(410, false) == HedgeProbeOutcome::LatchLinkExpired,
+          "410 latches immediately (single strike)");
+    check(hedge_probe_outcome(200, true) == HedgeProbeOutcome::LatchLinkExpired,
+          "an HTML/short 200 payload invalidates saved progress");
+}
+
+void test_chunk_writer()
+{
+    printf("[chunk-writer]\n");
+
+    check(kWriteBufferSize == 512 * 1024, "per-worker write arena is 512 KiB");
+
+    const std::string path = "/tmp/oribus_host_chunkwriter.bin";
+    remove_file(path);
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+    check(fd >= 0, "coalescer test file opened");
+    if (fd < 0)
+        return;
+
+    uint64_t limit_value = 64 * 1024 * 1024;
+    int limit_calls = 0;
+    int commit_calls = 0;
+    uint64_t last_commit = 0;
+
+    ChunkWriter writer(fd,
+                       [&]() -> uint64_t { ++limit_calls; return limit_value; },
+                       [&](uint64_t position) { ++commit_calls; last_commit = position; });
+
+    check(writer.capacity() == 512 * 1024, "default arena capacity is 512 KiB");
+    writer.reset(0);
+
+    const std::vector<uint8_t> packet(8 * 1024, 0xAB);
+    bool appended = true;
+    for (int i = 0; i < 64; ++i)
+        appended = appended && writer.append(packet.data(), packet.size());
+
+    check(appended, "64 x 8 KiB packet appends are accepted");
+    check(writer.flushes() == 1, "512 KiB of packets coalesce into one pwrite()");
+    check(commit_calls == 1 && last_commit == 512 * 1024,
+          "progress is committed once, after the arena reached the file");
+    check(writer.position() == 512 * 1024, "committed position tracks the flush");
+    check(writer.buffered() == 0, "arena is empty after a full flush");
+    check(limit_calls <= 3, "claim boundary is re-read at flush rate, not per packet");
+    check(file_size(path) == 512 * 1024, "the whole arena landed in one extent");
+    close(fd);
+
+    // Boundary capping: a bisected claim never buffers past its new end.
+    const std::string path2 = "/tmp/oribus_host_chunkwriter2.bin";
+    remove_file(path2);
+    const int fd2 = open(path2.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+    check(fd2 >= 0, "second coalescer test file opened");
+    if (fd2 >= 0)
+    {
+        uint64_t claim_end = 1024 + 10 * 1024;
+        ChunkWriter capped(fd2,
+                           [&]() -> uint64_t { return claim_end; },
+                           [](uint64_t) {});
+        capped.reset(1024);
+
+        const std::vector<uint8_t> big(32 * 1024, 0xCD);
+        check(!capped.append(big.data(), big.size()),
+              "append stops when the claim boundary is reached");
+        check(capped.buffered() == 10 * 1024, "only the claim bytes are buffered");
+        check(capped.flush(), "the partial arena flushes when the claim completes");
+        check(capped.position() == 1024 + 10 * 1024, "position advanced to the claim end");
+        check(file_size(path2) == 1024 + 10 * 1024, "no bytes were written past the claim");
+        close(fd2);
+        remove_file(path2);
+    }
+
+    // A claim shrunk before the first append is honoured immediately.
+    const std::string path3 = "/tmp/oribus_host_chunkwriter3.bin";
+    remove_file(path3);
+    const int fd3 = open(path3.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+    check(fd3 >= 0, "third coalescer test file opened");
+    if (fd3 >= 0)
+    {
+        uint64_t shrunk_end = 16;
+        ChunkWriter shrunk(fd3, [&]() -> uint64_t { return shrunk_end; }, [](uint64_t) {});
+        shrunk.reset(0);
+        check(!shrunk.append(packet.data(), packet.size()),
+              "a claim that shrank under the writer stops it");
+        check(shrunk.buffered() == 16, "only the surviving span was buffered");
+        close(fd3);
+        remove_file(path3);
+    }
+
+    // A failed descriptor is reported instead of silently dropping bytes.
+    ChunkWriter broken(-1, []() -> uint64_t { return 1024 * 1024; }, [](uint64_t) {});
+    broken.reset(0);
+    check(broken.append(packet.data(), packet.size()),
+          "packets buffer before the first flush");
+    check(!broken.flush(), "a failed pwrite is reported");
+    check(broken.failed(), "writer latches its failed state");
+    check(!broken.append(packet.data(), packet.size()), "a failed writer accepts nothing more");
+
+    // A small arena is honoured (used by the tests to keep flushes frequent).
+    const std::string path4 = "/tmp/oribus_host_chunkwriter4.bin";
+    remove_file(path4);
+    const int fd4 = open(path4.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd4 >= 0)
+    {
+        ChunkWriter small(fd4, []() -> uint64_t { return 1024 * 1024; }, [](uint64_t) {}, 64);
+        small.reset(0);
+        check(small.append(packet.data(), 32) && small.append(packet.data() + 32, 32),
+              "small arena accepts two packets");
+        check(small.flushes() == 1, "small arena flushes exactly when full");
+        close(fd4);
+        remove_file(path4);
+    }
+
+    remove_file(path);
+}
+
+void test_redirects()
+{
+    printf("[redirects]\n");
+
+    check(is_redirect_status(301) && is_redirect_status(302) && is_redirect_status(303) &&
+              is_redirect_status(307) && is_redirect_status(308),
+          "301/302/303/307/308 are followed");
+    check(!is_redirect_status(200) && !is_redirect_status(304), "non-redirect statuses are not");
+
+    // GitHub Releases: 302 to a signed objects.githubusercontent.com URL.
+    const std::string github =
+        "https://github.com/owner/repo/releases/download/v1.2.3/Game.pkg";
+    std::vector<RedirectHop> github_chain = {
+        {302, "https://objects.githubusercontent.com/github-production-release-asset-2e65be/"
+              "123456789/abcdef?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef"}};
+
+    std::string final_url;
+    std::string error;
+    check(resolve_redirect_chain(github, github_chain, 5, final_url, error),
+          "GitHub Releases redirect resolves");
+    check(final_url == github_chain[0].location, "cross-host final URL is used verbatim");
+    check(final_url.find("X-Amz-Signature=") != std::string::npos,
+          "signed query string survives redirect resolution");
+
+    // Five hops of mixed flavours, including relative and protocol-relative.
+    std::vector<RedirectHop> five = {
+        {301, "/releases/latest/Game.pkg"},
+        {302, "download/Game.pkg"},
+        {307, "//cdn.example.com/files/Game.pkg"},
+        {308, "https://objects.example.com/asset/Game.pkg?token=1"},
+        {303, "https://fallback.example.com/Game.pkg"},
+    };
+    check(resolve_redirect_chain("https://mirror.example.com/a/b/start.pkg", five, 5,
+                                 final_url, error),
+          "five redirect hops resolve");
+    check(final_url == "https://fallback.example.com/Game.pkg", "final target after five hops");
+
+    std::vector<RedirectHop> six = five;
+    six.push_back({302, "https://last.example.com/Game.pkg"});
+    check(!resolve_redirect_chain(github, six, 5, final_url, error),
+          "a sixth redirect is refused");
+    check(error == "too many redirects", "hop-limit error is explicit");
+
+    std::vector<RedirectHop> missing = {{302, ""}};
+    check(!resolve_redirect_chain(github, missing, 5, final_url, error),
+          "redirect without Location is refused");
+    check(error.find("Location") != std::string::npos, "missing-Location error is explicit");
+
+    std::vector<RedirectHop> not_redirect = {{200, "https://x.example/Game.pkg"}};
+    check(!resolve_redirect_chain(github, not_redirect, 5, final_url, error),
+          "a non-redirect hop is refused");
+
+    check(next_redirect_url(github, 200, "/ignored") == "", "200 never redirects");
+    check(next_redirect_url(github, 301, "") == "", "empty Location never redirects");
+    check(next_redirect_url(github, 303, "Game.pkg") ==
+              "https://github.com/owner/repo/releases/download/v1.2.3/Game.pkg",
+          "303 resolves a relative target");
+
+    // text/html for a binary download is a login/release page, not the file.
+    check(is_binary_download_name("Game.pkg"), ".pkg is a binary download");
+    check(is_binary_download_name("Game.PKG"), "extension check is case-insensitive");
+    check(is_binary_download_name("pack.zip") && is_binary_download_name("disc.iso") &&
+              is_binary_download_name("payload.bin") && is_binary_download_name("old.rar") &&
+              is_binary_download_name("old.7z"),
+          "archive/package extensions are binary");
+    check(!is_binary_download_name("readme.html"), "HTML is not a binary download");
+    check(!is_binary_download_name("notes.txt"), "text is not a binary download");
+    check(is_binary_download_name("https://host/dl/Game.pkg?token=abc"),
+          "query strings do not hide the extension");
+
+    check(is_html_for_binary("text/html; charset=utf-8", "Game.pkg"),
+          "HTML for .pkg is rejected");
+    check(is_html_for_binary("application/xhtml+xml", "pack.zip"),
+          "XHTML for .zip is rejected");
+    check(!is_html_for_binary("text/html; charset=utf-8", "page.html"),
+          "HTML for .html is a legitimate download");
+    check(!is_html_for_binary("application/octet-stream", "Game.pkg"),
+          "octet-stream for .pkg is accepted");
+    check(!is_html_for_binary("", "Game.pkg"), "missing content-type is not HTML");
+    check(html_for_binary_error() ==
+              "Received HTML page instead of file (check URL or private repo auth)",
+          "HTML-for-binary error is actionable");
+}
+
+void test_log_endpoint()
+{
+    printf("[log-endpoint]\n");
+
+    check(std::string(kLogEndpointPath) == "/api/log", "log endpoint is GET /api/log");
+    check(std::string(kLogContentType) == "text/plain; charset=utf-8",
+          "log endpoint serves UTF-8 text");
+    check(kLogTailMaxBytes == 64 * 1024, "log endpoint caps the tail at 64 KiB");
+
+    check(tail_bytes("abcdef", 3) == "def", "tail keeps the last bytes");
+    check(tail_bytes("abc", 10) == "abc", "short payload is returned whole");
+    check(tail_bytes("abc", 0).empty(), "zero cap yields nothing");
+    check(tail_bytes("", 8).empty(), "empty payload stays empty");
+
+    const std::string path = "/tmp/oribus_host_log_tail.log";
+    remove_file(path);
+
+    std::string big(100 * 1024, 'x');
+    const std::string marker = "TAIL-MARKER\n";
+    big.replace(big.size() - marker.size(), marker.size(), marker);
+    check(write_text_file(path, big), "100 KiB log written");
+
+    std::string tail;
+    check(read_log_tail(path, kLogTailMaxBytes, tail), "log tail is readable");
+    check(tail.size() == kLogTailMaxBytes, "only the last 64 KiB is served");
+    check(tail.find(marker) != std::string::npos, "the newest lines are included");
+    check(tail == tail_bytes(big, kLogTailMaxBytes), "file tail matches the in-memory tail");
+
+    check(log_tail_body(path).size() == kLogTailMaxBytes, "log body is the 64 KiB tail");
+
+    const std::string missing = "/tmp/oribus_host_log_missing.log";
+    remove_file(missing);
+    check(!read_log_tail(missing, 4096, tail) && tail.empty(),
+          "a missing log reports failure");
+    check(log_tail_body(missing).find("not available") != std::string::npos,
+          "missing log shows a readable note");
+
+    const std::string empty = "/tmp/oribus_host_log_empty.log";
+    remove_file(empty);
+    check(write_text_file(empty, ""), "empty log written");
+    check(read_log_tail(empty, 4096, tail) && tail.empty(), "empty log reads as empty");
+    check(log_tail_body(empty).find("empty") != std::string::npos,
+          "empty log shows a readable note");
+
+    remove_file(path);
+    remove_file(empty);
+}
+
+void test_saved_file_sizes()
+{
+    printf("[saved-sizes]\n");
+    const uint64_t mib = 1024 * 1024;
+
+    check(saved_file_display_size(4096, false, nullptr) == 4096,
+          "completed file reports its true st_size");
+    check(saved_file_display_size(300 * 1024, false, nullptr) == 300 * 1024,
+          "completed file never uses st_blocks");
+
+    const ActiveFileProgress progress{"running.pkg", 100 * 1024};
+    check(saved_file_display_size(1024 * mib, true, &progress) == 100 * 1024,
+          "active sparse file reports the downloaded byte count");
+    check(saved_file_display_size(1024 * mib, false, &progress) == 1024 * mib,
+          "live progress is ignored for a finished file");
+    check(saved_file_display_size(1024 * mib, true, nullptr) == 1024 * mib,
+          "active file without progress falls back to st_size");
+
+    const std::string dir = "/tmp/oribus_files_sizes";
+    system("rm -rf /tmp/oribus_files_sizes");
+    check(make_dirs(dir), "sizes folder created");
+
+    // A sparse preallocated destination: st_size is the final size, but only
+    // 100 KiB have actually been downloaded.
+    const std::string running = dir + "/running.pkg";
+    const int fd = open(running.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+    check(fd >= 0, "sparse active file created");
+    if (fd >= 0)
+    {
+        const std::vector<uint8_t> payload(100 * 1024, 0x5A);
+        check(pwrite(fd, payload.data(), payload.size(), 0) ==
+                  static_cast<ssize_t>(payload.size()),
+              "100 KiB written into the preallocated file");
+        check(ftruncate(fd, static_cast<off_t>(mib)) == 0, "file preallocated to 1 MiB");
+        close(fd);
+    }
+    check(file_size(running) == mib, "st_size reports the preallocated length");
+
+    check(write_text_file(dir + "/done.pkg", std::string(300 * 1024, 'd')),
+          "completed package written");
+
+    const std::vector<ActiveFileProgress> progress_list = {{"running.pkg", 100 * 1024}};
+    const FileListing listing =
+        list_saved_files(dir, {"running.pkg"}, progress_list);
+
+    bool saw_running = false;
+    bool saw_done = false;
+    for (const SavedFile &file : listing.files)
+    {
+        if (file.name == "running.pkg")
+        {
+            saw_running = true;
+            check(file.active, "live download is flagged ACTIVE");
+            check(file.size == 100 * 1024, "ACTIVE file shows downloaded bytes, not st_size");
+            check(file.full_size == mib, "ACTIVE file still reports the full length");
+        }
+        if (file.name == "done.pkg")
+        {
+            saw_done = true;
+            check(!file.active, "completed file is not active");
+            check(file.size == 300 * 1024, "completed file shows its true st_size");
+            check(file.full_size == 0, "completed file has no partial length");
+        }
+    }
+    check(saw_running && saw_done, "both size cases are listed");
+
+    // Without live progress the sparse length is the only truthful st_size.
+    const FileListing fallback = list_saved_files(dir, {"running.pkg"});
+    for (const SavedFile &file : fallback.files)
+    {
+        if (file.name == "running.pkg")
+        {
+            check(file.size == mib, "active file without progress falls back to st_size");
+            check(file.full_size == 0, "no synthetic full length without progress");
+        }
+    }
+
+    system("rm -rf /tmp/oribus_files_sizes");
+}
+
+void test_getfsstat_mounts()
+{
+    printf("[getfsstat]\n");
+
+    check(kPs4StatfsRecordSize == 472, "FreeBSD 9 statfs record stride is 472 bytes");
+    check(offsetof(ps4_statfs_mount, f_bsize) == 16, "mount record keeps f_bsize at 16");
+    check(offsetof(ps4_statfs_mount, f_mntfromname) == 296, "f_mntfromname at 296");
+    check(offsetof(ps4_statfs_mount, f_mntonname) == 384, "f_mntonname at 384");
+    check(sizeof(ps4_statfs_mount) == 472, "mount record matches the kernel stride");
+    check(kPs4MntNowait == 2, "MNT_NOWAIT is 2");
+    check(kPs4MntNameLen == 88 && kPs4FsTypeLen == 16, "MNAMELEN 88 / MFSNAMELEN 16");
+
+    check(normalize_mount_path("/data/pkg/") == "/data/pkg", "trailing slash normalised");
+    check(normalize_mount_path("/") == "/", "root stays root");
+    check(mount_point_covers("/data", "/data/pkg"), "/data covers /data/pkg");
+    check(mount_point_covers("/data", "/data"), "a mount covers itself");
+    check(!mount_point_covers("/data", "/database"), "/data does not cover /database");
+    check(mount_point_covers("/", "/anything/at/all"), "root covers everything");
+    check(!mount_point_covers("/mnt/usb0", "/mnt/usb1/PS4"), "usb0 does not cover usb1");
+
+    // Build a synthetic mount table with the real record layout.
+    std::vector<unsigned char> raw(kPs4StatfsRecordSize * 5, 0);
+
+    auto add_record = [&raw](size_t index, const char *mount, const char *type,
+                             uint64_t blocks, uint64_t bsize, int64_t bavail) {
+        ps4_statfs_mount record{};
+        record.f_bsize = bsize;
+        record.f_blocks = blocks;
+        record.f_bavail = bavail;
+        std::snprintf(record.f_fstypename, sizeof(record.f_fstypename), "%s", type);
+        std::snprintf(record.f_mntonname, sizeof(record.f_mntonname), "%s", mount);
+        std::memcpy(raw.data() + index * kPs4StatfsRecordSize, &record, sizeof(record));
+    };
+
+    add_record(0, "/", "ufs", 1000, 4096, 100);
+    add_record(1, "/data", "ufs", 2000, 4096, 200);
+    add_record(2, "/data/pkg", "ufs", 3000, 4096, 300);
+    add_record(3, "/user", "ufs", 4000, 4096, 400);
+    add_record(4, "/mnt/usb0/", "exfatfs", 5000, 512, 500);
+
+    const std::vector<ps4_mount_entry> mounts =
+        parse_ps4_mount_table(raw.data(), raw.size());
+
+    check(mounts.size() == 5, "all five mount records parse at the 472-byte stride");
+    check(mounts[1].mount_point == "/data", "f_mntonname parsed");
+    check(mounts[4].mount_point == "/mnt/usb0/", "trailing slash preserved from the kernel");
+    check(mounts[1].fs_type == "ufs", "f_fstypename parsed");
+    check(mounts[1].total_bytes == 2000ULL * 4096, "mount total from f_blocks * f_bsize");
+    check(mounts[1].free_bytes == 200ULL * 4096, "mount free from f_bavail * f_bsize");
+
+    check(find_ps4_mount(mounts, "/data/pkg/Game.pkg") == 2, "longest prefix wins");
+    check(find_ps4_mount(mounts, "/data/pkg") == 2, "the mount point itself matches");
+    check(find_ps4_mount(mounts, "/data/other") == 1, "/data matches its children");
+    check(find_ps4_mount(mounts, "/data") == 1, "/data matches itself");
+    check(find_ps4_mount(mounts, "/database") == 0, "/data never matches /database");
+    check(find_ps4_mount(mounts, "/user/home") == 3, "/user matches");
+    check(find_ps4_mount(mounts, "/mnt/usb0/PS4/game.pkg") == 4, "/mnt/usb0 matches");
+    check(find_ps4_mount(mounts, "/mnt/usb1/PS4") == 0,
+          "an absent usb1 falls back to the root mount");
+    check(find_ps4_mount(mounts, "/") == 0, "root matches itself");
+    check(find_ps4_mount(mounts, "/nope") == 0, "unrelated paths fall back to root");
+
+    // A zero-block record is not usable and the next-longest mount answers.
+    std::vector<unsigned char> zeroed = raw;
+    ps4_statfs_mount *pkg = reinterpret_cast<ps4_statfs_mount *>(
+        zeroed.data() + 2 * kPs4StatfsRecordSize);
+    pkg->f_blocks = 0;
+    pkg->f_bavail = 0;
+    const std::vector<ps4_mount_entry> zeroed_mounts =
+        parse_ps4_mount_table(zeroed.data(), zeroed.size());
+    check(find_ps4_mount(zeroed_mounts, "/data/pkg/Game.pkg") == 1,
+          "zero-block mounts are skipped");
+
+    // A truncated tail (mount removed between count and fetch) is ignored.
+    check(parse_ps4_mount_table(raw.data(), raw.size() - 1).size() == 4,
+          "a partial trailing record is not parsed");
+    check(parse_ps4_mount_table(raw.data(), 1).empty(), "a short buffer yields no mounts");
+
+    // A full-length name without a NUL must not read past the record.
+    std::vector<unsigned char> non_nul(kPs4StatfsRecordSize, 0);
+    ps4_statfs_mount *full = reinterpret_cast<ps4_statfs_mount *>(non_nul.data());
+    std::memset(full->f_mntonname, 'A', kPs4MntNameLen);
+    full->f_bsize = 4096;
+    full->f_blocks = 10;
+    full->f_bavail = 5;
+    const std::vector<ps4_mount_entry> non_nul_mounts =
+        parse_ps4_mount_table(non_nul.data(), non_nul.size());
+    check(non_nul_mounts.size() == 1 &&
+              non_nul_mounts[0].mount_point.size() == kPs4MntNameLen,
+          "a non-NUL-terminated mntonname is bounded by MNAMELEN");
 }
 
 void test_ps4_statfs_abi()
@@ -1605,9 +2089,15 @@ int main(int argc, char **argv)
     test_partitioning();
     test_storage_fallback();
     test_ps4_statfs_abi();
+    test_hedge_policy();
     test_range_scheduler();
     test_range_state();
     test_link_latch();
+    test_chunk_writer();
+    test_redirects();
+    test_log_endpoint();
+    test_saved_file_sizes();
+    test_getfsstat_mounts();
     test_link_guard();
     test_clear_confirmation();
     test_disk_space_policy();

@@ -2,8 +2,8 @@
  * range_scheduler.hpp - dynamic range claims, work stealing and hedged reserves.
  *
  * The engine starts with kMaxConnections claims tiling the file. Each claim is
- * owned by one worker slot (0..15 primary, 16..17 reserve hedge). When a worker
- * finishes its claim it may bisect the largest remaining claim (>= 4 MiB) and
+ * owned by one worker slot (0..15 primary, 16..19 reserve hedge). When a worker
+ * finishes its claim it may bisect the largest remaining claim (>= 2 MiB) and
  * take the upper half; the victim keeps its socket and simply stops at the new
  * boundary.
  *
@@ -33,8 +33,80 @@
 namespace oribus {
 
 // A worker only steals a meaningful tail; below this it is not worth the
-// request setup.
-constexpr uint64_t kStealMinBytes = 4ULL * 1024 * 1024;
+// request setup. 2 MiB (down from 4 MiB in v1.0.18) keeps every primary stream
+// busy right up to 100% instead of leaving a worker idle at the end of a large
+// download.
+constexpr uint64_t kStealMinBytes = 2ULL * 1024 * 1024;
+
+// Reserve hedge pool: the last kReserveSlots slots never tile the file on a
+// fresh plan; they exist to race a slow primary's socket. Four reserves let
+// several throttled CDN streams be replaced at the same time.
+constexpr int kFirstReserveSlot = kMaxConnections;
+constexpr int kLastReserveSlot  = kMaxWorkers - 1;
+static_assert(kFirstReserveSlot == 16 && kLastReserveSlot == 19,
+              "slots 0..15 are primaries, 16..19 are hedged reserves");
+
+//----------------------------------------------------------------------------
+// Straggler (hedged reserve) policy
+//----------------------------------------------------------------------------
+// The monitor samples each live worker's position and keeps a rolling speed
+// window. A worker is replaced once its windowed speed falls under half of the
+// active pool's per-worker average with at least kStealMinBytes left, and never
+// during the first 4 seconds of the job (connection setup is not a straggler).
+// A reserve whose probe fails is parked for 5 seconds so a flapping CDN does not
+// burn a slot per monitor tick; a probe that returns 401/403/410 latches
+// job.link_expired immediately instead (see http_status_is_link_expired()).
+constexpr uint32_t kHedgeWarmupMs    = 4000;
+constexpr uint32_t kWorkerSpeedWindowMs = 3000;
+constexpr double   kStragglerRatio   = 0.50;
+constexpr uint32_t kHedgeCooldownMs  = 5000;
+
+inline bool hedge_slot_is_reserve(int slot)
+{
+    return slot >= kFirstReserveSlot && slot <= kLastReserveSlot;
+}
+
+inline bool hedge_warmup_elapsed(uint64_t now, uint64_t started_at)
+{
+    return now >= started_at && now - started_at >= kHedgeWarmupMs;
+}
+
+// "Slower than half the pool": a worker at exactly 50% of the average is kept,
+// so only genuinely sluggish streams are replaced.
+inline bool hedge_is_straggler(double worker_bps, double pool_average_bps)
+{
+    return worker_bps < pool_average_bps * kStragglerRatio;
+}
+
+inline bool hedge_is_candidate(bool window_ready, uint64_t remaining, double worker_bps,
+                               double pool_average_bps)
+{
+    return window_ready && remaining >= kStealMinBytes &&
+           hedge_is_straggler(worker_bps, pool_average_bps);
+}
+
+inline uint64_t hedge_cooldown_deadline(uint64_t now)
+{
+    return now + kHedgeCooldownMs;
+}
+
+// What a failed hedge probe means for the whole job. A 401/403/410 (or a 200
+// HTML/short body where the file should be) is the single-strike link-expired
+// latch and takes precedence over the cooldown immediately. Everything else
+// only parks the hedge pool for kHedgeCooldownMs and leaves the live socket
+// untouched.
+enum class HedgeProbeOutcome
+{
+    LatchLinkExpired,
+    Cooldown,
+};
+
+inline HedgeProbeOutcome hedge_probe_outcome(int status, bool payload_invalid)
+{
+    const bool expired = status == 401 || status == 403 || status == 410;
+    return (expired || payload_invalid) ? HedgeProbeOutcome::LatchLinkExpired
+                                        : HedgeProbeOutcome::Cooldown;
+}
 
 struct RangeClaim
 {
@@ -227,7 +299,7 @@ public:
             gaps.insert(gaps.begin() + static_cast<long>(best) + 1, upper);
         }
 
-        // Up to kMaxWorkers claims: slots 16/17 are reserves that process a
+        // Up to kMaxWorkers claims: slots 16..19 are reserves that process a
         // pre-assigned claim before they go idle.
         for (size_t i = 0; i < gaps.size() && i < static_cast<size_t>(kMaxWorkers); ++i)
             claims_[i] = RangeClaim{gaps[i].first, gaps[i].second, 0, static_cast<int>(i), false, -1};
@@ -314,8 +386,8 @@ public:
     // running; the claim overlaps it until commit_hedge().
     bool launch_hedge(int victim, int reserve)
     {
-        if (total_ == 0 || victim < 0 || victim >= kMaxWorkers || reserve < kMaxWorkers - 2 ||
-            reserve >= kMaxWorkers)
+        if (total_ == 0 || victim < 0 || victim >= kMaxWorkers ||
+            !hedge_slot_is_reserve(reserve))
             return false;
         if (remaining(reserve) > 0 || claims_[victim].owner < 0 ||
             claims_[victim].probing || remaining(victim) < kStealMinBytes)
@@ -366,7 +438,7 @@ public:
 
     void abort_hedge(int reserve)
     {
-        if (reserve >= kMaxWorkers - 2 && reserve < kMaxWorkers)
+        if (hedge_slot_is_reserve(reserve))
             claims_[reserve] = RangeClaim{};
     }
 

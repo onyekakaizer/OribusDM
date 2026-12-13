@@ -3,6 +3,7 @@
  */
 #include "oribus.hpp"
 
+#include "boot_log.hpp"
 #include "ps4_statfs.hpp"
 #include "storage_info.hpp"
 
@@ -418,6 +419,199 @@ uint64_t file_size(const std::string &path)
     return static_cast<uint64_t>(st.st_size);
 }
 
+#if !defined(ORIBUS_HOST_BUILD)
+namespace {
+
+// getfsstat(2) returns an array of 472-byte FreeBSD 9 statfs records and is the
+// last-resort way to answer "how much space is left" when the sandbox refuses
+// open()/fstatfs() for every probe candidate. libkernel_sys exports it but is
+// not part of the base libkernel import set, so a hard eboot import could make
+// the whole package fail to load on firmware without that module. Resolve it
+// through the loaded-module table instead: no import, no load-time risk, and a
+// clear log line when the firmware declines.
+using GetFsStatFn = int (*)(void *buf, long bufsize, int mode);
+
+GetFsStatFn resolve_getfsstat(std::string &source)
+{
+    static std::mutex mutex;
+    static bool tried = false;
+    static GetFsStatFn cached = nullptr;
+    static std::string cached_source;
+
+    std::lock_guard<std::mutex> guard(mutex);
+    if (tried)
+    {
+        source = cached_source;
+        return cached;
+    }
+    tried = true;
+
+    OrbisKernelModule modules[256];
+    std::memset(modules, 0, sizeof(modules));
+    size_t available = 0;
+    const int32_t list_rc = sceKernelGetModuleList(modules, 256, &available);
+    if (list_rc < 0)
+    {
+        cached_source = "module list unavailable (0x" + std::to_string(static_cast<unsigned>(list_rc)) + ")";
+        source = cached_source;
+        ORIBUS_LOG_WARN("[storage] getfsstat fallback: sceKernelGetModuleList failed (0x%08X)",
+                        static_cast<unsigned>(list_rc));
+        return nullptr;
+    }
+
+    // Firmware variants fill `available`; a few report the count as the return
+    // value instead. Accept either (never more than the array).
+    size_t count = available;
+    if (count == 0 && list_rc > 0)
+        count = static_cast<size_t>(list_rc);
+    if (count > 256)
+        count = 256;
+    for (size_t i = 0; i < count; ++i)
+    {
+        void *address = nullptr;
+        if (sceKernelDlsym(static_cast<int32_t>(modules[i]), "getfsstat", &address) == 0 &&
+            address != nullptr)
+        {
+            cached = reinterpret_cast<GetFsStatFn>(address);
+            break;
+        }
+    }
+
+    if (cached != nullptr)
+    {
+        cached_source = "resolved from a loaded module";
+        ORIBUS_LOG_INFO("[storage] getfsstat resolved from a loaded module (%zu module(s) scanned)",
+                        count);
+    }
+    else
+    {
+        cached_source = "not exported by any loaded module";
+        ORIBUS_LOG_WARN("[storage] getfsstat fallback: no loaded module exports getfsstat");
+    }
+
+    source = cached_source;
+    return cached;
+}
+
+// The mount table changes rarely, but storage_info() runs from the per-frame
+// render path. Cache it for 3 s (and failed lookups for 10 s) so the fallback
+// never turns into a syscall per frame.
+struct MountTableCache
+{
+    std::vector<ps4_mount_entry> mounts;
+    uint64_t fetched_at = 0;
+    bool valid = false;
+    std::string diagnostic;
+};
+
+bool mount_table_snapshot(std::vector<ps4_mount_entry> &mounts, std::string &diagnostic)
+{
+    static std::mutex mutex;
+    static MountTableCache cache;
+
+    std::lock_guard<std::mutex> guard(mutex);
+
+    const uint64_t now = now_ms();
+    const uint64_t ttl = cache.valid ? 3000 : 10000;
+    if (cache.fetched_at != 0 && now >= cache.fetched_at && now - cache.fetched_at < ttl)
+    {
+        mounts = cache.mounts;
+        diagnostic = cache.diagnostic;
+        return cache.valid;
+    }
+
+    cache.fetched_at = now;
+    cache.valid = false;
+    cache.mounts.clear();
+
+    std::string source;
+    GetFsStatFn getfsstat = resolve_getfsstat(source);
+    if (getfsstat == nullptr)
+    {
+        cache.diagnostic = "getfsstat unavailable (" + source + ")";
+        diagnostic = cache.diagnostic;
+        return false;
+    }
+
+    // NULL buffer / zero size asks for the number of mounted filesystems.
+    const int count = getfsstat(nullptr, 0, kPs4MntNowait);
+    if (count <= 0)
+    {
+        cache.diagnostic = "getfsstat count returned " + std::to_string(count);
+        ORIBUS_LOG_WARN("[storage] getfsstat: %s", cache.diagnostic.c_str());
+        diagnostic = cache.diagnostic;
+        return false;
+    }
+
+    // A little slack: a mount can appear between the two calls.
+    std::vector<unsigned char> raw(static_cast<size_t>(count + 4) * kPs4StatfsRecordSize);
+    const int records = getfsstat(raw.data(), static_cast<long>(raw.size()), kPs4MntNowait);
+    if (records < 0)
+    {
+        cache.diagnostic = "getfsstat failed (" + std::to_string(records) + ")";
+        ORIBUS_LOG_WARN("[storage] getfsstat: %s", cache.diagnostic.c_str());
+        diagnostic = cache.diagnostic;
+        return false;
+    }
+
+    cache.mounts = parse_ps4_mount_table(raw.data(),
+                                         static_cast<size_t>(records) * kPs4StatfsRecordSize);
+
+    std::string names;
+    for (const ps4_mount_entry &mount : cache.mounts)
+    {
+        if (!names.empty())
+            names += ", ";
+        names += mount.mount_point;
+    }
+
+    cache.valid = !cache.mounts.empty();
+    cache.diagnostic = "getfsstat: " + std::to_string(cache.mounts.size()) +
+                       " mount(s) [" + names + "]";
+    ORIBUS_LOG_INFO("[storage] %s", cache.diagnostic.c_str());
+    boot_log_note("[storage] %s", cache.diagnostic.c_str());
+
+    mounts = cache.mounts;
+    diagnostic = cache.diagnostic;
+    return cache.valid;
+}
+
+// Resolve `path`'s storage from the kernel mount table. The longest matching
+// f_mntonname prefix wins, so /data/pkg lands on /data (or /data/pkg when it is
+// a separate mount) and /mnt/usb0 never falls back to internal storage unless
+// the table itself says so.
+bool storage_from_mount_table(const std::string &path, StorageInfo &info)
+{
+    std::vector<ps4_mount_entry> mounts;
+    std::string diagnostic;
+
+    if (!mount_table_snapshot(mounts, diagnostic))
+        return false;
+
+    const int index = find_ps4_mount(mounts, path);
+    if (index < 0)
+    {
+        ORIBUS_LOG_WARN("[storage] getfsstat: no mount covers %s (%s)", path.c_str(),
+                        diagnostic.c_str());
+        return false;
+    }
+
+    const ps4_mount_entry &mount = mounts[static_cast<size_t>(index)];
+    info.mount = mount.mount_point;
+    info.total_bytes = mount.total_bytes;
+    info.free_bytes = mount.free_bytes;
+    info.ok = info.total_bytes > 0;
+
+    ORIBUS_LOG_INFO("[storage] getfsstat matched %s -> %s (%s) total=%llu free=%llu",
+                    path.c_str(), mount.mount_point.c_str(), mount.fs_type.c_str(),
+                    static_cast<unsigned long long>(info.total_bytes),
+                    static_cast<unsigned long long>(info.free_bytes));
+    return info.ok;
+}
+
+} // namespace
+#endif // !ORIBUS_HOST_BUILD
+
 StorageInfo storage_info(const std::string &path)
 {
     // The default save directory is ours to create; never fabricate a USB
@@ -494,9 +688,23 @@ StorageInfo storage_info(const std::string &path)
         {
             if (log_this)
                 ORIBUS_LOG_WARN("[storage] probe %s failed: open=%d errno=%d fallback=%d "
-                                "fstatfs=%d errno=%d",
+                                "fstatfs=%d errno=%d - trying getfsstat",
                                 candidate.c_str(), fd, open_errno, file_fallback ? 1 : 0,
                                 fstatfs_rc, fstatfs_errno);
+
+            // Last resort: ask the kernel mount table. getfsstat(MNT_NOWAIT)
+            // answers even when the sandbox refuses every descriptor, and the
+            // longest f_mntonname prefix names the filesystem that would host
+            // this path.
+            StorageInfo from_mounts;
+            if (storage_from_mount_table(candidate, from_mounts))
+            {
+                if (log_this)
+                    ORIBUS_LOG_INFO("[storage] probe %s answered by getfsstat (%s)",
+                                    candidate.c_str(), from_mounts.mount.c_str());
+                return from_mounts;
+            }
+
             return info;
         }
 

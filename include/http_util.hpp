@@ -529,6 +529,109 @@ inline bool is_redirect_status(int status)
     return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
 }
 
+// ---------------------------------------------------------------------------
+// Redirect chain resolution
+// ---------------------------------------------------------------------------
+// One recorded hop: the status a server answered with and its Location header.
+// The live resolver (http_client.cpp) and the host tests share these rules, so
+// the hop limit and cross-host handling cannot silently drift apart.
+struct RedirectHop
+{
+    int status = 0;
+    std::string location;
+};
+
+// Resolve one hop against the URL that produced it. Returns "" when the status
+// is not a redirect or the Location header is empty/unusable.
+inline std::string next_redirect_url(const std::string &current, int status,
+                                     const std::string &location)
+{
+    if (!is_redirect_status(status) || location.empty())
+        return std::string();
+    return resolve_redirect(current, location);
+}
+
+// Walk a recorded chain of redirects. `max_hops` redirects are followed; the
+// next one fails with "too many redirects" (5 covers GitHub Releases, which
+// uses a single 302 to objects.githubusercontent.com, and every shortener).
+inline bool resolve_redirect_chain(const std::string &url,
+                                   const std::vector<RedirectHop> &hops,
+                                   size_t max_hops,
+                                   std::string &final_url,
+                                   std::string &error)
+{
+    final_url = url;
+    error.clear();
+
+    size_t followed = 0;
+    for (const RedirectHop &hop : hops)
+    {
+        if (!is_redirect_status(hop.status))
+        {
+            error = "HTTP " + std::to_string(hop.status) + " is not a redirect";
+            return false;
+        }
+
+        const std::string next = next_redirect_url(final_url, hop.status, hop.location);
+        if (next.empty())
+        {
+            error = "redirect without a usable Location";
+            return false;
+        }
+
+        if (followed >= max_hops)
+        {
+            error = "too many redirects";
+            return false;
+        }
+
+        ++followed;
+        final_url = next;
+    }
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// HTML-for-binary guard
+// ---------------------------------------------------------------------------
+// Binary package/archive extensions OribusDM is meant to download. A text/html
+// response for one of these is a login page, a "release not found" page or a
+// private-repo gate, never the payload: saving it would leave a 12 KB .pkg on
+// disk that looks like a successful download.
+inline bool is_binary_download_name(const std::string &name_or_url)
+{
+    static const char *const kExtensions[] = {".pkg", ".zip", ".bin", ".iso", ".rar", ".7z"};
+
+    const std::string path = strip_url_query(name_or_url);
+    for (const char *extension : kExtensions)
+    {
+        if (ends_with_ci(path, extension))
+            return true;
+    }
+    return false;
+}
+
+constexpr const char *kHtmlForBinaryError =
+    "Received HTML page instead of file (check URL or private repo auth)";
+
+inline bool is_html_for_binary(const std::string &content_type,
+                               const std::string &name_or_url)
+{
+    if (content_type.empty())
+        return false;
+
+    const std::string lowered = to_lower(content_type);
+    const bool html = lowered.find("text/html") != std::string::npos ||
+                      lowered.find("application/xhtml") != std::string::npos;
+    return html && is_binary_download_name(name_or_url);
+}
+
+inline std::string html_for_binary_error()
+{
+    return std::string(kHtmlForBinaryError);
+}
+
 } // namespace oribus
 
 #endif // ORIBUS_HTTP_UTIL_HPP

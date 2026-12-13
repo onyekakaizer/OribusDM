@@ -123,8 +123,8 @@ constexpr size_t kMaxHeaderBytes = kResponseHeaderLimit;
 // Compile-time guard for the v1.0.7 regression: every simultaneous response
 // header buffer must never be able to consume the HTTP pool, or every
 // sceHttpSendRequest() starts failing with a pool error. The engine can hold
-// kMaxWorkers connections (16 primary + 2 hedged reserves): 16 KiB * 18 =
-// 288 KiB, still comfortably inside the 1 MiB quarter-share of the 4 MiB pool.
+// kMaxWorkers connections (16 primary + 4 hedged reserves): 16 KiB * 20 =
+// 320 KiB, still comfortably inside the 1 MiB quarter-share of the 4 MiB pool.
 static_assert(kResponseHeaderLimit * kMaxWorkers <= kHttpPoolSize / 4,
               "response header buffers would starve the libSceHttp pool - raise "
               "kHttpPoolSize or lower kResponseHeaderLimit");
@@ -224,6 +224,10 @@ bool open_request(const std::string &url,
     const bool verbose = (g_session_counter.fetch_add(1) < kVerboseSessions);
     session.verbose = verbose;
 
+    // RFC 7231: a 303 tells the client to fetch the target with GET even when
+    // the original request was a HEAD.
+    bool use_head = head_request;
+
     for (int hop = 0; hop <= kMaxRedirects; ++hop)
     {
         session.verbose = verbose;
@@ -247,7 +251,7 @@ bool open_request(const std::string &url,
             return false;
         }
 
-        const OrbisMethods method = head_request ? ORBIS_METHOD_HEAD : ORBIS_METHOD_GET;
+        const OrbisMethods method = use_head ? ORBIS_METHOD_HEAD : ORBIS_METHOD_GET;
         session.req = sceHttpCreateRequestWithURL(session.conn, method, request_url.c_str(), 0);
         probe_trace(verbose, "createRequest", session.req);
         if (session.req <= 0)
@@ -319,7 +323,7 @@ bool open_request(const std::string &url,
             error = "sceHttpGetStatusCode failed: " + sce_error_text(status_rc);
             return false;
         }
-        probe_note(verbose, "status=%d method=%s", status, head_request ? "HEAD" : "GET");
+        probe_note(verbose, "status=%d method=%s", status, use_head ? "HEAD" : "GET");
 
         // The header block is length-delimited and owned by libSceHttp: copy it
         // out and never free the pointer. free()ing it corrupts the library
@@ -341,22 +345,39 @@ bool open_request(const std::string &url,
 
         if (is_redirect_status(status))
         {
+            // 301/302/303/307/308 all carry the next target in Location. The
+            // resolver handles absolute URLs (the GitHub Releases ->
+            // objects.githubusercontent.com case), protocol-relative and
+            // relative paths; each hop gets a fresh connection.
             const std::string location = header_value(headers, "location");
-            const std::string next = resolve_redirect(current, location);
-            if (!next.empty() && hop < kMaxRedirects)
+            const std::string next = next_redirect_url(current, status, location);
+
+            if (next.empty())
             {
-                probe_note(verbose, "redirect %d -> %s", status, next.c_str());
-                current = next;
-                final_url = next;
-                continue;
+                error = http_status_hint(status) + " (Location header missing)";
+                return false;
             }
+
+            if (hop >= kMaxRedirects)
+            {
+                error = "too many redirects (limit " + std::to_string(kMaxRedirects) + ")";
+                return false;
+            }
+
+            if (status == 303 && use_head)
+                use_head = false;
+
+            probe_note(verbose, "redirect %d -> %s", status, next.c_str());
+            current = next;
+            final_url = next;
+            continue;
         }
 
         final_url = current;
         return true;
     }
 
-    error = "too many redirects";
+    error = "too many redirects (limit " + std::to_string(kMaxRedirects) + ")";
     return false;
 }
 
@@ -603,8 +624,24 @@ bool HttpClient::probe(const std::string &url, UrlInfo &info, const HttpAuth &au
     const std::string disposition = header_value(headers, "content-disposition");
     if (!disposition.empty())
         info.filename = filename_from_content_disposition(disposition);
+    if (info.filename.empty())
+        info.filename = filename_from_url(final_url);
 
     info.content_type = header_value(headers, "content-type");
+
+    // A 200 + text/html for a .pkg/.zip/... is a login page, a "release not
+    // found" page or a private-repo gate. Fail here, before the engine creates
+    // the destination file, instead of silently saving a 12 KB HTML page.
+    if (is_html_for_binary(info.content_type, info.filename) ||
+        is_html_for_binary(info.content_type, final_url))
+    {
+        info.status = status;
+        info.error = html_for_binary_error();
+        ORIBUS_LOG_ERROR("probe of %s answered text/html for a binary download: %s",
+                         final_url.c_str(), info.error.c_str());
+        boot_log("[probe] rejecting HTML for binary: %s", final_url.c_str());
+        return false;
+    }
 
     int length_type = 0;
     size_t content_length = 0;
@@ -634,15 +671,6 @@ bool HttpClient::probe(const std::string &url, UrlInfo &info, const HttpAuth &au
 
     if (status == 206)
         info.range_verified = true;
-
-    if (!info.filename.empty())
-    {
-        // keep it
-    }
-    else
-    {
-        info.filename = filename_from_url(final_url);
-    }
 
     // Confirm range support for servers that do not advertise it.
     if (!info.range_verified && !info.accept_ranges && info.content_length_known &&
@@ -758,6 +786,19 @@ bool HttpClient::fetch(const std::string &url,
         snprintf(buffer, sizeof(buffer), "server returned HTTP %d", status);
         if (error_out)
             *error_out = buffer;
+        if (bytes_out)
+            *bytes_out = 0;
+        return false;
+    }
+
+    // Same guard as the probe, applied to the response that actually arrived
+    // after redirects: a worker must never range-write a login page into the
+    // partial file.
+    if (is_html_for_binary(header_value(headers, "content-type"), final_url) ||
+        is_html_for_binary(header_value(headers, "content-type"), url))
+    {
+        if (error_out)
+            *error_out = html_for_binary_error();
         if (bytes_out)
             *bytes_out = 0;
         return false;

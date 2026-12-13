@@ -9,6 +9,7 @@
 #include "http_util.hpp"
 #include "idm_engine.hpp"
 #include "job_locks.hpp"
+#include "log_tail.hpp"
 #include "oribus.hpp"
 #include "thread_util.hpp"
 
@@ -189,6 +190,12 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
     border-radius: 8px; padding: 4px 8px; font-size: 11px; font-weight: 700; letter-spacing: .04em;
   }
   .file button.mini { padding: 7px 12px; }
+  a.mini {
+    flex: 0 0 auto; padding: 7px 12px; font-size: 13px; border-radius: 10px;
+    background: #24344a; color: #cfe0ff; font-weight: 600; text-decoration: none;
+    display: inline-block;
+  }
+  a.mini:hover { filter: brightness(1.12); }
   .toast {
     position: fixed; left: 50%; bottom: 26px; transform: translate(-50%, 20px);
     background: #16324f; border: 1px solid #27507a; color: #dbe9ff;
@@ -526,8 +533,13 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
         for (var i = 0; i < data.files.length; i++) {
           var f = data.files[i];
           var action = '';
+          // The application log is the first thing to open when a download
+          // misbehaves: one click shows it in a new tab via GET /api/log.
+          if (!f.sidecar && String(f.name).toLowerCase() === 'oribusdm.log') {
+            action += '<a class="mini" href="api/log" target="_blank" rel="noopener">View</a>';
+          }
           if (f.active) {
-            action = '<span class="badge active">ACTIVE</span>' +
+            action += '<span class="badge active">ACTIVE</span>' +
               '<button class="mini danger" type="button" data-cancel-del="' + esc(f.name) +
               '">Cancel &amp; delete</button>';
           } else {
@@ -536,7 +548,8 @@ const char *kPageHtml = R"HTML(<!DOCTYPE html>
           }
           html += '<div class="file">' +
             '<div class="fname">' + esc(f.name) + '</div>' +
-            '<div class="fmeta">' + fmtBytes(f.size) + '</div>' +
+            '<div class="fmeta">' + fmtBytes(f.size) +
+              (f.full_size > f.size ? ' of ' + fmtBytes(f.full_size) : '') + '</div>' +
             action +
             '</div>';
         }
@@ -1020,6 +1033,13 @@ struct WebPasteServer::Impl
         {
             send_json(fd, 200, "OK", "{\"ok\":true,\"app\":\"OribusDM\",\"version\":\"" + std::string(kAppVersion) + "\"}");
         }
+        else if (request.method == "GET" && path == kLogEndpointPath)
+        {
+            // One-click log viewer: the last 64 KiB of /data/pkg/oribusdm.log,
+            // served as plain text so the browser renders it directly.
+            const std::string body = log_tail_body(kLogPath);
+            send_response(fd, 200, "OK", kLogContentType, body);
+        }
         else if (request.method == "POST" && path == "/api/add")
         {
             const std::vector<std::string> urls = extract_http_urls(request.body);
@@ -1084,9 +1104,11 @@ struct WebPasteServer::Impl
         else if (request.method == "GET" && path == "/api/files")
         {
             const std::string directory = engine ? engine->target() : std::string(kDataDir);
-            const std::vector<std::string> active =
-                engine ? active_file_names(engine->jobs()) : std::vector<std::string>();
-            const FileListing listing = list_saved_files(directory, active);
+            const std::vector<JobInfo> jobs =
+                engine ? engine->jobs() : std::vector<JobInfo>();
+            const std::vector<std::string> active = active_file_names(jobs);
+            const FileListing listing =
+                list_saved_files(directory, active, active_file_progress(jobs));
 
             std::string json = "{\"ok\":" + std::string(listing.ok ? "true" : "false");
             json += ",\"path\":\"" + json_escape(directory) + "\"";
@@ -1103,6 +1125,7 @@ struct WebPasteServer::Impl
                     json += ',';
                 json += "{\"name\":\"" + json_escape(file.name) + "\"";
                 json += ",\"size\":" + std::to_string(file.size);
+                json += ",\"full_size\":" + std::to_string(file.full_size);
                 json += ",\"active\":" + std::string(file.active ? "true" : "false");
                 json += ",\"package\":" + std::string(file.package ? "true" : "false");
                 json += ",\"archive\":" + std::string(file.archive ? "true" : "false");

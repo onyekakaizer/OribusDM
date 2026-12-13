@@ -61,7 +61,8 @@ std::string state_sidecar_for(const std::string &name)
 }
 
 FileListing list_saved_files(const std::string &directory,
-                             const std::vector<std::string> &active_names)
+                             const std::vector<std::string> &active_names,
+                             const std::vector<ActiveFileProgress> &active_progress)
 {
     FileListing listing;
     listing.directory = directory;
@@ -120,8 +121,30 @@ FileListing list_saved_files(const std::string &directory,
 
         SavedFile file;
         file.name = name;
-        file.size = static_cast<uint64_t>(info.st_size);
         file.active = !sidecar && is_locked(active_names, name);
+
+        const ActiveFileProgress *progress = nullptr;
+        if (file.active)
+        {
+            for (const ActiveFileProgress &candidate : active_progress)
+            {
+                if (candidate.name == name)
+                {
+                    progress = &candidate;
+                    break;
+                }
+            }
+        }
+
+        // st_size on its own is wrong for an active download: the destination
+        // was ftruncate()d to the final length, and st_blocks only counts the
+        // sparse extents. Use the live byte count while a job owns the file.
+        file.size = saved_file_display_size(static_cast<uint64_t>(info.st_size),
+                                            file.active, progress);
+        if (file.active && progress != nullptr &&
+            static_cast<uint64_t>(info.st_size) > file.size)
+            file.full_size = static_cast<uint64_t>(info.st_size);
+
         file.package = !sidecar && ends_with_ci(name, ".pkg");
         file.archive = !sidecar && ends_with_ci(name, ".zip");
         file.sidecar = sidecar;

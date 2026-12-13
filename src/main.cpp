@@ -1588,7 +1588,8 @@ void Application::refresh_files(bool force)
     files_refresh_at_ = now;
 
     const std::vector<JobInfo> jobs = engine_.jobs();
-    files_ = list_saved_files(engine_.target(), active_file_names(jobs));
+    files_ = list_saved_files(engine_.target(), active_file_names(jobs),
+                              active_file_progress(jobs));
 
     if (file_selected_ >= static_cast<int>(files_.files.size()))
         file_selected_ = files_.files.empty() ? 0 : static_cast<int>(files_.files.size()) - 1;
@@ -1750,7 +1751,11 @@ void Application::render_files()
         ui_.text_clipped(kLeftX + 112, y + 14, 2,
                          kLeftW - 112 - 24 - (file.active ? 150 : 0), theme::Text, file.name);
 
-        ui_.text(kLeftX + 112, y + 44, 1, theme::TextDim, format_bytes(file.size));
+        const std::string size_text =
+            file.full_size > file.size
+                ? format_bytes(file.size) + " of " + format_bytes(file.full_size)
+                : format_bytes(file.size);
+        ui_.text(kLeftX + 112, y + 44, 1, theme::TextDim, size_text);
 
         if (file.active)
         {

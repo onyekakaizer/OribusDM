@@ -5,10 +5,12 @@
 
 #include "archive_extractor.hpp"
 #include "boot_log.hpp"
+#include "chunk_writer.hpp"
 #include "chunk_plan.hpp"
 #include "disk_space.hpp"
 #include "download_state.hpp"
 #include "http_client.hpp"
+#include "http_util.hpp"
 #include "link_guard.hpp"
 #include "range_scheduler.hpp"
 #include "oribus.hpp"
@@ -87,6 +89,12 @@ struct IdmEngine::Job
     uint64_t id = 0;
 
     std::string url;
+    // Final URL after 301/302/303/307/308 resolution. The probe fills this so
+    // the 16 workers do not each re-walk the redirect chain (GitHub Releases
+    // redirects every request to objects.githubusercontent.com). Empty after a
+    // restart, in which case workers fall back to `url` and follow redirects
+    // themselves.
+    std::string resolved_url;
     std::string dir;
     std::string filename;
     std::string path;
@@ -133,7 +141,7 @@ struct IdmEngine::Job
 
     int chunk_count = 1;
 
-    // Dynamic range claims, work stealing and the two reserve hedge slots.
+    // Dynamic range claims, work stealing and the reserve hedge slots.
     // Every access goes through range_mutex; the scheduler itself is plain
     // data so its arithmetic can be unit tested without threads.
     RangeScheduler ranges;
@@ -153,131 +161,8 @@ struct IdmEngine::Job
     void set_state(JobState value) { state.store(static_cast<int>(value)); }
 };
 
-namespace {
-
-// Per-worker disk writer that coalesces the network sink into large positional
-// writes. libSceHttp hands back whatever a single socket read produced (often
-// 8-64 KiB), and pwrite()ing each fragment straight through turns 12 streams
-// into a storm of small, interleaved HDD writes. Buffering kWriteBufferSize
-// bytes turns that into one sequential extent per worker.
-//
-// Two invariants make this safe to resume from:
-//   * the buffer lives on the heap (worker stacks are only 1 MiB), and
-//   * chunk_done/done advance only after a batch has actually reached the file,
-//     so the .state sidecar can never point past data that is still in RAM.
-// A failed flush leaves the counters at the last durable byte; the batch is
-// dropped and simply fetched again on resume, which is idempotent.
-class ChunkWriter
-{
-public:
-    ChunkWriter(int fd, IdmEngine::Job &job, int slot)
-        : fd_(fd), job_(job), slot_(slot), committed_(0)
-    {
-        buffer_.resize(kWriteBufferSize);
-    }
-
-    uint64_t position() const { return committed_; }
-    bool failed() const { return failed_; }
-
-    void reset(uint64_t position)
-    {
-        used_ = 0;
-        committed_ = position;
-    }
-
-    // DataSink entry point. The claim's end may shrink while we are writing
-    // (a thief bisected it), so every copy is capped at the current boundary:
-    // the bytes past it belong to the thief.
-    bool append(const uint8_t *data, size_t length)
-    {
-        if (failed_)
-            return false;
-
-        size_t offset = 0;
-        while (offset < length)
-        {
-            uint64_t end = 0;
-            {
-                std::lock_guard<std::mutex> guard(job_.range_mutex);
-                end = job_.ranges.claim(slot_).end;
-            }
-
-            const uint64_t write_pos = committed_ + used_;
-            if (write_pos >= end)
-                return false;
-
-            const size_t room = buffer_.size() - used_;
-            const uint64_t allowed64 = end - write_pos;
-            const size_t allowed = allowed64 < room ? static_cast<size_t>(allowed64) : room;
-            const size_t take = std::min(allowed, length - offset);
-            if (take == 0)
-                return false;
-
-            std::memcpy(buffer_.data() + used_, data + offset, take);
-            used_ += take;
-            offset += take;
-
-            if (used_ == buffer_.size() && !flush())
-                return false;
-        }
-
-        return true;
-    }
-
-    bool flush()
-    {
-        if (failed_)
-            return false;
-        if (used_ == 0)
-            return true;
-
-        size_t written = 0;
-        while (written < used_)
-        {
-            const ssize_t rc = pwrite(fd_, buffer_.data() + written, used_ - written,
-                                      static_cast<off_t>(committed_ + written));
-            if (rc < 0)
-            {
-                if (errno == EINTR)
-                    continue;
-                used_ = 0;
-                failed_ = true;
-                return false;
-            }
-            if (rc == 0)
-            {
-                used_ = 0;
-                failed_ = true;
-                return false;
-            }
-            written += static_cast<size_t>(rc);
-        }
-
-        committed_ += used_;
-
-        {
-            std::lock_guard<std::mutex> guard(job_.range_mutex);
-            const RangeClaim &claim = job_.ranges.claim(slot_);
-            const uint64_t span = claim.end > claim.begin ? claim.end - claim.begin : 0;
-            const uint64_t done = committed_ > claim.begin ? committed_ - claim.begin : 0;
-            job_.ranges.set_done(slot_, done > span ? span : done);
-        }
-
-        used_ = 0;
-        return true;
-    }
-
-private:
-    int fd_;
-    IdmEngine::Job &job_;
-    int slot_;
-    uint64_t committed_;
-    size_t used_ = 0;
-    bool failed_ = false;
-    std::vector<uint8_t> buffer_;
-};
-
-} // namespace
+// Per-worker disk writer is defined in chunk_writer.hpp (512 KiB arena per
+// worker, one pwrite() per flush, no range mutex on the packet path).
 
 // ---------------------------------------------------------------------------
 // Engine internals
@@ -1246,7 +1131,10 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         job->filename = sanitize_filename(resolved);
 
         if (!info.final_url.empty() && info.final_url != job->url)
+        {
+            job->resolved_url = info.final_url;
             ORIBUS_LOG_INFO("resolved %s -> %s", job->url.c_str(), info.final_url.c_str());
+        }
 
         // The free-space decision needs to know whether a .state sidecar will
         // resume an already-allocated file, so it happens below, after the
@@ -1354,6 +1242,24 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         return job->cancel_req.load() || job->pause_req.load() || !impl_->running.load();
     };
 
+    // Every worker owns one coalescing writer. The limit/commit callbacks are
+    // the only places that touch the shared range table, and they run once per
+    // 512 KiB flush - never on the per-packet path.
+    auto make_writer = [&](int slot) {
+        const ChunkWriter::LimitFn limit = [&job, slot]() -> uint64_t {
+            std::lock_guard<std::mutex> guard(job->range_mutex);
+            return job->ranges.claim(slot).end;
+        };
+        const ChunkWriter::CommitFn commit = [&job, slot](uint64_t committed) {
+            std::lock_guard<std::mutex> guard(job->range_mutex);
+            const RangeClaim &claim = job->ranges.claim(slot);
+            const uint64_t span = claim.end > claim.begin ? claim.end - claim.begin : 0;
+            const uint64_t done = committed > claim.begin ? committed - claim.begin : 0;
+            job->ranges.set_done(slot, done > span ? span : done);
+        };
+        return ChunkWriter(fd, limit, commit);
+    };
+
     enum class ClaimResult
     {
         Done,       // claim finished (or was clamped by a thief): keep working
@@ -1367,6 +1273,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     // left, including the case where a thief shrank `end` under us.
     auto drain_claim = [&](int slot, ChunkWriter &writer) -> ClaimResult {
         int attempts = 0;
+        const std::string &fetch_url = job->resolved_url.empty() ? job->url : job->resolved_url;
 
         for (;;)
         {
@@ -1410,7 +1317,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 return writer.append(data, length);
             };
 
-            const bool ok = HttpClient::fetch(job->url, pos, request_end, sink, cancelled,
+            const bool ok = HttpClient::fetch(fetch_url, pos, request_end, sink, cancelled,
                                               &status, &bytes, &error, job->auth(),
                                               &range_dropped, &content_type,
                                               &content_length_known, &content_length);
@@ -1442,6 +1349,19 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             // boundary without spending a retry on it.
             if (error == "sink rejected the data")
                 continue;
+
+            // A login/release page served for a .pkg/.zip is not a transient
+            // network error: fail with the clear message, keep the partial file
+            // and its .state so a fresh link can resume.
+            if (is_html_for_binary(content_type, fetch_url))
+            {
+                note_error(html_for_binary_error());
+                {
+                    std::lock_guard<std::mutex> guard(job->range_mutex);
+                    job->ranges.return_claim(slot);
+                }
+                return ClaimResult::Exit;
+            }
 
             // An expired session link is not retryable. Return the claim so the
             // remaining bytes stay in .state; other live sockets keep draining.
@@ -1566,11 +1486,13 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     // One worker slot: finish the current claim, then either pick up an
     // unowned claim or bisect the largest remaining one.
     auto worker_loop = [&](int slot) -> WorkerCode {
-        ChunkWriter writer(fd, *job, slot);
+        ChunkWriter writer = make_writer(slot);
 
         for (;;)
         {
             bool hedged = false;
+            uint64_t start = 0;
+            bool have_work = false;
             {
                 std::lock_guard<std::mutex> guard(job->range_mutex);
                 if (job->ranges.remaining(slot) == 0)
@@ -1586,8 +1508,15 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                     if (!job->ranges.acquire(slot) && !job->ranges.steal(slot))
                         return WorkerCode::Ok;
                 }
-                writer.reset(job->ranges.position(slot));
+                start = job->ranges.position(slot);
+                have_work = job->ranges.remaining(slot) > 0;
             }
+
+            // reset() re-reads the claim boundary, so it must run outside the
+            // range mutex (the callback locks it).
+            writer.reset(start);
+            if (!have_work)
+                continue;
 
             switch (drain_claim(slot, writer))
             {
@@ -1606,9 +1535,11 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     };
 
     // --- Reserve hedge slots ----------------------------------------------
-    std::atomic<int> hedge_request[2];
-    std::atomic<bool> reserve_busy[2];
-    for (int r = 0; r < 2; ++r)
+    // One request/busy flag per reserve slot (4): several throttled CDN streams
+    // can be raced concurrently instead of waiting for a single hedge slot.
+    std::atomic<int> hedge_request[kReserveSlots];
+    std::atomic<bool> reserve_busy[kReserveSlots];
+    for (int r = 0; r < kReserveSlots; ++r)
     {
         hedge_request[r].store(-1);
         reserve_busy[r].store(false);
@@ -1665,7 +1596,8 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 continue;
             }
 
-            ChunkWriter probe_writer(fd, *job, slot);
+            const std::string &fetch_url = job->resolved_url.empty() ? job->url : job->resolved_url;
+            ChunkWriter probe_writer = make_writer(slot);
             uint64_t begin = 0;
             uint64_t end = 0;
             {
@@ -1704,7 +1636,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             uint64_t content_length = 0;
             const int64_t request_end = total > 0 ? static_cast<int64_t>(end - 1) : -1;
 
-            const bool ok = HttpClient::fetch(job->url, begin, request_end, probe_sink, cancelled,
+            const bool ok = HttpClient::fetch(fetch_url, begin, request_end, probe_sink, cancelled,
                                               &status, &bytes, &error, job->auth(),
                                               &range_dropped, &content_type,
                                               &content_length_known, &content_length);
@@ -1714,8 +1646,8 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             {
                 // The probe never proved itself: undo it and leave the live
                 // socket (and its claim) exactly as it was.
-                bool expired = http_status_is_link_expired(status);
-                if (!expired && range_dropped)
+                bool payload_invalid = false;
+                if (!http_status_is_link_expired(status) && range_dropped)
                 {
                     bool has_progress = false;
                     {
@@ -1728,7 +1660,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                     meta.content_type = content_type;
                     meta.content_length_known = content_length_known;
                     meta.content_length = content_length;
-                    expired = response_invalidates_saved_progress(meta, total, has_progress);
+                    payload_invalid = response_invalidates_saved_progress(meta, total, has_progress);
                 }
 
                 {
@@ -1736,7 +1668,8 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                     job->ranges.abort_hedge(slot);
                 }
 
-                if (expired)
+                if (hedge_probe_outcome(status, payload_invalid) ==
+                    HedgeProbeOutcome::LatchLinkExpired)
                 {
                     // One expired probe is enough: stop every future steal and
                     // hedge, and let the authenticated sockets drain.
@@ -1747,7 +1680,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 }
                 else
                 {
-                    job->hedge_cooldown_until.store(now_ms() + 15000);
+                    job->hedge_cooldown_until.store(hedge_cooldown_deadline(now_ms()));
                     ORIBUS_LOG_WARN("hedge probe for slot %d failed (%s); live socket kept",
                                     victim, error.empty() ? "no data" : error.c_str());
                 }
@@ -1810,9 +1743,9 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     }
 
     std::vector<oribus::Thread> reserves;
-    reserves.reserve(2);
+    reserves.reserve(kReserveSlots);
 
-    for (int r = 0; r < 2; ++r)
+    for (int r = 0; r < kReserveSlots; ++r)
     {
         reserves.emplace_back();
         const bool started = reserves.back().start("oribus-hedge", [&, r]() {
@@ -1849,8 +1782,11 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
         const uint64_t started_at = now_ms();
         double smoothed = 0.0;
 
-        // Rolling 5 s per-slot speed: (position - window start) / window time.
-        double speed5[kMaxWorkers] = {};
+        // Rolling per-slot speed: (position - window start) / window time.
+        // Three seconds is short enough to notice a throttled CDN stream before
+        // it drags the total floor down, and long enough to ride out a single
+        // slow recv().
+        double speed_window[kMaxWorkers] = {};
         uint64_t window_pos[kMaxWorkers] = {};
         uint64_t window_at[kMaxWorkers] = {};
         uint64_t window_begin[kMaxWorkers] = {};
@@ -1896,8 +1832,10 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             }
 
             // --- Hedged reserve straggler detection -----------------------
+            // Wait out the 4 s warmup and the post-failure cooldown, then
+            // replace every stream that is below half the active pool average.
             if (stop_reserves.load() || job->link_expired.load() ||
-                now_ms() - started_at < 10000 ||
+                !hedge_warmup_elapsed(now_ms(), started_at) ||
                 now_ms() < job->hedge_cooldown_until.load())
                 continue;
 
@@ -1920,7 +1858,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                     {
                         window_primed[slot] = false;
                         window_ready[slot] = false;
-                        speed5[slot] = 0.0;
+                        speed_window[slot] = 0.0;
                         continue;
                     }
 
@@ -1931,16 +1869,16 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                     {
                         window_pos[slot] = pos;
                         window_at[slot] = window_now;
-                        speed5[slot] = 0.0;
+                        speed_window[slot] = 0.0;
                         window_ready[slot] = false;
                     }
-                    else if (window_now > window_at[slot] + 5000)
+                    else if (window_now > window_at[slot] + kWorkerSpeedWindowMs)
                     {
                         const uint64_t span = pos >= window_pos[slot]
                                                   ? pos - window_pos[slot]
                                                   : 0;
-                        speed5[slot] = static_cast<double>(span) * 1000.0 /
-                                       static_cast<double>(window_now - window_at[slot]);
+                        speed_window[slot] = static_cast<double>(span) * 1000.0 /
+                                             static_cast<double>(window_now - window_at[slot]);
                         window_pos[slot] = pos;
                         window_at[slot] = window_now;
                         window_ready[slot] = true;
@@ -1952,11 +1890,11 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                     // A brand-new claim (after a steal or hedge) has no history
                     // yet; do not judge it against the pool until one full
                     // window has elapsed.
-                    speeds[slot] = window_ready[slot] ? speed5[slot] : 0.0;
+                    speeds[slot] = window_ready[slot] ? speed_window[slot] : 0.0;
                     ready[slot] = window_ready[slot];
                     if (window_ready[slot])
                     {
-                        pool_sum += speed5[slot];
+                        pool_sum += speed_window[slot];
                         ++active;
                     }
                 }
@@ -1969,34 +1907,67 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
             if (pool_average <= 1.0)
                 continue;
 
-            int slowest = -1;
-            double slowest_speed = 0.0;
-            for (int slot = 0; slot < kMaxWorkers; ++slot)
+            // Collect every straggler (slowest first) so the four reserves can
+            // race several throttled streams in the same monitor tick.
+            int stragglers[kMaxWorkers];
+            double straggler_speed[kMaxWorkers];
+            int straggler_count = 0;
+
             {
-                if (!ready[slot] || remaining[slot] < kStealMinBytes)
-                    continue;
-                if (speeds[slot] >= pool_average * 0.25)
-                    continue;
-                if (slowest < 0 || speeds[slot] < slowest_speed)
+                std::lock_guard<std::mutex> guard(job->range_mutex);
+                for (int slot = 0; slot < kMaxConnections; ++slot)
                 {
-                    slowest = slot;
-                    slowest_speed = speeds[slot];
+                    if (!hedge_is_candidate(ready[slot], remaining[slot], speeds[slot],
+                                            pool_average))
+                        continue;
+
+                    bool already_racing = false;
+                    for (int r = kFirstReserveSlot; r <= kLastReserveSlot; ++r)
+                    {
+                        const RangeClaim &reserve = job->ranges.claim(r);
+                        if (reserve.probing && reserve.hedge_victim == slot)
+                        {
+                            already_racing = true;
+                            break;
+                        }
+                    }
+                    if (already_racing)
+                        continue;
+
+                    int insert = straggler_count;
+                    while (insert > 0 && straggler_speed[insert - 1] > speeds[slot])
+                    {
+                        stragglers[insert] = stragglers[insert - 1];
+                        straggler_speed[insert] = straggler_speed[insert - 1];
+                        --insert;
+                    }
+                    stragglers[insert] = slot;
+                    straggler_speed[insert] = speeds[slot];
+                    ++straggler_count;
                 }
             }
 
-            if (slowest < 0)
-                continue;
-
-            for (int r = 0; r < 2; ++r)
+            for (int i = 0; i < straggler_count; ++i)
             {
-                if (reserve_busy[r].exchange(true))
-                    continue;
+                const int slot = stragglers[i];
+                bool dispatched = false;
 
-                hedge_request[r].store(slowest);
-                ORIBUS_LOG_INFO("[hedge] slot %d at %s/s vs pool %s/s - launching reserve %d",
-                                slowest, format_bytes(static_cast<uint64_t>(slowest_speed)).c_str(),
-                                format_bytes(static_cast<uint64_t>(pool_average)).c_str(), r);
-                break;
+                for (int r = 0; r < kReserveSlots; ++r)
+                {
+                    if (reserve_busy[r].exchange(true))
+                        continue;
+
+                    hedge_request[r].store(slot);
+                    ORIBUS_LOG_INFO("[hedge] slot %d at %s/s vs pool %s/s - launching reserve %d",
+                                    slot,
+                                    format_bytes(static_cast<uint64_t>(straggler_speed[i])).c_str(),
+                                    format_bytes(static_cast<uint64_t>(pool_average)).c_str(), r);
+                    dispatched = true;
+                    break;
+                }
+
+                if (!dispatched)
+                    break;
             }
         }
 

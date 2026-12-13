@@ -7,13 +7,13 @@ toolchain — no libcurl, no managed runtime, no external services. OribusDM pai
 16-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.18`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.19`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 302](https://img.shields.io/badge/host%20tests-423%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.18-4C8DFF)
+![Host tests: 565](https://img.shields.io/badge/host%20tests-578%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.19-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -29,7 +29,7 @@ GoldHEN's package installer already watches.
 
 * **Native FreeBSD/Orbis application** — x86-64, C++17, LLVM + LLD, linked against
   the firmware's own `libSceHttp`/`libSceSsl`/`libSceNet` stacks.
-* **16-stream HTTP `Range` engine** with dynamic work stealing, two hedged
+* **16-stream HTTP `Range` engine** with dynamic work stealing, four hedged
   reserve slots and byte-exact resume.
 * **Two first-class interfaces** — a DualShock 4 dashboard on the TV and a
   responsive web UI at `http://<PS4-IP>:8080`.
@@ -40,14 +40,16 @@ GoldHEN's package installer already watches.
 
 | Capability | Detail |
 | --- | --- |
-| Parallel ranged downloads | **16 primary** `Range:` streams + **2 hedged reserves** (18 connections max), re-split on completion |
-| Straggler handling | a reserve probes a slow span; the live socket is only dropped after the probe proves itself |
-| Disk I/O | **256 KiB** batched positional `pwrite()` per worker (`ChunkWriter`) |
+| Parallel ranged downloads | **16 primary** `Range:` streams + **4 hedged reserves** (20 connections max), re-split on completion |
+| Straggler handling | after 4 s, any stream under 50% of the 3 s pool average is raced by one of four reserves; the live socket is only dropped after the probe proves itself |
+| Disk I/O | **512 KiB** lock-free per-worker arena, one positional `pwrite()` per flush (`ChunkWriter`) |
 | Pre-allocation | `ftruncate()` reserves the extent before the first byte |
-| Free-space guard | `statfs()` pre-flight with a **64 MiB** safety margin |
+| Free-space guard | `fstatfs()`/`getfsstat()` pre-flight with a **64 MiB** safety margin |
 | Resume | persistent `.state` sidecar, offset-exact across reboots |
 | Expired links | detected (401/403/410, HTML page, size change) and preserved for a refresh |
-| Storage | real `fstatfs()` free/total, parent-mount + USB fallback, web storage strip |
+| Storage | real `fstatfs()` free/total, `getfsstat()` mount-table fallback, parent-mount + USB recovery, web storage strip |
+| Redirects | `301`/`302`/`303`/`307`/`308` followed on probe and every range request (5 hops, cross-host), HTML-for-binary rejected |
+| Diagnostics | one-click **View** for `oribusdm.log` (64 KiB tail) in the web SAVED FILES card |
 | Session-gated hosts | custom `Referer` / `Cookie` injection on probe and chunks |
 | Archives | streaming ZIP extraction on console (zip-slip safe) |
 
@@ -61,11 +63,11 @@ GoldHEN's package installer already watches.
         └────┬────┘
              │  plan_chunks(total, connections)
              ▼
-        ┌─────────┐   16 claims + 2 reserve hedge slots:
+        ┌─────────┐   16 claims + 4 reserve hedge slots:
         │ ENGINE  │     • a 256 KiB read buffer (heap) per worker
-        │ claims  │     • a 256 KiB write batch → one pwrite() extent
+        │ claims  │     • a 512 KiB write arena → one pwrite() extent
         └────┬────┘     • finished workers bisect the largest claim
-             │            (>= 4 MiB); slow spans get a hedged probe
+             │            (>= 2 MiB); slow spans get a hedged probe
              │  every 2 s: chunk offsets → <file>.state
              ▼
         ┌─────────┐   ftruncate(total) → fsync → optional unzip
@@ -76,8 +78,11 @@ GoldHEN's package installer already watches.
 1. **Probe.** A `HEAD` request reads `Content-Length`, `Accept-Ranges` and
    `Content-Disposition`. Servers that reject `HEAD` (a common CDN behaviour) are
    re-probed with a one-byte ranged `GET`; hosts that reject that too are probed
-   with a plain `GET` whose body is never read. Segmented downloading is only used
-   when the host genuinely supports it.
+   with a plain `GET` whose body is never read. Every probe follows up to five
+   `301`/`302`/`303`/`307`/`308` redirects (including cross-host ones such as
+   GitHub Releases → `objects.githubusercontent.com`) and hands the workers the
+   resolved URL and real length. Segmented downloading is only used when the host
+   genuinely supports it.
 2. **Plan.** `plan_chunks()` divides `[0, total)` into contiguous ranges, folding
    the remainder into the final chunk. Every byte is covered exactly once — a
    property enforced by host tests across awkward sizes.
@@ -98,15 +103,15 @@ GoldHEN's package installer already watches.
 
 ### 16-stream range engine with adaptive back-off
 
-The engine opens 16 primary TLS connections and can hold two hedged reserves
-(`kMaxWorkers = 18`), each requesting its own `Range: bytes=start-end`. The
+The engine opens 16 primary TLS connections and can hold four hedged reserves
+(`kMaxWorkers = 20`), each requesting its own `Range: bytes=start-end`. The
 libSceHttp response-header budget is a compile-time invariant rather than a
 comment:
 
 ```cpp
 static_assert(kResponseHeaderLimit * kMaxWorkers <= kHttpPoolSize / 4,
               "response header buffers would starve the libSceHttp pool");
-// 18 * 16 KiB = 288 KiB  <=  4 MiB / 4 = 1 MiB
+// 20 * 16 KiB = 320 KiB  <=  4 MiB / 4 = 1 MiB
 ```
 
 When a host answers a ranged request with **HTTP 429 or 503**, that is treated as
@@ -118,25 +123,30 @@ it always terminates. A 429 on a single stream is a real rate limit and fails
 normally. The equivalent `8 → 4 → 1` and `12 → 6 → 3 → 1` ladders still apply to a
 job restored from an older sidecar.
 
-### Work stealing and hedged reserves (v1.0.18)
+### Work stealing and hedged reserves (v1.0.19)
 
 A fixed 16-way split is only optimal while every stream runs at the same speed.
 Two mechanisms adapt to stragglers without ever risking a live socket:
 
 * **Work stealing.** When a worker finishes its range it finds the active claim
-  with the largest unread span. If at least 4 MiB remain, it bisects that span at
-  the midpoint, clamps the victim's `end` (the victim's socket stays open and
-  simply stops at the new boundary) and takes the upper half.
-* **Hedged reserve (16 + 2).** After a 10 s warmup, a worker whose rolling 5 s
-  speed is below 25% of the pool average (with >= 4 MiB left) gets a reserve
-  probe: a fresh request at its current offset while the slow socket keeps
-  running. Only when that probe returns `206` **and** delivers its first clean
-  chunk does OribusDM clamp the victim and hand the remaining span to the
-  reserve; the old socket closes, so the active count returns to 16. A probe
-  that fails (`401`/`403`/`410`, timeout, or a `200` mismatch) is abandoned with
-  a 15 s cooldown and the live socket is left completely untouched. The commit
-  also verifies the victim still owns the same claim, so a worker that finished
-  and moved on during the probe can never be clamped by mistake.
+  with the largest unread span. If at least **2 MiB** remain, it bisects that span
+  at the midpoint, clamps the victim's `end` (the victim's socket stays open and
+  simply stops at the new boundary) and takes the upper half. The lower threshold
+  keeps all 16 streams working right up to 100% instead of parking a worker next
+  to a sub-4 MiB tail.
+* **Hedged reserve (16 + 4).** After a **4 s** warmup, every worker whose rolling
+  **3 s** speed is below **50%** of the active pool's per-worker average (with at
+  least **2 MiB** left) gets a reserve probe: a fresh request at its current
+  offset while the slow socket keeps running. Four reserves mean several
+  throttled CDN streams are raced in the same monitor tick instead of queueing
+  behind a single hedge slot. Only when a probe returns `206` **and** delivers its
+  first clean chunk does OribusDM clamp the victim and hand the remaining span to
+  the reserve; the old socket closes, so the active count returns to 16. A probe
+  that fails (timeout, `5xx`, or a `200` mismatch) is abandoned with a **5 s**
+  cooldown and the live socket is left completely untouched; `401`/`403`/`410`
+  still latch `link_expired` on the first strike. The commit also verifies the
+  victim still owns the same claim, so a worker that finished and moved on during
+  the probe can never be clamped by mistake.
 * **Single-strike latch.** The first `401`/`403`/`410` (or an expired `200`
   mismatch) on a steal or a hedge flips a job-wide `link_expired` latch. A
   stolen span is handed back to the victim by extending its end when it is still
@@ -148,13 +158,20 @@ Two mechanisms adapt to stragglers without ever risking a live socket:
 Progress is persisted as merged completed byte intervals, so any number of
 splits and hedges survives pause, resume and `Link expired` exactly.
 
-### `ChunkWriter` — 256 KiB batched positional writes
+### `ChunkWriter` — 512 KiB lock-free batched positional writes
 
 A socket read rarely returns exactly one buffer's worth of data. Writing every
 fragment straight through turns 16 streams into a storm of small, interleaved HDD
-writes. Each worker therefore coalesces its sink into a **256 KiB** batch and
-issues one `pwrite()` at an absolute offset:
+writes; on a 5400 rpm PS4 drive each seek costs milliseconds, which is exactly
+the occasional 6 MB/s dip in the sustained floor. Each worker therefore owns a
+private **512 KiB** heap arena and issues one `pwrite()` at an absolute offset
+per flush:
 
+* packets are `memcpy`'d into the arena **without taking the range mutex**; the
+  claim boundary is re-read only at flush rate (and after a flush), not once per
+  `recv()`;
+* the single `pwrite()` runs **outside every engine lock**, and only then does
+  the commit callback take the mutex to advance the claim's `done`;
 * the batch lives on the **heap** (`std::vector<uint8_t>`), because download
   workers run on 1 MiB stacks;
 * `chunk_done` and `done` advance **only after a batch is flushed**, so the
@@ -180,9 +197,9 @@ deliberately conservative:
 
 On the console, `statvfs()` is a libc stub that returns success with all counters
 zero, which made every free-space readout say `0 B free`. OribusDM calls
-FreeBSD's `statfs()` instead (`f_bavail * f_bsize`) and keeps `statvfs()` for
-macOS/Linux host builds. The engine can then refuse an impossible download before
-it starts:
+`fstatfs()` on an opened descriptor instead (`f_bavail * f_bsize`) and keeps
+`statvfs()` for macOS/Linux host builds. The engine can then refuse an impossible
+download before it starts:
 
 ```
 Not enough free space (need 45.2 GB, only 12.1 GB free)
@@ -206,6 +223,28 @@ URLs are also normalised before they reach `libSceHttp`: raw brackets, braces,
 pipes, carets and spaces in the path are percent-encoded (a raw `[` in the path
 crashes the firmware's IPv6-aware parser), while IPv6 literals in the authority
 and existing `%XX` escapes are preserved.
+
+### Redirects, and refusing an HTML page for a binary
+
+File hosts rarely serve the link you paste. GitHub Releases answers `302` to a
+signed `objects.githubusercontent.com` URL; mirrors answer `301`/`307`/`308`;
+some answer `303`. OribusDM follows up to **five** hops with a fresh connection
+per host, resolving absolute, protocol-relative and relative `Location` values,
+and rejects a chain that does not terminate. The initial `HEAD`/ranged `GET`
+probe walks the chain first and records the final URL, so the 16 workers connect
+straight to the CDN instead of re-walking the redirect five times each.
+
+A redirect that lands on a login page is the classic silent failure: a 200 OK
+with `text/html` and a 12 KB body gets saved as `Game.pkg`. When the final
+content type is HTML/XHTML and the target name ends in `.pkg`, `.zip`, `.bin`,
+`.iso`, `.rar` or `.7z`, the probe (and every worker response) fails with:
+
+```
+Received HTML page instead of file (check URL or private repo auth)
+```
+
+The partial file and its `.state` are left untouched, so a fresh authenticated
+link resumes from the bytes already on disk.
 
 ### Crash-safe `.state` sidecars
 
@@ -262,6 +301,15 @@ diagnosable. The console shows **free of total** for both destinations, and the
 web UI adds a storage strip plus a save-destination switch, so the same numbers
 and controls are available from a browser.
 
+If `open()` and both `fstatfs()` attempts fail, the last resort is the kernel
+mount table: `getfsstat(MNT_NOWAIT)` fills an array of 472-byte FreeBSD 9
+`statfs` records, and the longest `f_mntonname` prefix covering the requested
+path (`/data/pkg`, `/data`, `/user`, `/`, `/mnt/usb0`, `/mnt/usb1`) supplies the
+counters. `getfsstat` is resolved through the loaded-module table rather than
+linked as a hard eboot import, so firmware that does not expose it still boots;
+either way the outcome — module scan, mount list, matched mount — is written to
+`oribusdm.log`.
+
 ---
 
 ## Interfaces
@@ -278,14 +326,19 @@ same network, paste direct links, and tap **Download on PS4**.
 | `GET /api/health` | liveness probe |
 | `POST /api/add` | queue URLs (JSON, form, or raw paste) |
 | `POST /api/refresh` | replace an expired URL, preserving offsets |
-| `GET /api/files` | saved files + real free space |
+| `GET /api/files` | saved files + real free space + downloaded bytes for active jobs |
 | `POST /api/files/delete` | delete a file, or cancel & delete a live job |
+| `GET /api/log` | last 64 KiB of `oribusdm.log` (`text/plain; charset=utf-8`) |
 | `POST /api/target` | switch the save destination (`/data/pkg` ↔ `/mnt/usb0`) |
 
 A **Storage** strip reports real free/total space for internal and USB storage
 and switches the save destination from the browser. The saved-files card lists
 every regular file in the folder, surfaces orphaned `.state` sidecars, and shows
-**Cancel & delete** for live jobs and **Delete** for everything else.
+**Cancel & delete** for live jobs and **Delete** for everything else. Completed
+files report their true `st_size`; an active download — whose destination is
+sparse-preallocated to its final length — reports the bytes actually downloaded
+("12.4 MB of 1.8 GB"). A **View** button next to `oribusdm.log` opens the log
+tail in a new tab.
 
 Requests are framed with an explicit state machine (`RequestFramer`) because
 Chrome/Safari routinely split the request line, headers and body across TCP
@@ -317,7 +370,7 @@ download cannot be deleted.
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.18.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.19.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -356,7 +409,7 @@ make distclean && make release
 ```
 
 `make release` produces `OribusDM.pkg` and a versioned snapshot at
-`releases/OribusDM-v1.0.18.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.19.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -371,9 +424,11 @@ Other useful targets: `make assets` (regenerate `icon0`/`pic0`/`pic1`),
 
 ### Host test suite
 
-The console-independent logic — range partitioning, the state codec, URL
-sanitising, request framing, archive extraction, free-space policy — builds and
-runs on a workstation under `-DORIBUS_HOST_BUILD`:
+The console-independent logic — range partitioning, hedge policy, the 512 KiB
+coalescer, redirect resolution, the HTML-for-binary guard, log tailing, saved-file
+sizes, `getfsstat` mount matching, the state codec, URL sanitising, request
+framing, archive extraction and free-space policy — builds and runs on a
+workstation under `-DORIBUS_HOST_BUILD`:
 
 ```bash
 /usr/bin/clang++ -std=c++17 -O1 -Iinclude -DORIBUS_HOST_BUILD \
@@ -382,8 +437,8 @@ runs on a workstation under `-DORIBUS_HOST_BUILD`:
 /tmp/oribus_host_test
 ```
 
-**423 assertions across 22 host test groups.** Without an archive fixture the
-extraction group is skipped (410 assertions); to run all of them, generate the
+**578 assertions across 28 host test groups.** Without an archive fixture the
+extraction group is skipped (565 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash
