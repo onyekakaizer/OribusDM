@@ -1,10 +1,10 @@
 /* OribusDM - PS4 download manager
  * worker_startup.hpp - staggered connects and per-slot retry jitter.
  *
- * Sixteen TLS connections opened in the same millisecond are what produced the
- * 0x804101C9 (SCE_HTTP_ERROR_BUSY / handshake rate-limit) spikes: the console's
- * HTTP stack and the CDN both see a burst. Each primary worker waits
- * `slot * 35 ms` (0..525 ms for slots 0..15) before its first Range request,
+ * Twenty-four TLS connections opened in the same millisecond are what produced
+ * the 0x804101C9 (SCE_HTTP_ERROR_BUSY / handshake rate-limit) spikes: the
+ * console's HTTP stack and the CDN both see a burst. Each primary worker waits
+ * `slot * 35 ms` (0..805 ms for slots 0..23) before its first Range request,
  * which keeps the first second of a download above 20 MB/s instead of paying
  * for a batch of failed handshakes.
  *
@@ -13,7 +13,7 @@
  * HTTP stack again. A deterministic per-slot offset
  * `(slot * 37) % 150 ms` is added to every retry backoff so two retrying slots
  * never land on the exact same millisecond. The step (37) and modulus (150) are
- * coprime, so slots 0..15 all map to distinct offsets.
+ * coprime, so slots 0..23 all map to distinct offsets.
  *
  * Header-only and trivial to test.
  */
@@ -28,9 +28,9 @@ namespace oribus {
 
 constexpr uint32_t kWorkerConnectStaggerMs = 35;
 constexpr uint32_t kWorkerConnectStaggerMaxMs =
-    static_cast<uint32_t>(kMaxConnections - 1) * kWorkerConnectStaggerMs;   // 525 ms
+    static_cast<uint32_t>(kMaxConnections - 1) * kWorkerConnectStaggerMs;   // 805 ms
 
-// Delay before a primary worker's first request. Reserve hedge slots (16..19)
+// Delay before a primary worker's first request. Reserve hedge slots (24..27)
 // are demand-driven and start immediately when a probe is requested, so they are
 // deliberately not staggered.
 inline uint32_t worker_connect_delay_ms(int slot)
@@ -40,9 +40,9 @@ inline uint32_t worker_connect_delay_ms(int slot)
     return static_cast<uint32_t>(slot) * kWorkerConnectStaggerMs;
 }
 
-// Retry backoff jitter: (slot * 37) % 150 ms. Slots 0..15 map to 0, 37, 74,
-// 111, 148, 35, 72, 109, 146, 33, 70, 107, 144, 31, 68, 105 ms - all distinct,
-// so a retry storm is spread over 150 ms instead of one millisecond.
+// Retry backoff jitter: (slot * 37) % 150 ms. Slots 0..23 map to distinct
+// offsets in [0, 150), so a retry storm is spread over 150 ms instead of one
+// millisecond.
 constexpr uint32_t kWorkerRetryJitterStepMs = 37;
 constexpr uint32_t kWorkerRetryJitterModuloMs = 150;
 

@@ -2,7 +2,7 @@
  * range_scheduler.hpp - dynamic range claims, work stealing and hedged reserves.
  *
  * The engine starts with kMaxConnections claims tiling the file. Each claim is
- * owned by one worker slot (0..15 primary, 16..19 reserve hedge). When a worker
+ * owned by one worker slot (0..23 primary, 24..27 reserve hedge). When a worker
  * finishes its claim it may bisect the largest remaining claim (>= 512 KiB) and
  * take the upper half; the victim keeps its socket and simply stops at the new
  * boundary.
@@ -59,8 +59,8 @@ constexpr int kTailRaceMaxRacers = 4;
 // several throttled CDN streams be replaced at the same time.
 constexpr int kFirstReserveSlot = kMaxConnections;
 constexpr int kLastReserveSlot  = kMaxWorkers - 1;
-static_assert(kFirstReserveSlot == 16 && kLastReserveSlot == 19,
-              "slots 0..15 are primaries, 16..19 are hedged reserves");
+static_assert(kFirstReserveSlot == 24 && kLastReserveSlot == 27,
+              "slots 0..23 are primaries, 24..27 are hedged reserves");
 
 //----------------------------------------------------------------------------
 // Straggler (hedged reserve) policy
@@ -378,7 +378,7 @@ public:
             gaps.insert(gaps.begin() + static_cast<long>(best) + 1, upper);
         }
 
-        // Up to kMaxWorkers claims: slots 16..19 are reserves that process a
+        // Up to kMaxWorkers claims: slots 24..27 are reserves that process a
         // pre-assigned claim before they go idle.
         for (size_t i = 0; i < gaps.size() && i < static_cast<size_t>(kMaxWorkers); ++i)
             claims_[i] = RangeClaim{gaps[i].first, gaps[i].second, 0, static_cast<int>(i), false, -1};

@@ -4,16 +4,16 @@
 
 Built from scratch against the [OpenOrbis](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain)
 toolchain — no libcurl, no managed runtime, no external services. OribusDM pairs a
-16-stream ranged download engine with a controller-first 1080p dashboard and a
+24-stream ranged download engine with a controller-first 1080p dashboard and a
 POSIX-socket web UI, all in C++17.
 
-`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.22`
+`Title ID: ORBD00001` · `Content ID: IV0000-ORBD00001_00-ORIBUSDM00000000` · `v1.0.23`
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: PS4 / OpenOrbis](https://img.shields.io/badge/platform-PS4%20%2F%20OpenOrbis-003791)
 ![Language: C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Host tests: 782](https://img.shields.io/badge/host%20tests-795%20passing-brightgreen)
-![Version](https://img.shields.io/badge/release-v1.0.22-4C8DFF)
+![Host tests: 815](https://img.shields.io/badge/host%20tests-828%20passing-brightgreen)
+![Version](https://img.shields.io/badge/release-v1.0.23-4C8DFF)
 
 ![OribusDM dashboard](docs/dashboard.png)
 
@@ -29,7 +29,7 @@ GoldHEN's package installer already watches.
 
 * **Native FreeBSD/Orbis application** — x86-64, C++17, LLVM + LLD, linked against
   the firmware's own `libSceHttp`/`libSceSsl`/`libSceNet` stacks.
-* **16-stream HTTP `Range` engine** with dynamic work stealing, four hedged
+* **24-stream HTTP `Range` engine** with dynamic work stealing, four hedged
   reserve slots and byte-exact resume.
 * **Direct PKG installation** — drag a `.pkg` onto the web UI and the console
   installs it from the browser's own bytes, no second copy on disk.
@@ -42,7 +42,9 @@ GoldHEN's package installer already watches.
 
 | Capability | Detail |
 | --- | --- |
-| Parallel ranged downloads | **16 primary** `Range:` streams + **4 hedged reserves** (20 connections max), re-split on completion |
+| Parallel ranged downloads | **24 primary** `Range:` streams + **4 hedged reserves** (28 connections max), re-split on completion |
+| Connection reuse | one HTTP/1.1 keep-alive `conn_id` per worker across sequential `Range` requests and work-steal bisections; recreated on network error, early EOF or a URL/host change |
+| Receive window | **1 MiB** libSceHttp receive block (`sceHttpSetRecvBlockSize`), plus `SO_RCVBUF`/`TCP_NODELAY` on raw libSceNet sockets |
 | Straggler handling | after 2 s, any stream under 60% of the 2 s pool average is raced by one of four reserves; throttled streams are replaced in ~2-3 s |
 | Tail end | steals continue down to **512 KiB**; below 16 MiB remaining, up to **4 sockets** race the largest range and only the first delivery commits |
 | Disk I/O | **256 KiB** `sceHttpReadData` chunks feeding a **512 KiB** lock-free arena, one positional `pwrite()` per flush (`ChunkWriter`) |
@@ -107,10 +109,10 @@ GoldHEN's package installer already watches.
 
 ## Engineering highlights
 
-### 16-stream range engine with adaptive back-off
+### 24-stream range engine with adaptive back-off
 
-The engine opens 16 primary TLS connections and can hold four hedged reserves
-(`kMaxWorkers = 20`), each requesting its own `Range: bytes=start-end`. The
+The engine opens 24 primary TLS connections and can hold four hedged reserves
+(`kMaxWorkers = 28`), each requesting its own `Range: bytes=start-end`. The
 libSceHttp response-header budget is a compile-time invariant rather than a
 comment:
 
@@ -138,7 +140,7 @@ Two mechanisms adapt to stragglers without ever risking a live socket:
   with the largest unread span. If at least **512 KiB** remain (one full write
   coalescer flush), it bisects that span at the midpoint, clamps the victim's
   `end` (the victim's socket stays open and simply stops at the new boundary) and
-  takes the upper half. The 512 KiB floor keeps all 16 streams working almost to
+  takes the upper half. The 512 KiB floor keeps all 24 streams working almost to
   the last byte instead of parking workers next to a 2 MiB tail.
 * **Hedged reserve (16 + 4).** After a **2 s** warmup, every worker whose rolling
   **2 s** speed is below **60%** of the active pool's per-worker average (with at
@@ -177,7 +179,7 @@ splits and hedges survives pause, resume and `Link expired` exactly.
 ### `ChunkWriter` — 512 KiB lock-free batched positional writes
 
 A socket read rarely returns exactly one buffer's worth of data. Writing every
-fragment straight through turns 16 streams into a storm of small, interleaved HDD
+fragment straight through turns 24 streams into a storm of small, interleaved HDD
 writes; on a 5400 rpm PS4 drive each seek costs milliseconds, which is exactly
 the occasional 6 MB/s dip in the sustained floor. Each worker therefore owns a
 private **512 KiB** heap arena and issues one `pwrite()` at an absolute offset
@@ -263,18 +265,56 @@ A HEAD to the stream URL answers `200 OK` with `Accept-Ranges: bytes`,
 
 ### Staggered worker connects — no more `0x804101C9`
 
-Sixteen TLS handshakes in the same millisecond are what triggered
+Twenty-four TLS handshakes in the same millisecond are what triggered
 `0x804101C9` (`SCE_HTTP_ERROR_BUSY` / CDN handshake rate limits) and made the
 first second of a download unreliable. Primary slot *n* now waits *n* × **35 ms**
-(0–525 ms across slots 0–15) before its first `Range` request; the four reserve
+(0–805 ms across slots 0–23) before its first `Range` request; the four reserve
 hedge slots stay demand-driven and unstaggered.
 
 The same collision returns mid-transfer when several slots retry after a transient
 error: identical backoffs expire on the same millisecond and burst the HTTP stack
 again. Every retry now adds a deterministic per-slot offset
-**`(slot * 37) % 150 ms`** — `0, 37, 74, 111, 148, 35, …` for slots 0–15, all
-distinct — so a retry storm is spread over 150 ms. Both schedules are compiled and
+**`(slot * 37) % 150 ms`** — 24 distinct offsets across slots 0–23 — so a retry storm is spread over 150 ms. Both schedules are compiled and
 host-tested, so the spacing cannot drift.
+
+### Keep-alive across work steals, 1 MiB window, 24 streams
+
+A work steal bisects a claim, but it does not change the file's host. v1.0.23
+keeps the worker's `sceHttpCreateConnectionWithURL` handle (`conn_id`) alive
+across sequential `Range` requests instead of deleting the connection and
+re-handshaking TLS for every bisection:
+
+* on the next request the worker deletes only the old `sceHttpCreateRequestWithURL`
+  handle and reuses `conn_id` when the scheme/host/port match;
+* the reuse tracker is per worker thread, so 24 primaries and four reserves each
+  keep exactly one connection and release it through
+  `HttpClient::release_thread_connection()` before the thread exits;
+* a redirect or `POST /api/hot-refresh` that changes the origin drops the old
+  `conn_id` and creates a new one; a token-only refresh on the same host keeps
+  the TLS session;
+* `SCE_HTTP_ERROR_NETWORK` (`0x80431063`), `SCE_HTTP_ERROR_TIMEOUT`, `EPIPE`,
+  `ECONNRESET`, `ENOTCONN` and an early EOF on a known `Range` length invalidate
+  the cached handle; a send failure retries once immediately on a fresh
+  connection, while a read failure leaves the next retry to re-handshake cleanly;
+* a response with `Connection: close` drops the handle before it can poison the
+  next request.
+
+The libSceHttp pool is sized for the larger pool and the wider window:
+`64 MiB` HTTP, `8 MiB` SSL and `64 KiB` net. `sceHttpSetRecvBlockSize()` is the
+libSceHttp-exposed equivalent of `SO_RCVBUF`, raised to **1 MiB**
+(`kReceiveWindowBytes`) so a high-RTT international link can keep a full
+bandwidth-delay product in flight. For descriptors OribusDM owns, the `:8080`
+server calls `sceNetSetsockopt()` for both `SO_RCVBUF` and `TCP_NODELAY` through
+`tune_tcp_socket()` in `ps4_modules.cpp`; libSceHttp owns the download socket
+itself, so its receive block is the supported knob there.
+
+The primary pool scales from 16 to **24** staggered streams (plus the same four
+hedged reserves, 28 connections total). The startup window becomes
+`0..805 ms` and the retry jitter remains `(slot * 37) % 150 ms`; both schedules
+are host-tested for all 24 slots. **The live speed calculation is untouched**:
+the monitor still samples `ranges.total_done()` and applies the same `0.55/0.45`
+exponential smoothing, so the speed readout remains an honest measured value
+rather than a connection-count estimate.
 
 ### Quiet probe logs and live `storage_diag`
 
@@ -306,9 +346,10 @@ and existing `%XX` escapes are preserved.
 
 File hosts rarely serve the link you paste. GitHub Releases answers `302` to a
 signed `objects.githubusercontent.com` URL; mirrors answer `301`/`307`/`308`;
-some answer `303`. OribusDM follows up to **five** hops with a fresh connection
-per host, resolving absolute, protocol-relative and relative `Location` values,
-and rejects a chain that does not terminate. The initial `HEAD`/ranged `GET`
+some answer `303`. OribusDM follows up to **five** hops, reusing `conn_id` for a
+same-origin hop and opening a fresh connection only when the host changes;
+absolute, protocol-relative and relative `Location` values are resolved, and a
+chain that does not terminate is rejected. The initial `HEAD`/ranged `GET`
 probe walks the chain first and records the final URL, so the 16 workers connect
 straight to the CDN instead of re-walking the redirect five times each.
 
@@ -386,7 +427,7 @@ the Refresh Link form. v1.0.22 removes the stop entirely.
 * **Atomic swap.** On success the target fields are replaced under the target
   mutex, `link_expired`/`range_expired`/hedge cooldown are cleared, the request
   epoch is bumped and parked workers plus the four reserve slots wake within
-  100 ms. Stealing, hedges and tail racers resume at full 16-stream speed with
+  100 ms. Stealing, hedges and tail racers resume at full 24-stream speed with
   every completed range and byte count preserved. A `LinkExpired` job is
   re-queued instead, loading the rewritten sidecar against the new URL.
 * **Both UIs.** `/api/status` now carries `link_expired` and `active_streams` on
@@ -517,7 +558,7 @@ so the fix is visible on the TV before the transfer stalls.
 
 ## Installing on a PS4
 
-1. Copy `releases/OribusDM-v1.0.22.pkg` (or your own build) to a USB drive or to
+1. Copy `releases/OribusDM-v1.0.23.pkg` (or your own build) to a USB drive or to
    `/data/pkg/` over FTP.
 2. On the console, open **GoldHEN → Package Installer** (or *Settings → Debug
    Settings → Game → Install Package*) and select the package.
@@ -556,7 +597,7 @@ make distclean && make release
 ```
 
 `make release` produces `OribusDM.pkg` and a versioned snapshot at
-`releases/OribusDM-v1.0.22.pkg`. Validate it with the toolchain's own checker:
+`releases/OribusDM-v1.0.23.pkg`. Validate it with the toolchain's own checker:
 
 ```bash
 # macOS
@@ -579,8 +620,11 @@ resolution, the HTML-for-binary guard, log tailing, saved-file sizes, `getfsstat
 mount matching, the state codec, URL sanitising, request framing, archive
 extraction and free-space policy — plus the v1.0.22 **live hot-refresh** policy
 (atomic URL/header swap, latch clearing, progress/claim preservation, HTML and
-size rejection, `/api/status` serialization) and the **clean storage readout**
-(no `unavailable`, no `0 B free`) — builds and runs on a workstation under
+size rejection, `/api/status` serialization), the v1.0.23 **HTTP keep-alive**
+state machine (origin matching, `conn_id` reuse across Range requests,
+recreation on network error/EOF/host change), the 24-slot stagger/jitter bounds,
+and the **clean storage readout** (no `unavailable`, no `0 B free`) — builds and
+runs on a workstation under
 `-DORIBUS_HOST_BUILD`:
 
 ```bash
@@ -590,8 +634,8 @@ size rejection, `/api/status` serialization) and the **clean storage readout**
 /tmp/oribus_host_test
 ```
 
-**795 assertions across 36 host test groups.** Without an archive fixture the
-extraction group is skipped (782 assertions); to run all of them, generate the
+**828 assertions across 37 host test groups.** Without an archive fixture the
+extraction group is skipped (815 assertions); to run all of them, generate the
 fixture it expects:
 
 ```bash
@@ -632,7 +676,7 @@ A clean run ends with `ALL CHECKS PASSED (0 failures)`.
 * **Requires a JB-enabled PS4** (GoldHEN or equivalent) to install and run.
 * **ZIP only** on-console extraction. `.rar`/`.7z` are detected and refused —
   shipping a RAR decompressor in a homebrew PKG is a licensing minefield.
-* **One download at a time.** The queue is sequential; 16 streams already saturate
+* **One download at a time.** The queue is sequential; 24 streams already saturate
   most links.
 * **Direct PKG install depends on the firmware's BGFT path.** OribusDM loads
   `libSceBgft`/`libSceAppInstUtil` at runtime and registers the loopback stream;

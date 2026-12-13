@@ -24,6 +24,12 @@ int32_t set_response_header_max_size(int32_t template_id, size_t max_bytes);
 // fatal, because the template stays fully usable on the library default.
 int32_t set_recv_timeout(int32_t template_id, uint32_t usec);
 
+// Receive block / window hint for one template. This is the libSceHttp-exposed
+// equivalent of SO_RCVBUF: the firmware owns the actual socket descriptor, so
+// the only supported way to ask for a larger in-flight window is to size the
+// library's receive block. A rejected value leaves the default in place.
+int32_t set_recv_block_size(int32_t template_id, uint32_t block_size);
+
 } // namespace oribus
 
 #endif // ORIBUS_SCE_HTTP_EXTRAS_HPP

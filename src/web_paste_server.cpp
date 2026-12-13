@@ -15,6 +15,7 @@
 #include "oribus.hpp"
 #include "package_installer.hpp"
 #include "pkg_header.hpp"
+#include "ps4_modules.hpp"
 #include "storage_diag.hpp"
 #include "storage_display.hpp"
 #include "stream_bridge.hpp"
@@ -1913,6 +1914,10 @@ struct WebPasteServer::Impl : public std::enable_shared_from_this<WebPasteServer
 
     void handle_client(int fd)
     {
+        // v1.0.23: raw sockets we own get the same 1 MiB window + low-latency
+        // request path that libSceHttp receives through its receive block.
+        tune_tcp_socket(fd, kReceiveWindowBytes);
+
         timeval timeout;
         timeout.tv_sec = 3;          // short: the accept loop is single-threaded
         timeout.tv_usec = 0;

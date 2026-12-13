@@ -77,6 +77,11 @@ public:
 
     // Download a small document (used by the ZIP / link helpers) into memory.
     static bool get_text(const std::string &url, std::string &out, size_t max_bytes = 64 * 1024);
+
+    // v1.0.23: each worker thread keeps one HTTP/1.1 keep-alive connection
+    // between sequential Range requests. Call this from the worker thread
+    // before it exits so the conn_id is returned to the libSceHttp pool.
+    static void release_thread_connection();
 };
 
 } // namespace oribus

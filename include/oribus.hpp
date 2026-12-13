@@ -15,7 +15,7 @@ namespace oribus {
 // Application metadata
 // ---------------------------------------------------------------------------
 constexpr const char *kAppName    = "OribusDM";
-constexpr const char *kAppVersion = "1.0.22";
+constexpr const char *kAppVersion = "1.0.23";
 constexpr const char *kTitleId    = "ORBD00001";
 
 // Default destinations.
@@ -26,26 +26,31 @@ constexpr const char *kLogPath = "/data/pkg/oribusdm.log";
 
 // IDM engine tuning.
 //
-// kMaxConnections is the ceiling the range planner is allowed to use. Going from
-// 12 to 16 costs a little console memory, not HTTP pool memory: the response
-// header limit (16 KiB) still uses only 320 KiB of the 4 MiB libSceHttp pool
-// with all 20 workers connected (see the static_assert in http_client.cpp), so
-// 16 streams cannot starve it.
-constexpr int    kMaxConnections   = 16;
-// 16 primary workers plus four hedged reserve slots (20 libSceHttp
+// kMaxConnections is the ceiling the range planner is allowed to use. v1.0.23
+// raises the primary pool from 16 to 24 for sustained throughput on links that
+// can fill more than 16 TCP flows. The HTTP pool is grown in http_client.cpp so
+// the larger pool still cannot starve response headers or receive blocks.
+constexpr int    kMaxConnections   = 24;
+// 24 primary workers plus four hedged reserve slots (28 libSceHttp
 // connections). Four reserves let several throttled CDN streams be replaced at
 // the same time instead of queueing behind a two-slot hedge pool.
 constexpr int    kReserveSlots     = 4;
 constexpr int    kMaxWorkers       = kMaxConnections + kReserveSlots;
-static_assert(kMaxWorkers == 20, "16 primary + 4 reserve hedge slots");
+static_assert(kMaxWorkers == 28, "24 primary + 4 reserve hedge slots");
 constexpr uint64_t kMinRangedSize  = 1 * 1024 * 1024;   // below 1 MiB: single stream
+
+// v1.0.23 TCP receive-window target. libSceHttp owns the socket descriptor, so
+// the exposed equivalent is sceHttpSetRecvBlockSize(); the raw-socket helper in
+// ps4_modules.cpp applies the same value as SO_RCVBUF where a descriptor is
+// available.
+constexpr uint32_t kReceiveWindowBytes = 1024u * 1024u;
 
 // Both buffers are heap-allocated per worker (never on the thread stack):
 //   read  - what one sceHttpReadData() call may return in one go
 //   write - how much one worker coalesces before a single positional pwrite()
 // A 256 KiB receive buffer minimises userland/kernel syscall overhead at
 // >20 MB/s, and exactly two reads fill the 512 KiB write arena. 512 KiB keeps
-// 16 streams to one write per half megabyte and turns the per-stream writes
+// 24 streams to one write per half megabyte and turns the per-stream writes
 // into HDD-friendly sequential extents: a PS4 HDD seek costs milliseconds, so
 // writing every 8-64 KiB socket fragment straight through is what made the
 // sustained-floor dip.

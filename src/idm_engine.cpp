@@ -2265,7 +2265,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
     std::vector<oribus::Thread> primaries;
     primaries.reserve(static_cast<size_t>(primary_count));
 
-    // Stagger the first Range request of each primary by 35 ms (0..525 ms).
+    // Stagger the first Range request of each primary by 35 ms (0..805 ms).
     // Sixteen simultaneous TLS handshakes are what triggered 0x804101C9
     // (SCE_HTTP_ERROR_BUSY) bursts and the slow first second of a download.
     if (primary_count > 1)
@@ -2295,6 +2295,8 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 note_error("worker exception");
                 code = WorkerCode::Failed;
             }
+            // Return this worker's keep-alive conn_id to the libSceHttp pool.
+            HttpClient::release_thread_connection();
             outcomes[static_cast<size_t>(slot)] = code;
         });
 
@@ -2327,6 +2329,7 @@ void IdmEngine::process(const std::shared_ptr<Job> &job)
                 note_error("hedge exception");
                 code = WorkerCode::Failed;
             }
+            HttpClient::release_thread_connection();
             outcomes[static_cast<size_t>(kMaxConnections + r)] = code;
         });
 

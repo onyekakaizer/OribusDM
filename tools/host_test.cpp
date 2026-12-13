@@ -16,6 +16,7 @@
 #include "download_state.hpp"
 #include "file_manager.hpp"
 #include "hot_refresh.hpp"
+#include "http_keepalive.hpp"
 #include "http_request_framer.hpp"
 #include "job_locks.hpp"
 #include "job_status_json.hpp"
@@ -694,26 +695,26 @@ void test_range_scheduler()
     RangeScheduler h;
     h.reset(100 * mib, 2);
     h.set_done(1, 10 * mib);   // victim position 60 MiB
-    check(h.launch_hedge(1, 16), "hedge launches at the victim offset");
-    check(h.claim(16).begin == 60 * mib && h.claim(16).end == 100 * mib,
+    check(h.launch_hedge(1, kFirstReserveSlot), "hedge launches at the victim offset");
+    check(h.claim(kFirstReserveSlot).begin == 60 * mib && h.claim(kFirstReserveSlot).end == 100 * mib,
           "hedge covers the victim remainder");
-    check(h.claim(16).probing, "hedge starts as a probe");
+    check(h.claim(kFirstReserveSlot).probing, "hedge starts as a probe");
 
     h.set_done(1, 20 * mib);   // victim advances while the probe runs
-    check(h.commit_hedge(16), "hedge commits after its first chunk");
+    check(h.commit_hedge(kFirstReserveSlot), "hedge commits after its first chunk");
     check(h.claim(1).end == 60 * mib, "victim stops at the hedge start");
     check(h.claim(1).done == 10 * mib, "victim progress capped to the new end");
-    check(!h.claim(16).probing, "reserve is promoted");
+    check(!h.claim(kFirstReserveSlot).probing, "reserve is promoted");
     check(h.total_done() == 10 * mib, "overlap is not double counted");
-    h.set_done(16, 5 * mib);
+    h.set_done(kFirstReserveSlot, 5 * mib);
     check(h.total_done() == 15 * mib, "reserve progress counts once");
 
     // Aborted hedge leaves the live socket's claim untouched.
     RangeScheduler a;
     a.reset(100 * mib, 2);
     a.set_done(1, 10 * mib);
-    a.launch_hedge(1, 17);
-    a.abort_hedge(17);
+    a.launch_hedge(1, kFirstReserveSlot + 1);
+    a.abort_hedge(kFirstReserveSlot + 1);
     check(a.claim(1).end == 100 * mib && a.claim(1).done == 10 * mib,
           "aborted hedge leaves the victim untouched");
     check(a.remaining(17) == 0, "aborted hedge slot is free");
@@ -765,43 +766,46 @@ void test_range_scheduler()
     hedge_slots.reset(200 * mib, 3);
     hedge_slots.set_done(0, 10 * mib);
     hedge_slots.set_done(1, 10 * mib);
-    check(hedge_slots.launch_hedge(0, 16), "reserve slot 16 accepts a hedge");
-    check(hedge_slots.launch_hedge(1, 17), "reserve slot 17 accepts a hedge");
-    check(!hedge_slots.launch_hedge(2, 15), "primary slots cannot host a reserve hedge");
-    check(!hedge_slots.launch_hedge(0, 20), "no fifth reserve slot exists");
+    check(hedge_slots.launch_hedge(0, kFirstReserveSlot), "the first reserve slot accepts a hedge");
+    check(hedge_slots.launch_hedge(1, kFirstReserveSlot + 1), "the second reserve slot accepts a hedge");
+    check(!hedge_slots.launch_hedge(2, kFirstReserveSlot - 1), "primary slots cannot host a reserve hedge");
+    check(!hedge_slots.launch_hedge(0, kFirstReserveSlot + kReserveSlots), "no fifth reserve slot exists");
 
     // Four throttled CDN streams can be raced concurrently.
     RangeScheduler quad;
     quad.reset(400 * mib, 8);
     for (int i = 0; i < 8; ++i)
         quad.set_done(i, 10 * mib);
-    check(quad.launch_hedge(0, 16) && quad.launch_hedge(1, 17) &&
-              quad.launch_hedge(2, 18) && quad.launch_hedge(3, 19),
+    check(quad.launch_hedge(0, kFirstReserveSlot) &&
+              quad.launch_hedge(1, kFirstReserveSlot + 1) &&
+              quad.launch_hedge(2, kFirstReserveSlot + 2) &&
+              quad.launch_hedge(3, kFirstReserveSlot + 3),
           "all four reserve slots hedge in the same monitor tick");
-    check(quad.claim(18).probing && quad.claim(19).probing,
-          "reserves 18/19 are live probes");
+    check(quad.claim(kFirstReserveSlot + 2).probing &&
+              quad.claim(kFirstReserveSlot + 3).probing,
+          "the last two reserve slots are live probes");
 
     // The victim can finish and take another claim while the probe connects;
     // the commit must then be refused so the wrong span is never clamped.
     RangeScheduler moved;
     moved.reset(100 * mib, 2);
     moved.set_done(1, 10 * mib);
-    moved.launch_hedge(1, 16);
+    moved.launch_hedge(1, kFirstReserveSlot);
     moved.set_done(1, 50 * mib);
     moved.complete(1);
-    check(!moved.commit_hedge(16), "hedge commit is refused if the victim moved on");
-    moved.abort_hedge(16);
+    check(!moved.commit_hedge(kFirstReserveSlot), "hedge commit is refused if the victim moved on");
+    moved.abort_hedge(kFirstReserveSlot);
 
     // A victim whose end was stolen also invalidates the probe.
     RangeScheduler stolen;
     stolen.reset(100 * mib, 2);
     stolen.set_done(1, 10 * mib);
-    stolen.launch_hedge(1, 17);
+    stolen.launch_hedge(1, kFirstReserveSlot + 1);
     stolen.set_done(0, 50 * mib);
     stolen.complete(0);
     check(stolen.steal(0), "another worker steals from the hedged victim");
-    check(!stolen.commit_hedge(17), "hedge commit is refused if the victim was stolen from");
-    stolen.abort_hedge(17);
+    check(!stolen.commit_hedge(kFirstReserveSlot + 1), "hedge commit is refused if the victim was stolen from");
+    stolen.abort_hedge(kFirstReserveSlot + 1);
 
     // Adjacent completed ranges merge in the sidecar representation.
     RangeScheduler m;
@@ -832,11 +836,11 @@ void test_range_state()
     // victim [50,80), slot0 [80,100)
 
     s.set_done(1, 5 * mib);              // victim position 55
-    check(s.launch_hedge(1, 16), "hedge launches on the victim");
-    check(s.commit_hedge(16), "hedge commits");
+    check(s.launch_hedge(1, kFirstReserveSlot), "hedge launches on the victim");
+    check(s.commit_hedge(kFirstReserveSlot), "hedge commits");
     // victim [50,55), reserve [55,80)
 
-    s.set_done(16, 5 * mib);             // reserve position 60
+    s.set_done(kFirstReserveSlot, 5 * mib);             // reserve position 60
     s.set_done(0, 5 * mib);              // stolen half position 85
 
     const uint64_t expected_done = 65 * mib;
@@ -891,8 +895,8 @@ void test_range_state()
     failed_probe.reset(100 * mib, 2);
     failed_probe.set_done(1, 10 * mib);
     const auto before = failed_probe.done_intervals();
-    failed_probe.launch_hedge(1, 17);
-    failed_probe.abort_hedge(17);
+    failed_probe.launch_hedge(1, kFirstReserveSlot + 1);
+    failed_probe.abort_hedge(kFirstReserveSlot + 1);
     const auto after = failed_probe.done_intervals();
     check(failed_probe.claim(1).end == 100 * mib && failed_probe.claim(1).done == 10 * mib,
           "403/410 probe failure leaves the slow worker streaming");
@@ -944,7 +948,7 @@ void test_link_latch()
     // With the latch set, a finished worker issues no steal or hedge request.
     bool issued = false;
     if (!link_expired)
-        issued = s.steal(2) || s.launch_hedge(1, 16);
+        issued = s.steal(2) || s.launch_hedge(1, kFirstReserveSlot);
     check(!issued, "latched job issues no further steal/hedge requests");
 
     // The victim drains the restored span and the download completes cleanly.
@@ -993,16 +997,16 @@ void test_hedge_policy()
     printf("[hedge-policy]\n");
     const uint64_t mib = 1024 * 1024;
 
-    // 16 active + 4 reserve slots.
-    check(kMaxConnections == 16, "16 primary connections");
+    // 24 active + 4 reserve slots.
+    check(kMaxConnections == 24, "24 primary connections");
     check(kReserveSlots == 4, "4 temporary reserve slots");
-    check(kMaxWorkers == 20, "20 libSceHttp connections in total");
-    check(kFirstReserveSlot == 16 && kLastReserveSlot == 19,
-          "slots 16..19 are the reserve hedge pool");
-    check(hedge_slot_is_reserve(16) && hedge_slot_is_reserve(19),
+    check(kMaxWorkers == 28, "28 libSceHttp connections in total");
+    check(kFirstReserveSlot == 24 && kLastReserveSlot == 27,
+          "slots 24..27 are the reserve hedge pool");
+    check(hedge_slot_is_reserve(24) && hedge_slot_is_reserve(27),
           "reserve slots are recognised");
-    check(!hedge_slot_is_reserve(15), "primary slots are not reserve slots");
-    check(!hedge_slot_is_reserve(20), "no slot past 19 exists");
+    check(!hedge_slot_is_reserve(23), "primary slots are not reserve slots");
+    check(!hedge_slot_is_reserve(28), "no slot past 27 exists");
 
     // 2 s warmup: connection setup is not a straggler.
     check(kHedgeWarmupMs == 2000, "hedge warmup is 2 seconds");
@@ -1873,6 +1877,108 @@ void test_stream_bridge()
     check(third->state() == StreamState::Waiting, "abort leaves the session state untouched");
 }
 
+void test_http_keepalive()
+{
+    printf("[http-keepalive]\n");
+
+    // Origin parsing drives the reuse decision. Defaults, explicit ports,
+    // userinfo and IPv6 literals all have to resolve consistently.
+    const HttpOrigin https = http_origin_from_url(
+        "https://user:pass@CDN.Example.com:8443/path/file.pkg?token=abc");
+    check(https.valid && https.scheme == "https" && https.host == "cdn.example.com" &&
+              https.port == 8443,
+          "https origin keeps scheme/host/port and strips userinfo");
+
+    const HttpOrigin defaults = http_origin_from_url("http://example.com/file.pkg");
+    check(defaults.valid && defaults.port == 80, "http defaults to port 80");
+    const HttpOrigin secure_default = http_origin_from_url("https://example.com/file.pkg");
+    check(secure_default.valid && secure_default.port == 443,
+          "https defaults to port 443");
+
+    const HttpOrigin ipv6 = http_origin_from_url("https://[2001:db8::1]:9443/file.pkg");
+    check(ipv6.valid && ipv6.host == "[2001:db8::1]" && ipv6.port == 9443,
+          "IPv6 literals are not split on their inner colons");
+
+    check(!http_origin_from_url("ftp://example.com/file.pkg").valid,
+          "non-http schemes cannot drive a reused HTTP connection");
+    check(!http_origin_from_url("https:///file.pkg").valid,
+          "a URL without a host is rejected");
+
+    // Sequential Range requests on the same exact URL reuse one conn_id.
+    KeepAliveTracker tracker;
+    check(!tracker.has_connection(), "a fresh worker has no conn_id");
+    tracker.adopt(0x1234, "https://cdn.example.com/game.pkg?token=one");
+    check(tracker.has_connection(), "the first request adopts a connection");
+    check(tracker.begin_request("https://cdn.example.com/game.pkg?token=one"),
+          "the next Range request reuses the same URL/conn_id");
+    check(tracker.reuses() == 1, "the reuse is counted once");
+    check(tracker.begin_request("https://cdn.example.com/game.pkg?token=one"),
+          "a second sequential Range request still reuses the conn_id");
+    check(tracker.reuses() == 2, "both sequential requests count as reuse");
+
+    // A path change is a different request URL and must recreate cleanly.
+    check(!tracker.begin_request("https://cdn.example.com/other-path.pkg"),
+          "a path change on the same host does not reuse the old conn_id");
+    tracker.invalidate();
+
+    // A hot-refresh token change is a new URL and must also recreate.
+    tracker.adopt(0x2345, "https://cdn.example.com/game.pkg?token=one");
+    check(!tracker.begin_request("https://cdn.example.com/game.pkg?token=two"),
+          "a hot-refresh URL change recreates conn_id even on the same host");
+    tracker.invalidate();
+    check(!tracker.has_connection(), "the old conn_id is invalidated");
+    check(tracker.reconnects() == 2, "both URL changes are counted as reconnects");
+    tracker.adopt(0x5678, "https://cdn.example.com/game.pkg?token=two");
+    check(tracker.begin_request("https://cdn.example.com/game.pkg?token=two"),
+          "the replacement connection is reused afterwards");
+
+    // A hot refresh to another CDN host also recreates.
+    check(!tracker.begin_request("https://other-cdn.example.net/game.pkg"),
+          "a hot-refresh host change does not reuse the old conn_id");
+
+    // Connection-death errors must invalidate; a plain payload error must not.
+    check(tracker.note_result(static_cast<int32_t>(kSceHttpErrorNetwork)),
+          "SCE_HTTP_ERROR_NETWORK invalidates the conn_id");
+    check(!tracker.has_connection(), "a network error leaves no reusable connection");
+
+    tracker.adopt(0x9abc, "https://cdn.example.com/file.pkg");
+    check(tracker.note_result(-EPIPE), "EPIPE invalidates the conn_id");
+    tracker.adopt(0x9abd, "https://cdn.example.com/file.pkg");
+    check(tracker.note_result(-ECONNRESET), "ECONNRESET invalidates the conn_id");
+    tracker.adopt(0x9abe, "https://cdn.example.com/file.pkg");
+    check(tracker.note_result(static_cast<int32_t>(kSceHttpErrorTimeout)),
+          "SCE_HTTP_ERROR_TIMEOUT invalidates the conn_id");
+    tracker.adopt(0x9abf, "https://cdn.example.com/file.pkg");
+    check(!tracker.note_result(-EIO),
+          "a non-connection error leaves the keep-alive socket reusable");
+
+    // Error classification is independent of the tracker and covers the
+    // connection-closed family the engine sees on stale keep-alive sockets.
+    check(http_keepalive_error(static_cast<int32_t>(kSceHttpErrorNetwork)),
+          "network error is classified as connection death");
+    check(http_keepalive_error(static_cast<int32_t>(kSceHttpErrorTimeout)),
+          "timeout error is classified as connection death");
+    check(http_keepalive_error(-EPIPE) && http_keepalive_error(-ECONNRESET) &&
+              http_keepalive_error(-ENOTCONN),
+          "socket-closed errors are classified as connection death");
+    check(!http_keepalive_error(0) && !http_keepalive_error(206) &&
+              !http_keepalive_error(-EIO),
+          "success and non-connection errors are not reconnects");
+
+    // EOF with a known Range length is a dead connection; an open-ended body
+    // ending at EOF is a normal completion.
+    check(http_keepalive_short_read(true, 4096, 8192),
+          "EOF before the Range end requires a fresh conn_id");
+    check(!http_keepalive_short_read(false, 4096, 0),
+          "EOF on an open-ended body is a normal completion");
+
+    // Scheme change is a new origin even when host/port match.
+    KeepAliveTracker scheme;
+    scheme.adopt(11, "http://example.com/file.pkg");
+    check(!scheme.begin_request("https://example.com/file.pkg"),
+          "an http -> https upgrade recreates the conn_id");
+}
+
 void test_worker_stagger()
 {
     printf("[worker-stagger]\n");
@@ -1881,8 +1987,9 @@ void test_worker_stagger()
     check(worker_connect_delay_ms(0) == 0, "slot 0 connects immediately");
     check(worker_connect_delay_ms(1) == 35, "slot 1 waits one step");
     check(worker_connect_delay_ms(15) == 525, "slot 15 waits 525 ms");
-    check(kWorkerConnectStaggerMaxMs == 525, "the full 16-slot window is 525 ms");
-    check(worker_connect_delay_ms(16) == 0, "reserve slots are not staggered");
+    check(worker_connect_delay_ms(23) == 805, "slot 23 waits 805 ms");
+    check(kWorkerConnectStaggerMaxMs == 805, "the full 24-slot window is 805 ms");
+    check(worker_connect_delay_ms(24) == 0, "reserve slots are not staggered");
     check(worker_connect_delay_ms(-1) == 0, "negative slots clamp to zero");
 
     // Retry jitter: (slot * 37) % 150 ms.
@@ -1908,7 +2015,7 @@ void test_worker_stagger()
                 distinct = false;
         }
     }
-    check(distinct, "all 16 retry jitters are distinct");
+    check(distinct, "all 24 retry jitters are distinct");
     check(in_range, "every retry jitter stays inside 150 ms");
 }
 
@@ -2714,7 +2821,7 @@ void test_partitioning()
     printf("[chunks: %d]\n", kMaxConnections);
 
     const int streams = kMaxConnections;
-    check(streams == 16, "engine is configured for sixteen connections");
+    check(streams == 24, "engine is configured for twenty-four connections");
 
     // Every size from the 1 MiB threshold up: the remainder must land in the
     // final chunk without ever producing an empty or overlapping range.
@@ -2727,9 +2834,9 @@ void test_partitioning()
             break;
         }
     }
-    check(swept, "sixteen chunks tile every size from 1 MiB upward with no gap or overlap");
+    check(swept, "twenty-four chunks tile every size from 1 MiB upward with no gap or overlap");
 
-    // Awkward real-world sizes, including ones that are not divisible by 16 and
+    // Awkward real-world sizes, including ones that are not divisible by 24 and
     // one that is larger than a 4-byte length field can express.
     const uint64_t awkward[] = {
         kMinRangedSize,
@@ -2764,8 +2871,8 @@ void test_partitioning()
             remainder_last = false;
     }
 
-    check(exact, "sixteen chunks exactly cover each awkward file size");
-    check(non_empty, "no chunk is empty at sixteen-way split");
+    check(exact, "twenty-four chunks exactly cover each awkward file size");
+    check(non_empty, "no chunk is empty at twenty-four-way split");
     check(remainder_last, "the division remainder stays in the final chunk");
 
     // --- backward-compatible restore maps --------------------------------
@@ -2790,15 +2897,16 @@ void test_partitioning()
     check(twelve.start[0] == 0 && twelve.end[11] == legacy_size - 1,
           "twelve-way layout spans the whole file");
 
-    // A saved 16-way map must also replay identically, since a job paused after
-    // this release restores with conns=16.
+    // A saved 16-way map and the new 24-way map must each replay identically.
     check(plan_is_exact(plan_chunks(legacy_size, true, 16), legacy_size, 16),
-          "sixteen-way layout is reproducible for its own resume map");
+          "16-way layout is still reproducible for an older resume map");
+    check(plan_is_exact(plan_chunks(legacy_size, true, 24), legacy_size, 24),
+          "twenty-four-way layout is reproducible for its own resume map");
 
-    // Below the threshold, sixteen connections must still yield a single stream.
+    // Below the threshold, twenty-four connections must still yield a single stream.
     const ChunkPlan below = plan_chunks(kMinRangedSize - 1, true, streams);
     check(below.count == 1 && !below.ranged && below.end[0] == kMinRangedSize - 2,
-          "below 1 MiB stays single-stream even at sixteen connections");
+          "below 1 MiB stays single-stream even at twenty-four connections");
 }
 
 void test_disk_space_policy()
@@ -2938,6 +3046,7 @@ int main(int argc, char **argv)
     test_http_helpers();
     test_url_sanitizing();
     test_head_fallback_policy();
+    test_http_keepalive();
     test_session_headers();
     test_sce_error_decoding();
     test_saved_files();

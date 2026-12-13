@@ -5,6 +5,7 @@
 #include "http_client.hpp"
 
 #include "boot_log.hpp"
+#include "http_keepalive.hpp"
 #include "http_util.hpp"
 #include "oribus.hpp"
 #include "sce_http_extras.hpp"
@@ -33,20 +34,16 @@ namespace {
 const std::string g_user_agent =
     std::string("Mozilla/5.0 (PLAYSTATION 4; 1.00) AppleWebKit/537.36 (KHTML, like Gecko) OribusDM/") +
     kAppVersion;
-// libSceHttp/libSceSsl carve every template, connection, request and response
-// header buffer out of these pools. Sixteen parallel TLS connections plus large
-// redirect headers do not fit in the SDK's 128 KiB defaults: the allocator
-// starts failing at sceHttpSendRequest() with a pool error. 4 MiB / 2 MiB give
-// the libraries comfortable headroom.
-//
-// These are deliberately NOT raised to accommodate bigger buffers: the 256 KiB
-// read buffer lives in our own heap (std::vector), and libSceHttp's internal
-// receive block is left at its default. sceHttpSetRecvBlockSize() would draw a
-// per-request block out of this pool, and 16 x 256 KiB = 4 MiB of a 4 MiB pool
-// is precisely the starvation this sizing exists to avoid.
-constexpr size_t kSslPoolSize  = 2 * 1024 * 1024;   // 2 MiB
-constexpr size_t kHttpPoolSize = 4 * 1024 * 1024;   // 4 MiB
-constexpr size_t kNetPoolSize  = 4 * 1024;
+// libSceHttp/libSceSsl carve every template, connection, request, response
+// header buffer and receive block out of these pools. v1.0.23 runs 28
+// connections (24 primaries + 4 reserves) and asks libSceHttp for a 1 MiB
+// receive block, so the HTTP pool is grown well past the old 4 MiB: even if a
+// firmware charges one 1 MiB block per live request, 28 MiB plus headers fits
+// with room to spare. The 256 KiB userland read buffer still lives in our own
+// heap and is not part of this pool.
+constexpr size_t kSslPoolSize  = 8 * 1024 * 1024;    // 8 MiB
+constexpr size_t kHttpPoolSize = 64 * 1024 * 1024;   // 64 MiB
+constexpr size_t kNetPoolSize  = 64 * 1024;          // 64 KiB
 constexpr int    kMaxRedirects = 5;
 constexpr int    kHeaderModeAdd = 0;   // ORBIS_HTTP_ADDREQ_FLAG_ADD
 
@@ -125,8 +122,8 @@ int g_template_id = 0;
 
 // Value handed to sceHttpSetResponseHeaderMaxSize(). 16 KiB comfortably covers
 // GitHub's 302 to objects.githubusercontent.com while staying small enough to
-// live inside the HTTP pool alongside sixteen live connections (256 KiB of the
-// 4 MiB pool - see the static_assert below).
+// live inside the HTTP pool alongside all 28 live connections (448 KiB of the
+// 64 MiB pool - see the static_assert below).
 constexpr size_t kResponseHeaderLimit = 16 * 1024;
 
 // Fallback if the firmware rejects 16 KiB for any reason.
@@ -141,11 +138,17 @@ constexpr size_t kMaxHeaderBytes = kResponseHeaderLimit;
 // Compile-time guard for the v1.0.7 regression: every simultaneous response
 // header buffer must never be able to consume the HTTP pool, or every
 // sceHttpSendRequest() starts failing with a pool error. The engine can hold
-// kMaxWorkers connections (16 primary + 4 hedged reserves): 16 KiB * 20 =
-// 320 KiB, still comfortably inside the 1 MiB quarter-share of the 4 MiB pool.
+// kMaxWorkers connections (24 primary + 4 hedged reserves): 16 KiB * 28 =
+// 448 KiB, comfortably inside the 16 MiB quarter-share of the 64 MiB pool.
 static_assert(kResponseHeaderLimit * kMaxWorkers <= kHttpPoolSize / 4,
               "response header buffers would starve the libSceHttp pool - raise "
               "kHttpPoolSize or lower kResponseHeaderLimit");
+
+// v1.0.23 receive-window guard. If libSceHttp charges the requested block to
+// this pool, all 28 connections must still leave half the pool free.
+static_assert(static_cast<size_t>(kReceiveWindowBytes) * kMaxWorkers <=
+                  kHttpPoolSize / 2,
+              "1 MiB receive blocks would starve the libSceHttp pool");
 
 // Accept every certificate. PlayStation titles routinely hit CDNs that use
 // chains Sony's trust store does not ship; the payload itself is verified by
@@ -185,6 +188,10 @@ struct Session
     int conn = -1;
     int req = -1;
     bool verbose = false;
+    // v1.0.23: with keep-alive the connection object outlives this request and
+    // is owned by the worker's KeepAliveTracker, so close() must only delete
+    // the request.
+    bool owns_conn = true;
 
     ~Session() { close(); }
 
@@ -202,41 +209,85 @@ struct Session
             req = -1;
         }
 
-        if (conn > 0)
+        if (conn > 0 && owns_conn)
         {
             const int32_t rc = sceHttpDeleteConnection(conn);
             if (rc != 0)
                 ORIBUS_LOG_WARN("[probe] deleteConnection(0x%08X) rc=0x%08X", conn,
                                 static_cast<unsigned>(rc));
-            conn = -1;
         }
+        conn = -1;
     }
 };
 
+// One keep-alive connection per worker thread. The engine releases it when the
+// worker exits; probe threads pass a nullptr tracker and own their session.
+//
+// A plain thread_local object with a std::string member would pull in
+// __cxa_thread_atexit_impl, which the OpenOrbis libc++ archive does not export.
+// A thread_local pointer has a trivial destructor; the tracker is allocated on
+// first use and deleted by HttpClient::release_thread_connection().
+KeepAliveTracker *&thread_connection_slot()
+{
+    static thread_local KeepAliveTracker *slot = nullptr;
+    return slot;
+}
+
+KeepAliveTracker &thread_connection()
+{
+    KeepAliveTracker *&slot = thread_connection_slot();
+    if (slot == nullptr)
+        slot = new KeepAliveTracker();
+    return *slot;
+}
+
+void discard_tracked_connection(KeepAliveTracker &tracker)
+{
+    const int conn = tracker.conn_id();
+    tracker.invalidate();
+    if (conn > 0)
+    {
+        const int32_t rc = sceHttpDeleteConnection(conn);
+        if (rc != 0)
+            ORIBUS_LOG_WARN("[keepalive] deleteConnection(0x%08X) rc=0x%08X", conn,
+                            static_cast<unsigned>(rc));
+    }
+}
+
+enum class OpenRequestResult
+{
+    Ok,
+    Failed,
+    Reconnect   // cached conn_id died; caller retries once on a fresh one
+};
+
 // Create connection + request for one URL, following redirects.
-bool open_request(const std::string &url,
-                  bool head_request,
-                  bool ranged,
-                  uint64_t range_start,
-                  int64_t range_end,
-                  Session &session,
-                  int &status,
-                  std::string &headers,
-                  std::string &final_url,
-                  std::string &error,
-                  const HttpAuth &auth)
+OpenRequestResult open_request(const std::string &url,
+                               bool head_request,
+                               bool ranged,
+                               uint64_t range_start,
+                               int64_t range_end,
+                               Session &session,
+                               int &status,
+                               std::string &headers,
+                               std::string &final_url,
+                               std::string &error,
+                               const HttpAuth &auth,
+                               KeepAliveTracker *tracker)
 {
     if (!HttpClient::ready())
     {
         error = "HTTP stack not initialised";
-        return false;
+        return OpenRequestResult::Failed;
     }
 
     if (g_template_id <= 0)
     {
         error = "HTTP template is not available";
-        return false;
+        return OpenRequestResult::Failed;
     }
+
+    bool used_cached_connection = false;
 
     std::string current = url;
     final_url = url;
@@ -263,12 +314,43 @@ bool open_request(const std::string &url,
             probe_note(verbose, "url sanitized for libSceHttp (%zu -> %zu chars)",
                        current.size(), request_url.size());
 
-        session.conn = sceHttpCreateConnectionWithURL(g_template_id, request_url.c_str(), 1);
-        probe_handle(verbose, "createConnection", session.conn);
-        if (session.conn <= 0)
+        used_cached_connection = false;
+        if (tracker != nullptr && tracker->begin_request(request_url))
         {
-            error = "cannot connect to " + current + ": " + sce_error_text(session.conn);
-            return false;
+            // Same request URL/origin as the previous Range request on this
+            // worker: reuse the TLS connection, delete only the old request.
+            session.conn = tracker->conn_id();
+            session.owns_conn = false;
+            used_cached_connection = true;
+            probe_note(verbose, "keep-alive reuse conn=0x%08X for %s", session.conn,
+                       request_url.c_str());
+        }
+        else
+        {
+            if (tracker != nullptr && tracker->has_connection())
+            {
+                // Redirect or hot refresh moved to another origin: drop the
+                // old connection before opening the new one.
+                discard_tracked_connection(*tracker);
+            }
+
+            session.conn = sceHttpCreateConnectionWithURL(g_template_id, request_url.c_str(), 1);
+            probe_handle(verbose, "createConnection", session.conn);
+            if (session.conn <= 0)
+            {
+                error = "cannot connect to " + current + ": " + sce_error_text(session.conn);
+                return OpenRequestResult::Failed;
+            }
+
+            if (tracker != nullptr)
+            {
+                tracker->adopt(session.conn, request_url);
+                session.owns_conn = false;
+            }
+            else
+            {
+                session.owns_conn = true;
+            }
         }
 
         const OrbisMethods method = use_head ? ORBIS_METHOD_HEAD : ORBIS_METHOD_GET;
@@ -277,7 +359,7 @@ bool open_request(const std::string &url,
         if (session.req <= 0)
         {
             error = "sceHttpCreateRequestWithURL failed: " + sce_error_text(session.req);
-            return false;
+            return OpenRequestResult::Failed;
         }
 
         // Ask for an uncompressed, unnegotiated body: byte ranges and gzip do
@@ -332,7 +414,19 @@ bool open_request(const std::string &url,
         if (send_rc < 0)
         {
             error = "request failed for " + current + ": " + sce_error_text(send_rc);
-            return false;
+            if (tracker != nullptr && used_cached_connection &&
+                http_keepalive_error(send_rc))
+            {
+                ORIBUS_LOG_INFO("[keepalive] conn=0x%08X closed by peer on %s; "
+                                "recreating once",
+                                session.conn, current.c_str());
+                // Delete the request before its connection: libSceHttp requires
+                // reverse-order teardown.
+                session.close();
+                discard_tracked_connection(*tracker);
+                return OpenRequestResult::Reconnect;
+            }
+            return OpenRequestResult::Failed;
         }
 
         status = 0;
@@ -341,7 +435,13 @@ bool open_request(const std::string &url,
         if (status_rc < 0)
         {
             error = "sceHttpGetStatusCode failed: " + sce_error_text(status_rc);
-            return false;
+            if (tracker != nullptr && used_cached_connection &&
+                http_keepalive_error(status_rc))
+            {
+                discard_tracked_connection(*tracker);
+                return OpenRequestResult::Reconnect;
+            }
+            return OpenRequestResult::Failed;
         }
         if (verbose || status < 200 || status >= 300)
             ORIBUS_LOG_INFO("[probe] status=%d method=%s", status, use_head ? "HEAD" : "GET");
@@ -370,20 +470,22 @@ bool open_request(const std::string &url,
             // 301/302/303/307/308 all carry the next target in Location. The
             // resolver handles absolute URLs (the GitHub Releases ->
             // objects.githubusercontent.com case), protocol-relative and
-            // relative paths; each hop gets a fresh connection.
+            // relative paths. A same-origin hop keeps the live conn_id; a
+            // cross-host hop is dropped by the origin check at the top of the
+            // loop and gets a fresh connection.
             const std::string location = header_value(headers, "location");
             const std::string next = next_redirect_url(current, status, location);
 
             if (next.empty())
             {
                 error = http_status_hint(status) + " (Location header missing)";
-                return false;
+                return OpenRequestResult::Failed;
             }
 
             if (hop >= kMaxRedirects)
             {
                 error = "too many redirects (limit " + std::to_string(kMaxRedirects) + ")";
-                return false;
+                return OpenRequestResult::Failed;
             }
 
             if (status == 303 && use_head)
@@ -396,11 +498,11 @@ bool open_request(const std::string &url,
         }
 
         final_url = current;
-        return true;
+        return OpenRequestResult::Ok;
     }
 
     error = "too many redirects (limit " + std::to_string(kMaxRedirects) + ")";
-    return false;
+    return OpenRequestResult::Failed;
 }
 
 } // namespace
@@ -518,6 +620,22 @@ bool HttpClient::init()
         ORIBUS_LOG_WARN("receive timeout hint unsupported, keeping the library default: %s",
                         sce_error_text(recv_timeout_rc).c_str());
 
+    // v1.0.23 receive window. libSceHttp owns the TCP descriptor, so the only
+    // exposed knob is its receive block size; 1 MiB keeps a full BDP in flight
+    // on high-RTT links. A firmware that rejects it keeps the default and the
+    // download path is unchanged.
+    const int32_t recv_block_rc =
+        set_recv_block_size(g_template_id, kReceiveWindowBytes);
+    boot_log_note("sceHttpSetRecvBlockSize(%u) rc=0x%08X",
+                  static_cast<unsigned>(kReceiveWindowBytes),
+                  static_cast<unsigned>(recv_block_rc));
+    ORIBUS_LOG_INFO("[probe] setRecvBlockSize(%u) rc=0x%08X",
+                    static_cast<unsigned>(kReceiveWindowBytes),
+                    static_cast<unsigned>(recv_block_rc));
+    if (recv_block_rc != 0)
+        ORIBUS_LOG_WARN("1 MiB receive block unsupported, keeping the library default: %s",
+                        sce_error_text(recv_block_rc).c_str());
+
     boot_log_note("HTTP pools: ssl=%.1f MiB http=%.1f MiB, header limit=%u bytes, max connections=%d",
                   static_cast<double>(kSslPoolSize) / (1024.0 * 1024.0),
                   static_cast<double>(kHttpPoolSize) / (1024.0 * 1024.0),
@@ -567,6 +685,27 @@ bool HttpClient::ready()
     return g_initialized.load();
 }
 
+void HttpClient::release_thread_connection()
+{
+    KeepAliveTracker *&slot = thread_connection_slot();
+    if (slot == nullptr)
+        return;
+
+    // Do not call into libSceHttp after shutdown: the pool/template is gone and
+    // deleting a handle then is a use-after-free. Worker threads are joined
+    // before HttpClient::shutdown() in the application lifecycle.
+    if (slot->has_connection())
+    {
+        if (HttpClient::ready())
+            discard_tracked_connection(*slot);
+        else
+            slot->invalidate();
+    }
+
+    delete slot;
+    slot = nullptr;
+}
+
 bool HttpClient::probe(const std::string &url, UrlInfo &info, const HttpAuth &auth)
 {
     info = UrlInfo();
@@ -580,8 +719,8 @@ bool HttpClient::probe(const std::string &url, UrlInfo &info, const HttpAuth &au
 
     bool used_plain_get = false;
 
-    bool head_ok = open_request(url, true, false, 0, -1, session, status, headers, final_url, error,
-                                auth);
+    bool head_ok = open_request(url, true, false, 0, -1, session, status, headers, final_url,
+                                error, auth, nullptr) == OpenRequestResult::Ok;
 
     // Plenty of file hosts answer HEAD with 401/403/405/501 (or reject it
     // outright) while serving GET normally: retry with a one byte ranged GET.
@@ -593,8 +732,8 @@ bool HttpClient::probe(const std::string &url, UrlInfo &info, const HttpAuth &au
                             status);
 
         session.close();
-        head_ok = open_request(url, false, true, 0, 0, session, status, headers, final_url, error,
-                               auth);
+        head_ok = open_request(url, false, true, 0, 0, session, status, headers, final_url,
+                               error, auth, nullptr) == OpenRequestResult::Ok;
     }
 
     // Some hosts reject ranged probes as well (or answer 416 because they
@@ -608,8 +747,8 @@ bool HttpClient::probe(const std::string &url, UrlInfo &info, const HttpAuth &au
                             status);
 
         session.close();
-        head_ok = open_request(url, false, false, 0, -1, session, status, headers, final_url, error,
-                               auth);
+        head_ok = open_request(url, false, false, 0, -1, session, status, headers, final_url,
+                               error, auth, nullptr) == OpenRequestResult::Ok;
         used_plain_get = true;
     }
 
@@ -706,7 +845,8 @@ bool HttpClient::probe(const std::string &url, UrlInfo &info, const HttpAuth &au
         std::string probe_error;
 
         if (open_request(final_url, false, true, 0, 0, probe_session, probe_status,
-                         probe_headers, probe_url, probe_error, auth))
+                         probe_headers, probe_url, probe_error, auth, nullptr) ==
+            OpenRequestResult::Ok)
         {
             if (probe_status == 206)
             {
@@ -744,13 +884,40 @@ bool HttpClient::fetch(const std::string &url,
     const bool ranged = (range_end >= 0) || (range_start > 0);
     const bool expects_partial = ranged && (range_end >= 0 || range_start > 0);
 
+    // One keep-alive connection per worker thread, reused across work-steal
+    // bisections and sequential Range requests to the same origin.
+    KeepAliveTracker &tracker = thread_connection();
+
     Session session;
     std::string headers;
     std::string final_url;
 
-    if (!open_request(url, false, ranged, range_start, range_end, session, status, headers,
-                      final_url, error, auth))
+    OpenRequestResult opened = OpenRequestResult::Failed;
+    for (int attempt = 0; attempt < 2; ++attempt)
     {
+        opened = open_request(url, false, ranged, range_start, range_end, session, status,
+                              headers, final_url, error, auth, &tracker);
+        if (opened == OpenRequestResult::Ok)
+            break;
+        if (opened == OpenRequestResult::Reconnect && attempt == 0)
+        {
+            session.close();
+            continue;
+        }
+        break;
+    }
+
+    const auto drop_connection = [&tracker, &session]() {
+        // Reverse order: request, then the keep-alive connection.
+        session.close();
+        if (tracker.has_connection())
+            discard_tracked_connection(tracker);
+    };
+
+    if (opened != OpenRequestResult::Ok)
+    {
+        // A half-created request may leave the cached conn_id unusable.
+        drop_connection();
         if (status_out)
             *status_out = 0;
         if (bytes_out)
@@ -805,6 +972,9 @@ bool HttpClient::fetch(const std::string &url,
 
     if (status < 200 || status >= 300)
     {
+        // The error body was never consumed; do not hand this conn_id to the
+        // next Range request.
+        drop_connection();
         char buffer[96];
         snprintf(buffer, sizeof(buffer), "server returned HTTP %d", status);
         if (error_out)
@@ -820,6 +990,7 @@ bool HttpClient::fetch(const std::string &url,
     if (is_html_for_binary(header_value(headers, "content-type"), final_url) ||
         is_html_for_binary(header_value(headers, "content-type"), url))
     {
+        drop_connection();
         if (error_out)
             *error_out = html_for_binary_error();
         if (bytes_out)
@@ -833,6 +1004,7 @@ bool HttpClient::fetch(const std::string &url,
     {
         // The server answered a ranged request with a full body: tell the
         // engine so it can restart the job as a single stream.
+        drop_connection();
         if (range_dropped)
             *range_dropped = (status == 200);
 
@@ -862,6 +1034,8 @@ bool HttpClient::fetch(const std::string &url,
     {
         if (cancelled && cancelled())
         {
+            // Unread body bytes would poison a keep-alive socket.
+            drop_connection();
             if (error_out)
                 *error_out = "cancelled";
             if (bytes_out)
@@ -882,6 +1056,10 @@ bool HttpClient::fetch(const std::string &url,
         const int read = sceHttpReadData(session.req, buffer.data(), to_read);
         if (read < 0)
         {
+            // Connection death is exactly the case keep-alive must recover
+            // from: drop the cached conn_id so the next request re-handshakes
+            // cleanly. Other read errors also leave the body unread.
+            drop_connection();
             char msg[96];
             snprintf(msg, sizeof(msg), "sceHttpReadData failed (0x%08X)", static_cast<unsigned>(read));
             if (error_out)
@@ -891,10 +1069,21 @@ bool HttpClient::fetch(const std::string &url,
             return false;
         }
         if (read == 0)
+        {
+            if (http_keepalive_short_read(has_limit, total, limit))
+            {
+                ORIBUS_LOG_INFO("[keepalive] peer closed a Range early (%llu/%llu); "
+                                "reconnecting next request",
+                                static_cast<unsigned long long>(total),
+                                static_cast<unsigned long long>(limit));
+                drop_connection();
+            }
             break;
+        }
 
         if (on_data && !on_data(buffer.data(), static_cast<size_t>(read)))
         {
+            drop_connection();
             if (error_out)
                 *error_out = "sink rejected the data";
             if (bytes_out)
@@ -910,8 +1099,9 @@ bool HttpClient::fetch(const std::string &url,
     if (error_out)
         error_out->clear();
 
-    if (has_limit && total != limit)
+    if (http_keepalive_short_read(has_limit, total, limit))
     {
+        drop_connection();
         char buffer_msg[96];
         snprintf(buffer_msg, sizeof(buffer_msg), "short read (%llu of %llu bytes)",
                  static_cast<unsigned long long>(total),
@@ -920,6 +1110,11 @@ bool HttpClient::fetch(const std::string &url,
             *error_out = buffer_msg;
         return false;
     }
+
+    // A well-formed response can still announce that it will close the socket.
+    // Drop it now instead of discovering it on the next Range request.
+    if (contains_ci(header_value(headers, "connection"), "close"))
+        drop_connection();
 
     return true;
 }

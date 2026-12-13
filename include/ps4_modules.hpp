@@ -55,6 +55,13 @@ struct Ps4StorageReading
 
 bool ps4_internal_free_space(const std::string &path, Ps4StorageReading &out);
 
+// Apply the high-throughput socket options to a raw libSceNet descriptor:
+// SO_RCVBUF (1 MiB by default) plus TCP_NODELAY. libSceHttp owns its internal
+// socket and only exposes sceHttpSetRecvBlockSize(), so this is used for the
+// sockets OribusDM owns (the :8080 server / relay path) and is available to any
+// future raw-socket transport. Returns false when either option is unavailable.
+bool tune_tcp_socket(int fd, uint32_t receive_window_bytes = 1024u * 1024u);
+
 } // namespace oribus
 
 #endif // ORIBUS_PS4_MODULES_HPP

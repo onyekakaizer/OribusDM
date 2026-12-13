@@ -2,7 +2,7 @@
  * chunk_writer.hpp - lock-free per-worker write coalescing.
  *
  * libSceHttp hands back whatever a single socket read produced (often 8-64 KiB),
- * and pwrite()ing each fragment straight through turns 16 streams into a storm
+ * and pwrite()ing each fragment straight through turns 24 streams into a storm
  * of small, interleaved HDD writes. Every seek on the console's 5400 rpm drive
  * costs milliseconds, which is exactly what showed up as the occasional
  * 6 MB/s dip in the sustained floor. Each worker therefore owns a private

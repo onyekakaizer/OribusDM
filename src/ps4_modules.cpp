@@ -6,14 +6,20 @@
 #include "boot_log.hpp"
 #include "oribus.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
 
 #if !defined(ORIBUS_HOST_BUILD)
+#include <orbis/Net.h>
 #include <orbis/Sysmodule.h>
 #include <orbis/libkernel.h>
+
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #endif
 
 namespace oribus {
@@ -48,6 +54,11 @@ bool ps4_internal_free_space(const std::string &, Ps4StorageReading &out)
 {
     out = Ps4StorageReading{};
     out.detail = "host build has no console storage counters";
+    return false;
+}
+
+bool tune_tcp_socket(int, uint32_t)
+{
     return false;
 }
 
@@ -389,6 +400,36 @@ bool ps4_internal_free_space(const std::string &path, Ps4StorageReading &out)
 
     out = reading;
     return reading.ok;
+}
+
+bool tune_tcp_socket(int fd, uint32_t receive_window_bytes)
+{
+    if (fd < 0 || receive_window_bytes == 0)
+        return false;
+
+    // FreeBSD/Orbis options: both values are plain ints. A larger SO_RCVBUF
+    // keeps a full bandwidth-delay product in flight on high-RTT links, while
+    // TCP_NODELAY removes the Nagle delay from the request/response headers.
+    int window = static_cast<int>(receive_window_bytes);
+    const int32_t rcvbuf_rc =
+        sceNetSetsockopt(fd, SOL_SOCKET, SO_RCVBUF, &window, sizeof(window));
+
+    int nodelay = 1;
+    const int32_t nodelay_rc =
+        sceNetSetsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+    if (rcvbuf_rc != 0 || nodelay_rc != 0)
+    {
+        // The :8080 server accepts many short-lived connections; log the first
+        // couple of refusals instead of one line per request.
+        static std::atomic<int> warnings{0};
+        if (warnings.fetch_add(1) < 2)
+            ORIBUS_LOG_WARN("[net] socket tuning partially failed "
+                            "(rcvbuf=0x%08X nodelay=0x%08X)",
+                            static_cast<unsigned>(rcvbuf_rc),
+                            static_cast<unsigned>(nodelay_rc));
+    }
+    return rcvbuf_rc == 0 && nodelay_rc == 0;
 }
 
 #endif // ORIBUS_HOST_BUILD
